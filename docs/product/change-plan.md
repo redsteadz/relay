@@ -20,8 +20,9 @@ each is releasable alone.
 3. **Remove the server from the app.** Uploads, sign-in, registration, payments and hosted AI leave
    the app. The upload queue goes with them. The paused server code stays in the repository.
 4. **New interface.** Build the Bento look ([ADR-0025](../decisions/0025-visual-first-interface.md)),
-   with one home per setting. Remove the receipt components. Picking the look did not approve this
-   step: the detailed screens and the screen map are approved first.
+   with one home per setting. Remove the receipt components. The product owner approved the detailed
+   screens and the screen map on 2026-12-28. The inbox is built in Bento during step 1; the other
+   screens wait for this step's own approval.
 
 Storage comes first because uploading is what empties today's queue. Without it, capture stops.
 
@@ -70,6 +71,16 @@ Requirements added in the slice 1 review:
   row must not stop its page from loading, and the read reports it as `too-large`, separate from
   `unreadable`: its text is intact, so the inbox must not suggest it is damaged. If the upgrade
   cannot finish because storage is full, the app says to free up space.
+
+Requirements added in the slice 3 review:
+
+- **Quiet means a rule acted.** The Quiet list holds messages whose recorded decision is `dismissed` or
+  `snoozed`, not everything outside Needs you. A message can be in both lists.
+- **Cost does not grow with the archive.** A derivation pass decrypts only messages not yet derived at
+  the current versions. A read never holds the capture lock while it decrypts, because the
+  notification listener waits on that lock.
+- **A filtered read is bounded.** Date limits narrow the scan itself. One call examines a fixed number
+  of messages, then returns what it found and a cursor, so a page can be empty with more to come.
 
 ## Done When
 
