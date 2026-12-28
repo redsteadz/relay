@@ -107,9 +107,10 @@ write was observed or if the kill landed after copying had already finished (inc
    disk.
 3. Install and launch the new build. The migration attempt must fail, leave every old row intact,
    and not delete anything. A completed migration here is a failure of the test volume sizing, not a
-   pass. Save the screenshot, UI tree, full logcat and filtered `full-attempt.log`; at `6983cae` the
-   UI shows "Could not prepare secure device capture" and SQLite logs error 13 (`SQLITE_FULL`) on
-   `CREATE TABLE silence_outcome_history`.
+   pass. Save the screenshot, UI tree, full logcat and filtered `full-attempt.log`. The UI tree must
+   contain "Phone storage is full" or the scenario fails; at `6983cae` the UI showed the older
+   generic "Could not prepare secure device capture" message, and SQLite logs error 13
+   (`SQLITE_FULL`) on `CREATE TABLE silence_outcome_history`.
 4. Save the failed-state databases, unmount the tmpfs, restore that failed state into normal
    storage, and relaunch.
 5. Verify every capture, derived row, quiet outcome and settings row survives exactly once.

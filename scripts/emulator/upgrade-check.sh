@@ -790,17 +790,17 @@ run_full() {
   fi
   sleep 8
   capture_snapshot "$sub" "full-attempt"
-  if grep -qF "Phone storage is full" "$sub/ui/full-attempt.xml" 2>/dev/null; then
-    report "full-volume UI shows Phone storage is full"
-  else
-    report "warning: full-volume UI did not show Phone storage is full"
-  fi
   stop_app
   adbd logcat -d -v threadtime > "$sub/full-launch-logcat.log" 2>&1 || true
   save_raw_dbs "$sub/full-failed-raw"
   snapshot_dbs "$sub/full-failed"
   grep -iE "SQLITE_FULL|ENOSPC|disk is full|No space left|migration|DEVICE_STORAGE_FULL|storage is full|RelayNotificationCapture|RelayArchive" \
     "$sub/full-launch-logcat.log" > "$sub/full-attempt.log" 2>&1 || true
+  if ! grep -qF "Phone storage is full" "$sub/ui/full-attempt.xml" 2>/dev/null; then
+    report "full-volume UI did not show Phone storage is full"
+    return 1
+  fi
+  report "full-volume UI shows Phone storage is full"
   if ! python3 "$here/verify-upgrade.py" --pre "$sub/prep/pre-dbs" --post "$sub/full-failed" \
       --manifest "$sub/prep/manifest.json" --expect intact > "$sub/verify-intact.log" 2>&1; then
     report "old rows were not intact after full-storage attempt"
