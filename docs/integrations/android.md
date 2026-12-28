@@ -14,6 +14,10 @@ sources:
 
 # Android Notifications And SMS
 
+> [Product direction](../product/direction.md) overrides this page. The upload queue, its limits and
+> the thirty-day content limit described below are current code, and are due to be removed under
+> [ADR-0024](../decisions/0024-local-only-keep-everything.md).
+
 Expo local modules provide Kotlin access unavailable in Expo Go. Relay uses a custom development or
 sideload APK and Continuous Native Generation.
 

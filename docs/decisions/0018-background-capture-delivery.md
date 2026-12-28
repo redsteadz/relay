@@ -1,10 +1,13 @@
 ---
-status: accepted
+status: superseded
 date: 2026-10-05
 owners: maintainers
+superseded_by: 0024-local-only-keep-everything
 ---
 
 # ADR-0018: Background Capture Delivery
+
+> Superseded by [ADR-0024](0024-local-only-keep-everything.md): nothing is uploaded.
 
 ## Context
 

@@ -1,35 +1,32 @@
 ---
 status: accepted
 owner: product
-last_verified: 2026-08-29
+last_verified: 2026-12-28
 ---
 
-# MVP Scope
+# Scope
 
-## Included
+[Product direction](direction.md) overrides this page.
 
-- Android-first Expo app with custom development/sideload build.
-- Gmail testing-user ingestion through OAuth, History API, and Google Cloud Pub/Sub.
-- Android notification capture and explicit rule-controlled dismissal.
-- Android inbox SMS capture for explicitly consented sideload testing, limited by exact sender
-  allowlists and independently pausable/deletable device queues. Debug sideloads may preview their
-  encrypted local SMS queue without authentication or upload.
-- Supabase magic-link identity and tenant-isolated records.
-- Dedupe, categories, facts, tasks, reminders, and calendar-like events.
-- Natural-language filters compiled to typed predicates with explicit semantic fallback.
-- User-supplied OpenAI key encrypted by backend.
-- Google Tasks first action provider, followed by Nextcloud Budget and signed webhook.
-- Approval by default; per-rule automatic actions.
+## Now
 
-## Deferred
+- Android app, installed directly (sideload), with no account and no server.
+- Notification capture for the apps a person chooses, with the full text kept until they delete it.
+- SMS capture for chosen senders, in the sideload build only, after explicit consent.
+- Categories, search, and rules that run on the phone.
+- Quieting: a rule can clear or snooze a notification after Relay has saved it.
+- Optional model for rules that need judgement, at an endpoint the person sets up. Off by default.
 
-- Generic IMAP or forwarded-email ingestion.
-- iOS access to arbitrary notifications or SMS; platform does not expose equivalent APIs.
-- Google Play SMS distribution approval.
-- A Play-safe Android profile; when introduced it must inherit the current permission-free build
-  branch and omit SMS permissions and background components.
-- Multi-provider BYOK AI beyond OpenAI.
-- Fully autonomous actions or arbitrary user-provided execution code.
-- Shared team workspaces and enterprise retention policies.
+## Paused
 
-Related: [Android constraints](../integrations/android.md), [Gmail constraints](../integrations/gmail.md).
+The code stays in the repository and gets no new work: Gmail, Google Tasks, Nextcloud Budget, signed
+webhooks, accounts, sync between devices, hosted AI evaluation and payments.
+
+## Not Planned
+
+- Reading other apps' notifications or SMS on iOS, which has no equivalent API.
+- Google Play distribution of the SMS build.
+- Actions taken without a rule the person wrote, or code supplied by a person.
+- Team workspaces.
+
+Related: [Android constraints](../integrations/android.md).

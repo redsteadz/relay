@@ -6,6 +6,9 @@ last_verified: 2026-10-31
 
 # System Architecture
 
+> **Paused hosted design.** Every component below except Expo mobile and the landing page is paused.
+> The current product runs only on the phone: see [product direction](../product/direction.md).
+
 ## Components
 
 | Component             | Owns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Must not own                                                                                                                            |

@@ -10,8 +10,9 @@ This page is canonical map, not duplicate specification. Follow links to authori
 
 ## Product
 
+- [Product direction](../product/direction.md): read first, overrides everything else
 - [Vision and principles](../product/vision.md)
-- [MVP scope and exclusions](../product/scope.md)
+- [Scope and exclusions](../product/scope.md)
 
 ## Architecture
 
@@ -61,9 +62,12 @@ This page is canonical map, not duplicate specification. Follow links to authori
 - [ADR-0021: A quiet rule can be authorized directly](../decisions/0021-direct-quiet-authorization.md)
 - [ADR-0022: Decision-engine endpoints](../decisions/0022-decision-engine-endpoints.md)
 - [ADR-0023: Naming an application authorizes capture](../decisions/0023-naming-an-application-authorizes-capture.md)
+- [ADR-0024: Local only, and keep everything](../decisions/0024-local-only-keep-everything.md)
+- [ADR-0025: Visual-first interface, no receipts](../decisions/0025-visual-first-interface.md)
 
 ## Delivery
 
+- [Testing the app](../operations/testing.md)
 - [GitHub issue dependency map](issue-map.md)
 - [Contributor workflow](../../CONTRIBUTING.md)
 - [Cloudflare environments and operations](../operations/cloudflare.md)

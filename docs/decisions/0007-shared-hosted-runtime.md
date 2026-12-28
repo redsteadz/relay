@@ -1,13 +1,16 @@
 ---
-status: accepted
+status: superseded
 date: 2026-08-26
 owners: maintainers
 supersedes:
   - 0006-shared-supabase-hackathon-backend
   - 0005-versioned-wrapping-keys (per-environment topology only)
+superseded_by: 0024-local-only-keep-everything
 ---
 
 # ADR-0007: Shared Hosted Runtime
+
+> Paused by [ADR-0024](0024-local-only-keep-everything.md): the current product has no server. This describes the paused hosted code.
 
 ## Context
 

@@ -6,6 +6,11 @@ last_verified: 2026-10-08
 
 # Privacy And Data Lifecycle
 
+> **On the phone, nothing expires and nothing is uploaded**
+> ([ADR-0024](../decisions/0024-local-only-keep-everything.md)). Lifetimes and server storage below
+> describe the paused hosted code. The phone code still has the old limits, listed in
+> [product direction](../product/direction.md#data-that-is-lost).
+
 ## Data Classes
 
 | Class                            | Storage                                                                                  | Default lifetime                               |
@@ -21,8 +26,8 @@ last_verified: 2026-10-08
 | Derived facts/events             | Structured tenant-owned rows with provenance                                             | Until user deletion                            |
 | Semantic disclosure record       | Provider, model, purpose, field names, redaction counts, decision, confidence, rationale | Until user deletion                            |
 | Audit metadata                   | No raw bodies or secrets                                                                 | Product retention policy, currently unresolved |
-| Device offline queue             | Keystore-backed encryption                                                               | Until acknowledged or local expiry             |
-| Device derived store             | App-private SQLite, no source text or ciphertext                                         | Thirty days or two thousand captures           |
+| Text captured on the phone       | Keystore-backed encryption                                                               | Until the person deletes it                    |
+| Derived data on the phone        | App-private SQLite, no source text or ciphertext                                         | Until the person deletes it                    |
 
 Production wrapping key material must live in a versioned Cloudflare secret keyring, never Supabase
 or clients. Queue bundles include algorithm; current Supabase rows imply `AES-GCM-256` and store

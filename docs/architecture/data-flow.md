@@ -6,6 +6,9 @@ last_verified: 2026-09-30
 
 # Data Flow
 
+> **Paused hosted design.** Everything below that involves a server describes paused code.
+> The current product runs only on the phone: see [product direction](../product/direction.md).
+
 ```text
 source -> authenticated ingress -> canonical envelope -> envelope encryption -> Queue
       -> tenant coordinator -> decrypt in memory -> source identity/content fingerprint dedupe

@@ -2,9 +2,13 @@
 status: accepted
 date: 2026-09-27
 owners: mobile
+superseded_by: 0024-local-only-keep-everything (retention and server precedence only)
 ---
 
 # ADR-0015: A Device-Local Derived Store Without Source Text
+
+> [ADR-0024](0024-local-only-keep-everything.md) removes the thirty-day and 2000-capture limits and the server's precedence.
+> The rest stands.
 
 ## Context
 

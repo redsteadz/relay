@@ -1,5 +1,8 @@
 # Mobile Instructions
 
+- Read [product direction](../../docs/product/direction.md) first: local only, nothing lost, visual
+  first, no receipts.
+- Prove a change on the emulator or a phone as described in [testing](../../docs/operations/testing.md).
 - Expo Continuous Native Generation is authoritative; generated `android/` and `ios/` stay ignored.
 - Use a custom development build. Expo Go cannot provide notification-listener or SMS access.
 - Keep capture adapters capability-driven so iOS and Play-safe variants can omit unsupported paths.

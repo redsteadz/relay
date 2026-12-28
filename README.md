@@ -1,15 +1,15 @@
 # Relay
 
-Relay turns Gmail, Android notifications, and SMS into a quiet, explainable inbox and
-user-approved actions. It normalizes and deduplicates source data, extracts useful facts and
-events, evaluates versioned filters, and dispatches structured actions to providers such as
-Google Tasks and Nextcloud Budget.
+Relay is an Android app that keeps every notification you choose, sorts them, and lets you decide what
+is allowed to interrupt you. It runs entirely on the phone: no account and no server.
+
+Start with [product direction](docs/product/direction.md). The app does not meet it yet, and that page
+lists what is left.
 
 ## Status
 
-Foundation only. Current code is a local walking skeleton and contract boundary, not a production
-service. Live connector credentials, provider calls, Gmail verification, and Android capture are
-tracked as GitHub issues.
+In development. The app still signs in to and reads from a hosted backend. That backend (`apps/api`,
+`apps/pipeline`, `supabase`) is paused and is being removed from the app's path.
 
 ## Repository
 

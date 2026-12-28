@@ -1,10 +1,13 @@
 ---
-status: accepted
+status: superseded
 date: 2026-08-24
 owners: maintainers
+superseded_by: 0024-local-only-keep-everything
 ---
 
 # ADR-0002: Cloudflare Processing Boundary
+
+> Paused by [ADR-0024](0024-local-only-keep-everything.md): the current product has no server. This describes the paused hosted code.
 
 ## Context
 

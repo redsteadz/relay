@@ -1,10 +1,13 @@
 ---
-status: accepted
+status: superseded
 date: 2026-10-04
 owners: mobile
+superseded_by: 0025-visual-first-interface
 ---
 
 # ADR-0016: Glance-First Information Architecture
+
+> Superseded by [ADR-0025](0025-visual-first-interface.md). Do not build new screens from this record.
 
 ## Context
 

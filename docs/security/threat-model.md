@@ -6,6 +6,9 @@ last_verified: 2026-10-31
 
 # Threat Model
 
+> **Paused hosted design.** Server threats below apply to paused code.
+> The current product runs only on the phone: see [product direction](../product/direction.md).
+
 ## Protected Assets
 
 Raw communications, OAuth refresh tokens, Nextcloud app passwords, OpenAI keys, user identity,
