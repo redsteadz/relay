@@ -90,6 +90,10 @@ issue numbers to be attached.
      the previous tenant's 4 queue and content rows. This reproduces the loss in
      `lib/auth-context.tsx` and `RelayDeviceIngressModule.kt`. Sign-in used a local synthetic
      Supabase auth endpoint because the development build has no account.
+   - Upgrade checks for step 1: [`scripts/emulator/upgrade-check.sh`](../../scripts/emulator/upgrade-check.sh)
+     and [upgrade-checks.md](upgrade-checks.md). Seeds an old install, upgrades with `adb install -r`,
+     and requires every row to survive a normal upgrade, a kill during migration and a full database
+     volume. Pending an old and a slice 1 APK.
 5. **A fresh install in airplane mode can capture, read, sort, write a rule and quiet.**
    - `apps/mobile/features/inbox/api/localInbox.test.ts`: 201 derived captures are all reachable from
      the inbox read; today it stops at the newest 200 with no way to load older ones. Expected failure.
