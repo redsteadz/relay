@@ -56,6 +56,19 @@ ADR-0011 is amended in the change that implements these rules.
 Slices are reviewed separately and reach a real phone together, after the upgrade check passes on the
 emulator.
 
+Requirements added in the slice 1 review:
+
+- **Slice 1.** Revoking a device does not delete the archive; only deleting the account does. A failure
+  to open the derived store is logged and does not stop the app from opening.
+- **Slice 2.** A notification counts as saved only if the archived copy can be read back. An existing
+  unreadable row must not let a quiet rule clear the only good copy. After a failed save, the
+  notifications still on screen are captured again once saving works, without waiting for Android to
+  reconnect the listener.
+- **Slice 3.** The archive is read across every account that has used the phone, and with no account.
+  Messages that have only derived rows get their archive placeholder, so they are listed. One oversized
+  row must not stop its page from loading. If the upgrade cannot finish because storage is full, the
+  app says to free up space.
+
 ## Done When
 
 - Every expected-failure test listed in [testing](../operations/testing.md) passes as a normal test.
