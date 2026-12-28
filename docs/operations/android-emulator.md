@@ -28,6 +28,20 @@ the queue UI tree. Adding `--offline` enables airplane mode after JavaScript loa
 notifications are posted; adding `--stop` stops emulator and Metro when the run ends. A cold run
 with both takes under two minutes.
 
+## Upgrade run
+
+```bash
+scripts/emulator/upgrade.sh --new-apk new.apk
+```
+
+Installs the cached `01d5139` baseline APK, captures three fixture notifications through the real
+listener, upgrades with `adb install -r`, launches the new build, and saves database backups, raw
+database files, screenshots, UI trees and filtered logs under
+`~/.bloks/relay-emulator/runs/<timestamp>-upgrade-smoke/`. Use `--old-apk` for another baseline,
+`--messages N` for more seeded captures, `--no-metro` for a release APK, and `--stop` to stop the
+emulator afterwards. The development build loads JavaScript from Metro in the checkout the script
+runs from, so run it from the branch whose APK is under test.
+
 ## Evidence
 
 Every step saves under `~/.bloks/relay-emulator/runs/<timestamp>-smoke/`:
@@ -59,6 +73,8 @@ are sent base64 so long expanded text is not mangled by `adb shell`. See
 
 The current app still reads its inbox from the server and needs Metro in development builds. A
 fresh-install airplane-mode journey is ready for a release/local-first APK via `run.sh --offline`
-once the app no longer needs Metro or an account. The harness is local only and not wired into CI.
-The harness's build uses an x86_64-only development APK; the cached APK is
-`$RELAY_EMULATOR_HOME/apks/relay-development.apk` and rebuilds come from `scripts/emulator/build-app.sh`.
+once the app no longer needs Metro or an account. The harness is local only and not wired into CI;
+the Android module's JUnit/Robolectric tests do run in CI and via `pnpm test:android` (using
+`expo prebuild`, not this emulator). The harness's build uses an x86_64-only development APK; the
+cached APK is `$RELAY_EMULATOR_HOME/apks/relay-development.apk` and rebuilds come from
+`scripts/emulator/build-app.sh`.

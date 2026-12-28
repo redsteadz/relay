@@ -28,6 +28,10 @@ fi
 
 cd "$app_dir"
 RELAY_BUILD_VARIANT=development node node_modules/expo/bin/cli prebuild --platform android --clean
+if [[ -n "${RELAY_ANDROID_NDK_DIR:-}" ]]; then
+  [[ -f "$RELAY_ANDROID_NDK_DIR/source.properties" ]] || emulator_die "RELAY_ANDROID_NDK_DIR does not look like an NDK: $RELAY_ANDROID_NDK_DIR"
+  printf 'ndk.dir=%s\n' "$RELAY_ANDROID_NDK_DIR" > android/local.properties
+fi
 cd android
 # The emulator is x86_64; building only that ABI saves three native builds and hundreds of MB.
 RELAY_BUILD_VARIANT=development ./gradlew assembleDebug \

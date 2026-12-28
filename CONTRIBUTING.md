@@ -18,11 +18,14 @@ Direct pushes to `dev` and `main` are prohibited after repository bootstrap.
 
 Run `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build`. Never weaken
 a gate to make a change pass. Add a narrowly documented exception only when a platform tool cannot
-participate in the shared gate.
+participate in the shared gate. `pnpm test` stays JavaScript only (Vitest and Node tests); the
+Android module's JUnit/Robolectric tests run as `pnpm test:android`, which needs JDK 17 and Android
+SDK platform 36 but no NDK download because the runner points Gradle at a minimal stub.
 
-Pull-request CI runs formatting, lint, type checks, and unit tests. Database CI runs only for API,
-Pipeline, contract, crypto, script, or Supabase changes and skips redundant reset and full E2E steps.
-Use manual workflow dispatch for full builds and local E2E before releases or high-risk changes.
+Pull-request CI runs formatting, lint, type checks, and unit tests, plus the Android unit tests in
+their own job. Database CI runs only for API, Pipeline, contract, crypto, script, or Supabase changes
+and skips redundant reset and full E2E steps. Use manual workflow dispatch for full builds and
+local E2E before releases or high-risk changes.
 
 ## Sensitive Data
 
