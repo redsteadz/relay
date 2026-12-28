@@ -65,6 +65,10 @@ overridable with `GRADLE_USER_HOME` and `RELAY_PNPM_STORE_DIR`. The NDK and Grad
 downloaded on the first build; `install.sh` does not need them. The cached APK can be tested after
 those rebuild caches are removed.
 
+The Android unit tests use Robolectric, which ignores Gradle's own `-Dmaven.repo.local`. When
+`~/.m2` is read-only, export
+`JAVA_TOOL_OPTIONS=-Dmaven.repo.local=$HOME/.bloks/shared-caches/m2/repository` before running them.
+
 ## What a run leaves behind
 
 Each run writes to `~/.bloks/relay-emulator/runs/<UTC timestamp>-<flow>/`:
