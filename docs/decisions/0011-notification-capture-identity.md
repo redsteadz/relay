@@ -45,10 +45,12 @@ A new posting at a new post time is therefore a new arrival with its own capture
 text matches an earlier one. A listener reconnect that re-reads the same posting with the same key
 and post time reproduces the same identity and adds nothing.
 
-Ongoing and progress notifications (`FLAG_ONGOING_EVENT`, `CATEGORY_PROGRESS`, or a progress bar
-extra) are the exception to the repeat rule. Downloads and media players repost themselves
-constantly, so post time is excluded from their identity and they are stored again only when their
-text changes.
+Ongoing and progress notifications (`FLAG_ONGOING_EVENT`, `CATEGORY_PROGRESS`, a progress maximum
+above zero, or an indeterminate progress bar) are the exception to the repeat rule. A notification
+builder always writes progress extras, set to zero and not indeterminate, so the presence of those
+extras alone does not mean progress. Downloads and media players repost themselves constantly, so
+post time is excluded from their identity and they are stored again only when their text changes.
+Quiet rules keep their earlier guard: only `FLAG_ONGOING_EVENT` is left alone.
 
 Every text field Android supplies is extracted whole into the encrypted device record. The upload
 envelope keeps the same fields and length limits as before, so step 1 does not send new text or

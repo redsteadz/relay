@@ -168,8 +168,9 @@ class RelayNotificationListenerService : NotificationListenerService() {
       // notification's text, not its actions or its session, so the inbox copy of a call cannot
       // answer it and the copy of a route cannot resume it. Everywhere else, clearing a
       // notification costs the row and not the information -- which is what ADR-0021 rests on --
-      // and this is the one place that is untrue, so it is the one place still refused.
-      if (NotificationEnvelopeFactory.isOngoingOrProgress(notification.notification)) return
+      // and this is the one place that is untrue, so it is the one place still refused. Only
+      // FLAG_ONGOING_EVENT is checked here, matching what quiet rules cleared before step 1.
+      if (notification.notification.flags and Notification.FLAG_ONGOING_EVENT != 0) return
 
       val visible = NotificationEnvelopeFactory.view(notification.notification)
       val outcome = NotificationSilencePolicy.decide(

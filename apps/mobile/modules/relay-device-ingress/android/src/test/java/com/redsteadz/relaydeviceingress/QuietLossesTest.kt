@@ -7,7 +7,9 @@ import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -77,14 +79,26 @@ class QuietLossesTest {
     }
   }
 
-  private fun postedNotification(now: Long): StatusBarNotification {
-    val notification = Notification().apply {
+  private fun postedNotification(now: Long): StatusBarNotification = postedNotification(now, handBuiltNotification())
+
+  private fun handBuiltNotification(): Notification =
+    Notification().apply {
       extras = Bundle().apply {
         putCharSequence(Notification.EXTRA_TITLE, "Synthetic title")
         putCharSequence(Notification.EXTRA_TEXT, "Synthetic body")
       }
     }
-    return StatusBarNotification(
+
+  private fun realBuilderNotification(ongoing: Boolean = false): Notification =
+    NotificationCompat.Builder(context, "synthetic")
+      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setContentTitle("Synthetic title")
+      .setContentText("Synthetic body")
+      .setOngoing(ongoing)
+      .build()
+
+  private fun postedNotification(now: Long, notification: Notification): StatusBarNotification =
+    StatusBarNotification(
       packageName,
       packageName,
       1,
@@ -96,7 +110,6 @@ class QuietLossesTest {
       Process.myUserHandle(),
       now
     )
-  }
 
   @Test
   fun `a quiet rule does not act when the archive write fails`() {
@@ -227,6 +240,45 @@ class QuietLossesTest {
       assertTrue(
         "The rule should finish once the recaptured notification is safely archived",
         store.silenceOutcomes(tenant, 10).isNotEmpty()
+      )
+    }
+  }
+
+  @Test
+  fun `a quiet rule acts on a message built with the real notification builder`() {
+    val notification = realBuilderNotification()
+    assertFalse(NotificationEnvelopeFactory.isOngoingOrProgress(notification))
+    val service = Robolectric
+      .buildService(RelayNotificationListenerService::class.java)
+      .create()
+      .get()
+
+    service.onNotificationPosted(postedNotification(System.currentTimeMillis(), notification))
+
+    CaptureQueueStore(context).use { store ->
+      assertEquals(1, store.archiveCount(tenant))
+      assertTrue(
+        "A quiet rule should act on an ordinary message built by NotificationCompat",
+        store.silenceOutcomes(tenant, 10).isNotEmpty()
+      )
+    }
+  }
+
+  @Test
+  fun `a quiet rule leaves an ongoing notification alone`() {
+    val notification = realBuilderNotification(ongoing = true)
+    val service = Robolectric
+      .buildService(RelayNotificationListenerService::class.java)
+      .create()
+      .get()
+
+    service.onNotificationPosted(postedNotification(System.currentTimeMillis(), notification))
+
+    CaptureQueueStore(context).use { store ->
+      assertEquals(1, store.archiveCount(tenant))
+      assertTrue(
+        "An ongoing notification must still not be quieted",
+        store.silenceOutcomes(tenant, 10).isEmpty()
       )
     }
   }

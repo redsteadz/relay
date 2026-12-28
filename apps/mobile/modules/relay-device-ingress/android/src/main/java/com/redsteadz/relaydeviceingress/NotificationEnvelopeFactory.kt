@@ -173,18 +173,22 @@ internal object NotificationEnvelopeFactory {
   }
 
   /**
-   * Whether this notification is ongoing or carries a progress bar.
+   * Whether this notification is ongoing or actually shows progress.
    *
    * These repost themselves constantly. Their identity stays stable while their text is unchanged
    * so the archive does not fill with progress ticks; any change to the text is a new capture.
+   *
+   * Android's notification builders always populate the progress extras, with zero max and
+   * indeterminate false on an ordinary notification, so their presence alone means nothing. A
+   * notification counts as progress only when it carries a real bar (max above zero), is
+   * indeterminate, or is categorized as progress.
    */
   fun isOngoingOrProgress(notification: Notification): Boolean {
     if (notification.flags and Notification.FLAG_ONGOING_EVENT != 0) return true
     if (notification.category == Notification.CATEGORY_PROGRESS) return true
     val extras = notification.extras
-    return extras.containsKey(Notification.EXTRA_PROGRESS) ||
-      extras.containsKey(Notification.EXTRA_PROGRESS_MAX) ||
-      extras.containsKey(Notification.EXTRA_PROGRESS_INDETERMINATE)
+    if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0) return true
+    return extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
   }
 
   /**

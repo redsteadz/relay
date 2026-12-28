@@ -5,12 +5,16 @@ import android.app.Person
 import android.os.Bundle
 import android.os.Process
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
@@ -212,6 +216,63 @@ class SliceTwoCaptureTest {
       progressId,
       NotificationEnvelopeFactory.envelopeId(posted(progressChanged, postedAt + 6_000, 3))
     )
+  }
+
+  @Test
+  fun `a repeated message built with the real notification builder is a new arrival`() {
+    val context = RuntimeEnvironment.getApplication()
+    fun message(postedAt: Long): StatusBarNotification =
+      posted(
+        NotificationCompat.Builder(context, "synthetic")
+          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setContentTitle("Synthetic chat")
+          .setContentText("Same message")
+          .build(),
+        postedAt,
+        6
+      )
+    val first = message(1_800_000_000_000L)
+    val second = message(1_800_000_005_000L)
+    assertFalse(
+      "The real builder must not make an ordinary message look ongoing or in progress",
+      NotificationEnvelopeFactory.isOngoingOrProgress(first.notification)
+    )
+    assertNotEquals(
+      NotificationEnvelopeFactory.envelopeId(first),
+      NotificationEnvelopeFactory.envelopeId(second)
+    )
+  }
+
+  @Test
+  fun `a real progress bar keeps identity between ticks and changes with text`() {
+    val context = RuntimeEnvironment.getApplication()
+    fun download(progress: Int, text: String, postedAt: Long): StatusBarNotification =
+      posted(
+        NotificationCompat.Builder(context, "synthetic")
+          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setContentTitle("Download")
+          .setContentText(text)
+          .setProgress(100, progress, false)
+          .build(),
+        postedAt,
+        8
+      )
+    val first = download(10, "42%", 1_800_000_000_000L)
+    assertTrue(NotificationEnvelopeFactory.isOngoingOrProgress(first.notification))
+    assertEquals(
+      NotificationEnvelopeFactory.envelopeId(first),
+      NotificationEnvelopeFactory.envelopeId(download(40, "42%", 1_800_000_005_000L))
+    )
+    assertNotEquals(
+      NotificationEnvelopeFactory.envelopeId(first),
+      NotificationEnvelopeFactory.envelopeId(download(40, "43%", 1_800_000_005_000L))
+    )
+    val indeterminate =
+      NotificationCompat.Builder(context, "synthetic")
+        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setProgress(0, 0, true)
+        .build()
+    assertTrue(NotificationEnvelopeFactory.isOngoingOrProgress(indeterminate))
   }
 
   @Test

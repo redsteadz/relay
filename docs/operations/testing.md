@@ -41,7 +41,10 @@ issue numbers to be attached.
      every text field whole.
    - `SliceTwoCaptureTest.kt`: the device record keeps title, short and expanded text, text lines,
      conversation and historic messages, subtext, summary, sender list, group metadata and times
-     whole while uploads keep today's fields and bounds; SMS keeps a 40,000-character body.
+     whole while uploads keep today's fields and bounds; SMS keeps a 40,000-character body. Built
+     with `NotificationCompat.Builder` so Android populates its default progress extras, a repeated
+     message gets a new post time and identity, and a real progress bar keeps identity between
+     ticks until its text changes.
    - `GroupSummaryCaptureTest.kt`: a summary is archived without upload, listed when no child was
      captured, and hidden from the listing once a child from the same group is archived.
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../CaptureQueueLossesTest.kt`: text
@@ -79,7 +82,8 @@ issue numbers to be attached.
      archived content, neither a live quiet rule nor a deferred one acts, including when an
      existing archive row is unreadable. After a failed save, calling
      `retryPendingCaptures` records the notification once saving works, without reconnecting the
-     listener. Normal guards for slice 2.
+     listener. Built with `NotificationCompat.Builder`, an ordinary message is quieted while an
+     ongoing one is still left alone. Normal guards for slice 2.
 4. **An app update keeps every row.**
    - `apps/mobile/lib/local-store/durability.test.ts`: a version 1 store with a capture, its fact,
      event, classification, category, rule and hidden row upgrades to the current schema with every
