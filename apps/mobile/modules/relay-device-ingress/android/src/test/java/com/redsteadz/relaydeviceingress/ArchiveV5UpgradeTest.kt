@@ -34,6 +34,19 @@ class ArchiveV5UpgradeTest {
     try {
       db.execSQL(
         """
+        CREATE TABLE silence_outcome_history (
+          tenant_id TEXT NOT NULL,
+          envelope_id TEXT NOT NULL,
+          application_id TEXT NOT NULL,
+          filter_rule_id TEXT,
+          decision TEXT NOT NULL,
+          decided_at INTEGER NOT NULL,
+          PRIMARY KEY (tenant_id, envelope_id)
+        )
+        """.trimIndent()
+      )
+      db.execSQL(
+        """
         CREATE TABLE capture_archive (
           tenant_id TEXT NOT NULL,
           envelope_id TEXT NOT NULL,
@@ -79,7 +92,7 @@ class ArchiveV5UpgradeTest {
       assertTrue(columns.contains("group_summary"))
       assertEquals(1, store.archiveCount(tenant))
       assertTrue(store.archivedCopyReadable(tenant, id))
-      assertEquals(1, (store.archivePage(tenant, null, null, 10)["items"] as List<*>).size)
+      assertEquals(1, (store.archivePage(null, null, null, 10)["items"] as List<*>).size)
     } finally {
       store.close()
     }

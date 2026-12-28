@@ -27,9 +27,6 @@ import { assembleInbox, type InboxRows, type InboxVisibility } from "./inbox";
  * and a fact's value is stored as JSON text.
  */
 
-/** Matches the server read, so switching sources cannot change how much is shown. */
-const INBOX_PAGE_SIZE = 200;
-
 type LocalEventRow = {
   confidence: number | null;
   created_at: string;
@@ -103,35 +100,31 @@ async function readRows(database: LocalStore, tenantId: string): Promise<InboxRo
               temporal_status, date_ambiguity, requires_review
          FROM relay_events
         WHERE tenant_id = ?
-        ORDER BY created_at DESC
-        LIMIT ?`,
-      [tenantId, INBOX_PAGE_SIZE],
+        ORDER BY created_at DESC`,
+      [tenantId],
     ),
     database.getAllAsync<LocalFactRow>(
       `SELECT id, kind, certainty, value, uncertainty_reason, created_at, source_item_id
          FROM source_facts
         WHERE tenant_id = ?
-        ORDER BY created_at DESC
-        LIMIT ?`,
-      [tenantId, INBOX_PAGE_SIZE],
+        ORDER BY created_at DESC`,
+      [tenantId],
     ),
     database.getAllAsync<LocalSourceItemRow>(
       `SELECT id, source, application_id, sender, subject, occurred_at, processed_at, raw_expires_at,
               json_extract(attributes, '$.gmailThreadId') AS gmail_thread_id
          FROM source_items
         WHERE tenant_id = ?
-        ORDER BY created_at DESC
-        LIMIT ?`,
-      [tenantId, INBOX_PAGE_SIZE],
+        ORDER BY created_at DESC`,
+      [tenantId],
     ),
     // Superseded rows are history, exactly as server-side: only the current classification says
     // where a capture is now.
     database.getAllAsync<LocalClassificationRow>(
       `SELECT source_item_id, category_id, method, confidence, rationale, origin, filter_rule_id
          FROM classifications
-        WHERE tenant_id = ? AND superseded_at IS NULL
-        LIMIT ?`,
-      [tenantId, INBOX_PAGE_SIZE],
+        WHERE tenant_id = ? AND superseded_at IS NULL`,
+      [tenantId],
     ),
     database.getAllAsync<LocalCategoryRow>(
       "SELECT id, name, slug, quiet_by_default FROM categories WHERE tenant_id = ?",

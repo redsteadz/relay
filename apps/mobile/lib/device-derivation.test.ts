@@ -2,14 +2,16 @@ import type { IngressEnvelope } from "@relay/contracts";
 import { SOURCE_EVENT_EXTRACTOR_VERSION, SOURCE_FACT_NORMALIZER_VERSION } from "@relay/domain";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const getReadyCaptures = vi.hoisted(() => vi.fn());
+const getArchiveMetadataPage = vi.hoisted(() => vi.fn());
+const getArchiveEnvelopes = vi.hoisted(() => vi.fn());
 const derivedCaptureIds = vi.hoisted(() => vi.fn());
 const persistDerivedCapture = vi.hoisted(() => vi.fn());
-const pruneLocalStore = vi.hoisted(() => vi.fn());
 const openLocalStore = vi.hoisted(() => vi.fn());
 const localStoreSupported = vi.hoisted(() => vi.fn());
 
-vi.mock("../modules/relay-device-ingress", () => ({ default: { getReadyCaptures } }));
+vi.mock("../modules/relay-device-ingress", () => ({
+  default: { getArchiveEnvelopes, getArchiveMetadataPage },
+}));
 // The digest is delegated to WebCrypto so the fingerprints this pass produces are real values rather
 // than placeholders; expo-crypto itself is a native module and cannot load here.
 vi.mock("expo-crypto", () => ({
@@ -21,29 +23,53 @@ vi.mock("./local-store", () => ({
   localStoreSupported,
   openLocalStore,
   persistDerivedCapture,
-  pruneLocalStore,
 }));
 
-const { deriveQueuedCaptures } = await import("./device-derivation");
+const { deriveArchivedCaptures } = await import("./device-derivation");
 
-function queued(suffix: string): { attempts: number; envelope: IngressEnvelope } {
+function idFor(suffix: string): string {
+  return `20000000-0000-4000-8000-00000000${suffix}`;
+}
+
+function envelopeFor(suffix: string): IngressEnvelope {
   return {
-    attempts: 0,
-    envelope: {
-      schemaVersion: 1,
-      id: `20000000-0000-4000-8000-00000000${suffix}`,
-      occurredAt: "2026-09-27T10:00:00Z",
-      capturedAt: "2026-09-27T10:00:01Z",
-      source: {
-        kind: "notification",
-        externalId: `synthetic-${suffix}`,
-        applicationId: "com.example.app",
-      },
-      sender: "Example Bank",
-      subject: "Synthetic card purchase",
-      attributes: { amount: "14.20", currency: "USD" },
+    schemaVersion: 1,
+    id: idFor(suffix),
+    occurredAt: "2026-09-27T10:00:00Z",
+    capturedAt: "2026-09-27T10:00:01Z",
+    source: {
+      kind: "notification",
+      externalId: `synthetic-${suffix}`,
+      applicationId: "com.example.app",
     },
+    sender: "Example Bank",
+    subject: "Synthetic card purchase",
+    attributes: { amount: "14.20", currency: "USD" },
   };
+}
+
+function meta(suffix: string, profileId = "profile-a", status = "complete") {
+  return {
+    id: idFor(suffix),
+    profileId,
+    sourceKind: "notification",
+    capturedAt: 1_800_000_000_000,
+    status,
+  };
+}
+
+function envelopeEntry(suffix: string, profileId = "profile-a") {
+  return {
+    ...meta(suffix, profileId),
+    envelopeJson: JSON.stringify(envelopeFor(suffix)),
+  };
+}
+
+function page(
+  items: ReturnType<typeof meta>[],
+  nextCursor: { beforeCapturedAt: number; beforeProfileId: string; beforeId: string } | null = null,
+) {
+  return { items, nextCursor, hasMore: nextCursor !== null };
 }
 
 beforeEach(() => {
@@ -52,57 +78,94 @@ beforeEach(() => {
   openLocalStore.mockResolvedValue({});
   derivedCaptureIds.mockResolvedValue(new Set<string>());
   persistDerivedCapture.mockResolvedValue({ events: 1, facts: 4 });
-  pruneLocalStore.mockResolvedValue(0);
+  getArchiveEnvelopes.mockImplementation((entries: Array<{ id: string; profileId: string }>) =>
+    Promise.resolve(
+      entries.map((entry) => {
+        const suffix = entry.id.slice(-4);
+        return envelopeEntry(suffix, entry.profileId);
+      }),
+    ),
+  );
 });
 
-describe("deriveQueuedCaptures", () => {
-  it("derives every queued capture without pruning anything automatically", async () => {
-    getReadyCaptures.mockResolvedValue([queued("0001"), queued("0002")]);
+describe("deriveArchivedCaptures", () => {
+  it("derives every archived capture across every profile in pages", async () => {
+    getArchiveMetadataPage
+      .mockResolvedValueOnce(
+        page([meta("0001"), meta("0002")], {
+          beforeCapturedAt: 1_800_000_000_000,
+          beforeProfileId: "profile-a",
+          beforeId: idFor("0002"),
+        }),
+      )
+      .mockResolvedValueOnce(page([meta("0003", "profile-b")]));
 
-    await expect(deriveQueuedCaptures("tenant-a", 1_000)).resolves.toEqual({
-      derived: 2,
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
+      derived: 3,
       notDerivable: 0,
       skipped: 0,
     });
-    expect(persistDerivedCapture).toHaveBeenCalledTimes(2);
-    // Step 1 removed automatic retention: only the person deletes rows.
-    expect(pruneLocalStore).not.toHaveBeenCalled();
+    expect(getArchiveMetadataPage).toHaveBeenCalledTimes(2);
+    expect(getArchiveEnvelopes).toHaveBeenCalledTimes(2);
+    expect(persistDerivedCapture).toHaveBeenCalledTimes(3);
+    expect(persistDerivedCapture.mock.calls[2]?.[1]).toBe("profile-b");
   });
 
-  it("skips a capture already derived at the current versions", async () => {
-    const entry = queued("0003");
-    getReadyCaptures.mockResolvedValue([entry]);
-    derivedCaptureIds.mockResolvedValue(new Set([entry.envelope.id]));
+  it("asks for already-derived captures per profile and decrypts only the rest", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(
+      page([meta("0004", "profile-a"), meta("0005", "profile-b")]),
+    );
+    derivedCaptureIds.mockImplementation((_store: unknown, profileId: string) =>
+      Promise.resolve(profileId === "profile-a" ? new Set([idFor("0004")]) : new Set()),
+    );
 
-    await expect(deriveQueuedCaptures("tenant-a")).resolves.toEqual({
-      derived: 0,
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
+      derived: 1,
       notDerivable: 0,
       skipped: 1,
     });
-    expect(persistDerivedCapture).not.toHaveBeenCalled();
-    // Nothing was written, so nothing needs sweeping.
-    expect(pruneLocalStore).not.toHaveBeenCalled();
-  });
-
-  it("asks for already-derived captures at the versions it is about to produce", async () => {
-    getReadyCaptures.mockResolvedValue([queued("0004")]);
-
-    await deriveQueuedCaptures("tenant-a");
-
     expect(derivedCaptureIds).toHaveBeenCalledWith(
       {},
-      "tenant-a",
+      "profile-a",
       SOURCE_FACT_NORMALIZER_VERSION,
       SOURCE_EVENT_EXTRACTOR_VERSION,
     );
+    expect(derivedCaptureIds).toHaveBeenCalledWith(
+      {},
+      "profile-b",
+      SOURCE_FACT_NORMALIZER_VERSION,
+      SOURCE_EVENT_EXTRACTOR_VERSION,
+    );
+    // The already-derived row was never handed to decryption.
+    expect(getArchiveEnvelopes).toHaveBeenCalledWith([
+      { id: idFor("0005"), profileId: "profile-b" },
+    ]);
+    expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
   });
 
-  it("counts a capture the contract rejects and still derives the rest", async () => {
-    const broken = queued("0005");
-    broken.envelope = { ...broken.envelope, id: "not-a-uuid" };
-    getReadyCaptures.mockResolvedValue([broken, queued("0006")]);
+  it("does no decryption at all when every row is already derived", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0009"), meta("0010")]));
+    derivedCaptureIds.mockResolvedValue(new Set([idFor("0009"), idFor("0010")]));
 
-    await expect(deriveQueuedCaptures("tenant-a")).resolves.toEqual({
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
+      derived: 0,
+      notDerivable: 0,
+      skipped: 2,
+    });
+    expect(getArchiveEnvelopes).not.toHaveBeenCalled();
+  });
+
+  it("counts an invalid envelope and still derives the rest", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0006"), meta("0007")]));
+    getArchiveEnvelopes.mockResolvedValueOnce([
+      {
+        ...meta("0006"),
+        envelopeJson: JSON.stringify({ id: "not-a-uuid" }),
+      },
+      envelopeEntry("0007"),
+    ]);
+
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 1,
       notDerivable: 1,
       skipped: 0,
@@ -110,60 +173,45 @@ describe("deriveQueuedCaptures", () => {
     expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
   });
 
-  it("does nothing when the queue is empty", async () => {
-    getReadyCaptures.mockResolvedValue([]);
+  it("skips rows with no readable envelope without opening the local store or decrypting", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0008", "profile-a", "too-large")]));
 
-    await expect(deriveQueuedCaptures("tenant-a")).resolves.toEqual({
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 0,
       notDerivable: 0,
       skipped: 0,
     });
     expect(openLocalStore).not.toHaveBeenCalled();
+    expect(getArchiveEnvelopes).not.toHaveBeenCalled();
   });
 
   it("does nothing on a platform without a local store", async () => {
     localStoreSupported.mockReturnValue(false);
 
-    await expect(deriveQueuedCaptures("tenant-a")).resolves.toEqual({
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 0,
       notDerivable: 0,
       skipped: 0,
     });
-    expect(getReadyCaptures).not.toHaveBeenCalled();
+    expect(getArchiveMetadataPage).not.toHaveBeenCalled();
   });
 
-  it("reports one incident and returns an empty pass when the queue cannot be read", async () => {
+  it("reports one incident and returns an empty pass when the archive cannot be read", async () => {
     const loggedError = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    getReadyCaptures.mockRejectedValue(new Error("synthetic native detail"));
+    getArchiveMetadataPage.mockRejectedValue(new Error("synthetic native detail"));
 
-    // A failed derivation must not fail the sync that was about to upload.
-    await expect(deriveQueuedCaptures("tenant-a")).resolves.toEqual({
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 0,
       notDerivable: 0,
       skipped: 0,
     });
 
     expect(loggedError).toHaveBeenCalledOnce();
-    const entry = JSON.parse(loggedError.mock.calls[0]?.[0] as string) as Record<string, unknown>;
-    expect(entry).toMatchObject({
+    const output = JSON.parse(loggedError.mock.calls[0]?.[0] as string) as Record<string, unknown>;
+    expect(output).toMatchObject({
       event: "background.capture_derivation_failed",
       error: { code: "CAPTURE_DERIVATION_FAILED" },
     });
     expect(loggedError.mock.calls[0]?.[0]).not.toContain("synthetic native detail");
-    expect(loggedError.mock.calls[0]?.[0]).not.toContain("tenant-a");
-  });
-
-  it("passes the capture's own envelope to persistence", async () => {
-    const entry = queued("0007");
-    getReadyCaptures.mockResolvedValue([entry]);
-
-    await deriveQueuedCaptures("tenant-a");
-
-    const call = persistDerivedCapture.mock.calls[0] as
-      [unknown, string, IngressEnvelope, { factSetFingerprint: string }] | undefined;
-    expect(call?.[1]).toBe("tenant-a");
-    expect(call?.[2]).toEqual(entry.envelope);
-    // A real fingerprint, so the pass is persisting what it derived rather than a placeholder.
-    expect(call?.[3].factSetFingerprint).toMatch(/^[0-9a-f]{64}$/u);
   });
 });

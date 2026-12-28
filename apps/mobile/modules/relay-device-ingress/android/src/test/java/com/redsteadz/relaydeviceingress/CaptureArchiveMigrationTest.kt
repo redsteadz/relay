@@ -171,10 +171,14 @@ class CaptureArchiveMigrationTest {
       assertEquals("""{"body":"expired body"}""", content["expired-1"])
       assertEquals("""{"body":"content only"}""", content["content-only-1"])
 
-      val page = store.archivePage(tenant, null, null, 10)
+      val page = store.archivePage(null, null, null, 10)
       val items = page["items"] as List<*>
-      assertEquals(5, items.size)
+      assertEquals(6, items.size)
       assertEquals(false, page["hasMore"])
+      assertEquals(
+        setOf(tenant, secondTenant),
+        items.map { (it as Map<*, *>)["profileId"] as String }.toSet()
+      )
       val states = items.map { (it as Map<*, *>)["status"] as String }
       assertTrue(states.contains(ARCHIVE_COMPLETE))
       assertTrue(states.contains(ARCHIVE_INCOMPLETE))
@@ -228,7 +232,7 @@ class CaptureArchiveMigrationTest {
       )
       store.recordDerivedOnlyArchiveEntry(tenant, "derived-1", "notification", now + 10)
 
-      val first = store.archivePage(tenant, null, null, 4)
+      val first = store.archivePage(null, null, null, 4)
       val firstItems = first["items"] as List<*>
       assertEquals(4, firstItems.size)
       assertEquals(true, first["hasMore"])
@@ -241,8 +245,8 @@ class CaptureArchiveMigrationTest {
 
       val last = firstItems.last() as Map<*, *>
       val second = store.archivePage(
-        tenant,
         last["capturedAt"] as Long,
+        last["profileId"] as String,
         last["id"] as String,
         4
       )

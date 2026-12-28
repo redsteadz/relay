@@ -67,11 +67,35 @@ What a capture said therefore stays on the device that captured it. The permanen
 keeps every text field Android supplies whole: title, short and expanded text, conversation and
 historic messages, text lines, subtext, summary, senders, package id, notification key, group key,
 summary flag, post and capture times. Uploads still carry the older envelope fields and length
-limits. The inbox reads the record through `getRetainedCaptureContent` (and, from slice 3,
-`getArchivePage`) for a prepared tenant, decrypting on demand, and never writes it to logs,
-JavaScript storage, or the network. A row that fails to decrypt stays in the archive marked
-unreadable rather than being deleted, and a failed archive or read-back never lets a quiet rule clear
-the notification.
+limits. The inbox reads the archive through `getArchivePage`, which spans every profile that has
+used the phone and needs no prepared tenant or account, so signing out still reads everything. Pages
+are keyset ordered by `(capturedAt, profileId, id)`, date bounds narrow the scan in SQL, and
+decryption happens outside the capture lock so a page read never stalls the notification listener.
+Rows that fail to decrypt stay marked `unreadable`; rows saved intact but above the display read
+limit are marked `too-large`, separate from `unreadable`, and one such row never stops its page.
+Each page carries `quiet`, true only when a recorded quiet decision was `dismissed` or `snoozed`, so
+Quiet is not guessed from Needs you and one message can be in both lists. Derived-only local rows
+get archive placeholders through `recordDerivedOnlyArchiveEntries` so they stay listed. Derivation
+reads metadata without decrypting through `getArchiveMetadataPage`, skips rows already derived at
+the current normalizer and extractor versions, and asks `getArchiveEnvelopes` to decrypt only the
+rest, also outside the capture lock. Decrypted values stay on the device and are never written to
+logs, JavaScript storage, or the network. A failed archive or read-back never lets a quiet rule
+clear the notification.
+
+The archive inbox read in `features/inbox/api/archiveInbox.ts` applies app, category, date and
+reason filters while scanning the archive, not just the loaded page. Each call checks at most 200
+messages and returns results so far with a cursor, so a rare match or a filter with no matches does
+not scan the whole archive in one call; a page can be empty while `hasMore` is true. `getStorageStatus`
+reports free space and the low-space warning below 500 MB free with a 64 MB write reserve. A
+storage-full upgrade failure is reported as `DEVICE_STORAGE_FULL` so the app says to free up space;
+existing rows stay untouched for a retry. `getApplicationIcons` returns small PNG data URIs read
+from the phone's package manager for package names, and `getDefaultSmsPackageName` gives the phone's
+SMS app package through `Telephony.Sms.getDefaultSmsPackage` for the Texts icon; both stay on the
+device and uninstalled packages are omitted for a letter tile.
+
+The legacy upload queue is still read in batches of 50 per pass, oldest first, so a large backlog
+does not load all at once; acknowledged rows leave the queue and the next pass continues with the
+next batch.
 
 The native stores use AES-256-GCM ciphertext in SQLite under a per-tenant key that is
 non-exportable Android Keystore material; tenant/envelope identity is authenticated as associated

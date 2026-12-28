@@ -1,0 +1,254 @@
+package com.redsteadz.relaydeviceingress
+
+import android.content.Context
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/** Step 1 slice 3: reading every profile's archive, including oversized and derived-only rows. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class ArchiveReadTest {
+  private val tenantA = "78000000-0000-4000-8000-000000000012"
+  private val tenantB = "78000000-0000-4000-8000-000000000013"
+  private lateinit var context: Context
+  private lateinit var store: CaptureQueueStore
+  private var now = System.currentTimeMillis()
+
+  @Before
+  fun setUp() {
+    installFakeAndroidKeyStore()
+    context = RuntimeEnvironment.getApplication()
+    store = CaptureQueueStore(context)
+    store.clearTenant(tenantA)
+    store.clearTenant(tenantB)
+  }
+
+  private fun archive(
+    tenantId: String,
+    id: String,
+    capturedAt: Long,
+    body: String = "Body $id",
+    app: String = "com.example.syntheticchat"
+  ) {
+    val envelope = """{"id":"$id","occurredAt":"2026-12-28T10:00:00Z","source":{"kind":"notification","applicationId":"$app"},"subject":"Subject $id","body":"$body"}"""
+    val content = """{"subject":"Subject $id","body":"$body"}"""
+    store.archiveCapture(tenantId, id, "notification", capturedAt, envelope, content)
+  }
+
+  private fun pageKeys(page: Map<String, Any>): List<Triple<Long, String, String>> =
+    (page["items"] as List<*>).map { item ->
+      val row = item as Map<*, *>
+      Triple(row["capturedAt"] as Long, row["profileId"] as String, row["id"] as String)
+    }
+
+  @Test
+  fun `pages the archive across every account with no prepared tenant`() {
+    archive(tenantA, "a-old", now)
+    archive(tenantB, "b-old", now)
+    archive(tenantA, "a-new", now + 10)
+    archive(tenantB, "b-new", now + 10)
+
+    val seen = mutableListOf<Triple<Long, String, String>>()
+    var page = store.archivePage(null, null, null, 2)
+    seen += pageKeys(page)
+    assertEquals(true, page["hasMore"])
+    while (page["hasMore"] == true) {
+      val last = (page["items"] as List<*>).last() as Map<*, *>
+      page = store.archivePage(
+        last["capturedAt"] as Long,
+        last["profileId"] as String,
+        last["id"] as String,
+        2
+      )
+      seen += pageKeys(page)
+    }
+
+    assertEquals(4, seen.size)
+    assertEquals(4, seen.toSet().size)
+    assertEquals(setOf(tenantA, tenantB), seen.map { it.second }.toSet())
+    assertTrue(seen.contains(Triple(now + 10, tenantA, "a-new")))
+    assertTrue(seen.contains(Triple(now + 10, tenantB, "b-new")))
+  }
+
+  @Test
+  fun `an oversized row is reported as too-large without stopping its page or deleting it`() {
+    archive(tenantA, "normal", now + 3)
+    archive(tenantA, "oversized", now + 2, body = "x".repeat(1_600_000))
+    archive(tenantA, "corrupt", now + 1)
+    store.writableDatabase.execSQL(
+      "UPDATE capture_archive SET content_ciphertext = ? WHERE tenant_id=? AND envelope_id=?",
+      arrayOf(byteArrayOf(0, 1, 2, 3), tenantA, "corrupt")
+    )
+
+    val page = store.archivePage(null, null, null, 10)
+    val items = page["items"] as List<*>
+    assertEquals(3, items.size)
+    val byId = items.associate { (it as Map<*, *>)["id"] as String to it["status"] as String }
+    assertEquals(ARCHIVE_COMPLETE, byId["normal"])
+    assertEquals(ARCHIVE_TOO_LARGE, byId["oversized"])
+    assertEquals(ARCHIVE_UNREADABLE, byId["corrupt"])
+    assertFalse("too-large must be separate from unreadable", byId["oversized"] == byId["corrupt"])
+
+    assertTrue(
+      store.readableDatabase.rawQuery(
+        "SELECT COUNT(*) FROM capture_archive WHERE tenant_id=? AND envelope_id='oversized'",
+        arrayOf(tenantA)
+      ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) == 1 }
+    )
+  }
+
+  @Test
+  fun `bulk placeholders list derived-only rows without overwriting a real capture`() {
+    archive(tenantA, "real-1", now + 5)
+
+    store.recordDerivedOnlyArchiveEntries(
+      listOf(
+        mapOf(
+          "profileId" to tenantA,
+          "id" to "derived-a",
+          "sourceKind" to "notification",
+          "capturedAt" to now
+        ),
+        mapOf(
+          "profileId" to tenantB,
+          "id" to "derived-b",
+          "sourceKind" to "sms",
+          "capturedAt" to now + 1
+        ),
+        mapOf(
+          "profileId" to tenantA,
+          "id" to "real-1",
+          "sourceKind" to "notification",
+          "capturedAt" to now + 5
+        )
+      )
+    )
+
+    val items = store.archivePage(null, null, null, 10)["items"] as List<*>
+    val byKey = items.associate {
+      val row = it as Map<*, *>
+      "${row["profileId"]}:${row["id"]}" to row["status"] as String
+    }
+    assertEquals(3, byKey.size)
+    assertEquals(ARCHIVE_DERIVED_ONLY, byKey["$tenantA:derived-a"])
+    assertEquals(ARCHIVE_DERIVED_ONLY, byKey["$tenantB:derived-b"])
+    assertEquals(ARCHIVE_COMPLETE, byKey["$tenantA:real-1"])
+  }
+
+  @Test
+  fun `candidate metadata walks every account and envelopes decrypt only chosen readable rows`() {
+    archive(tenantA, "env-a", now + 3)
+    archive(tenantB, "env-b", now + 2)
+    archive(tenantA, "env-corrupt", now + 1)
+    store.writableDatabase.execSQL(
+      "UPDATE capture_archive SET envelope_ciphertext = ? WHERE tenant_id=? AND envelope_id=?",
+      arrayOf(byteArrayOf(0, 1, 2, 3), tenantA, "env-corrupt")
+    )
+    store.recordDerivedOnlyArchiveEntry(tenantB, "derived-only", "notification", now)
+
+    val first = store.archiveCandidatePage(null, null, null, 3)
+    assertEquals(3, (first["items"] as List<*>).size)
+    assertEquals(true, first["hasMore"])
+    val secondLast = (first["items"] as List<*>).last() as Map<*, *>
+    val second = store.archiveCandidatePage(
+      secondLast["capturedAt"] as Long,
+      secondLast["profileId"] as String,
+      secondLast["id"] as String,
+      3
+    )
+    val rows = ((first["items"] as List<*>) + (second["items"] as List<*>))
+      .associateBy { (it as Map<*, *>)["id"] as String }
+    assertEquals(4, rows.size)
+    // Metadata pages never carry decrypted content or blobs.
+    assertTrue(rows.values.none { it as Map<*, *>; it.containsKey("envelopeJson") })
+    assertEquals(ARCHIVE_COMPLETE, (rows["env-a"] as Map<*, *>)["status"])
+    assertEquals(ARCHIVE_COMPLETE, (rows["env-corrupt"] as Map<*, *>)["status"])
+    assertEquals(ARCHIVE_DERIVED_ONLY, (rows["derived-only"] as Map<*, *>)["status"])
+
+    val envelopes = store.archiveEnvelopes(
+      listOf(
+        mapOf("profileId" to tenantA, "id" to "env-a"),
+        mapOf("profileId" to tenantB, "id" to "env-b"),
+        mapOf("profileId" to tenantA, "id" to "env-corrupt"),
+        mapOf("profileId" to tenantB, "id" to "derived-only"),
+        mapOf("profileId" to tenantA, "id" to "missing")
+      )
+    ).associateBy { (it as Map<*, *>)["id"] as String }
+    assertEquals(4, envelopes.size)
+    assertNotNull((envelopes["env-a"] as Map<*, *>)["envelopeJson"])
+    assertNotNull((envelopes["env-b"] as Map<*, *>)["envelopeJson"])
+    val corrupt = envelopes["env-corrupt"] as Map<*, *>
+    assertEquals(ARCHIVE_UNREADABLE, corrupt["status"])
+    assertNull(corrupt["envelopeJson"])
+    val derived = envelopes["derived-only"] as Map<*, *>
+    assertEquals(ARCHIVE_DERIVED_ONLY, derived["status"])
+    assertNull(derived["envelopeJson"])
+  }
+
+  @Test
+  fun `quiet comes only from recorded dismissed or snoozed decisions`() {
+    archive(tenantA, "dismissed-row", now + 4)
+    archive(tenantA, "snoozed-row", now + 3)
+    archive(tenantB, "declined-row", now + 2)
+    archive(tenantA, "plain-row", now + 1)
+    store.recordSilenceOutcome(
+      tenantA, "dismissed-row", "com.example.syntheticchat", "rule", "dismissed", now
+    )
+    store.recordSilenceOutcome(
+      tenantA, "snoozed-row", "com.example.syntheticchat", "rule", "snoozed", now
+    )
+    store.recordSilenceOutcome(
+      tenantB, "declined-row", "com.example.syntheticchat", "rule", "declined", now
+    )
+
+    val rows = (store.archivePage(null, null, null, 10)["items"] as List<*>)
+      .associate { (it as Map<*, *>)["id"] as String to it["quiet"] as Boolean }
+    assertEquals(true, rows["dismissed-row"])
+    assertEquals(true, rows["snoozed-row"])
+    assertEquals(false, rows["declined-row"])
+    assertEquals(false, rows["plain-row"])
+  }
+
+  @Test
+  fun `date bounds narrow the archive scan with inclusive lower and exclusive upper`() {
+    archive(tenantA, "too-old", now)
+    archive(tenantA, "at-lower", now + 100)
+    archive(tenantA, "inside", now + 200)
+    archive(tenantA, "at-upper", now + 300)
+
+    val page = store.archivePage(null, null, null, 10, now + 100, now + 300)
+    val ids = (page["items"] as List<*>).map { (it as Map<*, *>)["id"] as String }
+    assertEquals(listOf("inside", "at-lower"), ids)
+    assertEquals(false, page["hasMore"])
+  }
+
+  @Test
+  fun `archive reads do not hold the capture lock`() {
+    val source = listOf(
+      java.io.File("src/main/java/com/redsteadz/relaydeviceingress/RelayDeviceIngressModule.kt"),
+      java.io.File(
+        "apps/mobile/modules/relay-device-ingress/android/src/main/java/" +
+          "com/redsteadz/relaydeviceingress/RelayDeviceIngressModule.kt"
+      )
+    ).first { it.exists() }.readText()
+    for (name in listOf("getArchivePage", "getArchiveMetadataPage", "getArchiveEnvelopes")) {
+      val start = source.indexOf("AsyncFunction(\"$name\")")
+      assertTrue("missing $name", start >= 0)
+      val next = source.indexOf("AsyncFunction(", start + 1)
+      val block = if (next < 0) source.substring(start) else source.substring(start, next)
+      assertFalse(
+        "$name must decrypt outside the capture lock",
+        block.contains("synchronized(NotificationCaptureStateLock)")
+      )
+    }
+  }
+}

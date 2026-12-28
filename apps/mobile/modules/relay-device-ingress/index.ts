@@ -1,4 +1,5 @@
 import Constants from "expo-constants";
+import { AppError } from "@relay/observability";
 import {
   ingressEnvelopeSchema,
   notificationSilenceDecisionSchema,
@@ -15,12 +16,19 @@ import buildConstants from "../../config/build.constants.json";
 import { demoDeviceIngress } from "../../lib/demo/device-ingress";
 import { demoModeEnabled } from "../../lib/demo/mode";
 import { normalizeNotificationAppChoices } from "../../lib/notification-capture";
+import { DEVICE_STORAGE_FULL_CODE, isStorageFullError } from "./errors";
 import NativeRelayDeviceIngress, {
   type ArchiveCursor,
+  type ArchiveEnvelopeItem,
+  type ArchiveEnvelopeRequest,
+  type ArchiveMetadataItem,
+  type ArchiveMetadataPage,
   type ArchivePage,
   type ArchiveReadItem,
   type ArchiveReadStatus,
   type CaptureEnqueuedEvent,
+  type DerivedArchivePlaceholder,
+  type DeviceStorageStatus,
   type NativeDeviceCapabilities,
   type NativePendingSilence,
   type NativeSilenceOutcome,
@@ -30,14 +38,21 @@ import NativeRelayDeviceIngress, {
   type SmsSenderChoice,
 } from "./src/RelayDeviceIngressModule";
 
+export { DEVICE_STORAGE_FULL_CODE, isStorageFullError } from "./errors";
 export type RelayBuildVariant = keyof typeof buildConstants.buildVariants;
 export type DeviceCapabilities = NativeDeviceCapabilities & { buildVariant: RelayBuildVariant };
 export type {
   ArchiveCursor,
+  ArchiveEnvelopeItem,
+  ArchiveEnvelopeRequest,
+  ArchiveMetadataItem,
+  ArchiveMetadataPage,
   ArchivePage,
   ArchiveReadItem,
   ArchiveReadStatus,
   CaptureEnqueuedEvent,
+  DerivedArchivePlaceholder,
+  DeviceStorageStatus,
   NativePendingSilence,
   NotificationCapturePreview,
   SelectableNotificationApp,
@@ -224,28 +239,30 @@ const RelayDeviceIngress = {
     return content;
   },
   /**
-   * One page of permanent archived messages, newest first.
+   * One page of permanent archived messages across every account, newest first.
    *
-   * The inbox read API for slice 3: pass `cursor = null` for the newest page, then the previous
-   * page's `nextCursor` to load older messages. Every archived row is returned, including
-   * incomplete and unreadable ones; rows are never skipped or deleted on read failure. Returns an
-   * empty page on platforms or demo builds with no archive.
+   * Needs no tenant and no prepared state, so it answers signed in or out. Pass `cursor = null`
+   * for the newest page, then the previous page's `nextCursor` to load older messages. Every
+   * archived row is returned, including incomplete, unreadable, derived-only and too-large ones;
+   * rows are never skipped or deleted on read failure. Returns an empty page on platforms or demo
+   * builds with no archive.
    */
   async getArchivePage(
-    tenantId: string,
     cursor: ArchiveCursor | null = null,
     limit = 50,
+    dateBounds: { fromCapturedAt?: number; toCapturedAt?: number } = {},
   ): Promise<ArchivePage> {
     if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
       return { hasMore: false, items: [], nextCursor: null };
     }
     const page = await NativeRelayDeviceIngress.getArchivePage(
-      tenantId,
       cursor?.beforeCapturedAt ?? null,
+      cursor?.beforeProfileId ?? null,
       cursor?.beforeId ?? null,
       limit,
-      currentCaptureGeneration(),
+      dateBounds.fromCapturedAt ?? null,
+      dateBounds.toCapturedAt ?? null,
     );
     const items = page.items;
     const last = items.at(-1);
@@ -254,9 +271,92 @@ const RelayDeviceIngress = {
       items,
       nextCursor:
         page.hasMore && last !== undefined
-          ? { beforeCapturedAt: last.capturedAt, beforeId: last.id }
+          ? {
+              beforeCapturedAt: last.capturedAt,
+              beforeProfileId: last.profileId,
+              beforeId: last.id,
+            }
           : null,
     };
+  },
+  /**
+   * One page of archive metadata across every account for derivation, with nothing decrypted.
+   *
+   * The derivation pass checks which rows are already derived at the current versions against this
+   * page, then asks for envelopes only for the rest.
+   */
+  async getArchiveMetadataPage(
+    cursor: ArchiveCursor | null = null,
+    limit = 200,
+  ): Promise<ArchiveMetadataPage> {
+    if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { hasMore: false, items: [], nextCursor: null };
+    }
+    const page = await NativeRelayDeviceIngress.getArchiveMetadataPage(
+      cursor?.beforeCapturedAt ?? null,
+      cursor?.beforeProfileId ?? null,
+      cursor?.beforeId ?? null,
+      limit,
+    );
+    const items = page.items;
+    const last = items.at(-1);
+    return {
+      hasMore: page.hasMore,
+      items,
+      nextCursor:
+        page.hasMore && last !== undefined
+          ? {
+              beforeCapturedAt: last.capturedAt,
+              beforeProfileId: last.profileId,
+              beforeId: last.id,
+            }
+          : null,
+    };
+  },
+  /**
+   * Decrypts envelopes only for the chosen archive rows across every account.
+   * A row without a readable envelope omits `envelopeJson` rather than failing the batch.
+   */
+  async getArchiveEnvelopes(
+    entries: readonly ArchiveEnvelopeRequest[],
+  ): Promise<ArchiveEnvelopeItem[]> {
+    if (entries.length === 0) return [];
+    if (demoModeEnabled()) return [];
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return [];
+    return NativeRelayDeviceIngress.getArchiveEnvelopes(
+      entries.map((entry) => ({ id: entry.id, profileId: entry.profileId })),
+    );
+  },
+  /** Records archive placeholders for derived-only local rows, leaving captures untouched. */
+  async recordDerivedOnlyArchiveEntries(
+    entries: readonly DerivedArchivePlaceholder[],
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    if (demoModeEnabled()) return;
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return;
+    await NativeRelayDeviceIngress.recordDerivedOnlyArchiveEntries([...entries]);
+  },
+  /** Free disk space and the low-space warning threshold used by the inbox. */
+  async getStorageStatus(): Promise<DeviceStorageStatus> {
+    if (demoModeEnabled()) return demoDeviceIngress.getStorageStatus();
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { freeBytes: 0, lowSpace: false, writeReserveBytes: 0 };
+    }
+    return NativeRelayDeviceIngress.getStorageStatus();
+  },
+  /** Real app icons by package name as small PNG data URIs, read on the phone only. */
+  async getApplicationIcons(packageNames: readonly string[]): Promise<Record<string, string>> {
+    if (packageNames.length === 0) return {};
+    if (demoModeEnabled()) return demoDeviceIngress.getApplicationIcons(packageNames);
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return {};
+    return NativeRelayDeviceIngress.getApplicationIcons([...packageNames]);
+  },
+  /** The phone's default SMS app package, for the Texts icon. */
+  async getDefaultSmsPackageName(): Promise<string | undefined> {
+    if (demoModeEnabled()) return demoDeviceIngress.getDefaultSmsPackageName();
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return undefined;
+    return (await NativeRelayDeviceIngress.getDefaultSmsPackageName()) ?? undefined;
   },
   /**
    * Opens Android's own notification settings for one application.
@@ -422,11 +522,25 @@ const RelayDeviceIngress = {
       return;
     }
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return;
-    await NativeRelayDeviceIngress.prepareNotificationCaptureState(
-      tenantId ?? null,
-      cleanupTenantId ?? null,
-      generation,
-    );
+    try {
+      await NativeRelayDeviceIngress.prepareNotificationCaptureState(
+        tenantId ?? null,
+        cleanupTenantId ?? null,
+        generation,
+      );
+    } catch (error: unknown) {
+      if (isStorageFullError(error)) {
+        throw new AppError("Phone storage is full", {
+          category: "database",
+          cause: error,
+          code: DEVICE_STORAGE_FULL_CODE,
+          integration: "relay-device-ingress",
+          operation: "prepareNotificationCaptureState",
+          retryable: true,
+        });
+      }
+      throw error;
+    }
     if (preparedCaptureGeneration === undefined || generation > preparedCaptureGeneration) {
       preparedCaptureGeneration = generation;
     }

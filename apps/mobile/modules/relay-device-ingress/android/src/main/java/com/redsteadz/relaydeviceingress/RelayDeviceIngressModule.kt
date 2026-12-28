@@ -8,6 +8,7 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.WindowManager
 import expo.modules.kotlin.activityresult.AppContextActivityResultLauncher
+import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
@@ -415,8 +416,16 @@ class RelayDeviceIngressModule : Module() {
         }
         NotificationCaptureStateLock.latestPreparationGeneration = preparationGeneration
         // Opening the store runs the one-time archive copy before capture preparation is ready.
-        // A failure (for example full storage) propagates and leaves every old row untouched.
-        queue.ensureMigrated()
+        // A full disk is reported with its own code so the app can say to free up space; every old
+        // row stays untouched for a retry.
+        try {
+          queue.ensureMigrated()
+        } catch (error: RuntimeException) {
+          if (DeviceStorage.isFullError(error)) {
+            throw CodedException("ERR_STORAGE_FULL", "Phone storage is full", error)
+          }
+          throw error
+        }
         // Signing out or switching accounts never deletes or hides captures. Previous tenant ids
         // stay in place in the archive, local store and per-tenant settings; nothing is cleared.
         NotificationCaptureStateLock.preparedTenantId = tenantId
@@ -493,24 +502,69 @@ class RelayDeviceIngressModule : Module() {
     }
 
     /**
-     * One page of the permanent archive, newest first.
+     * One page of the permanent archive across every profile that has used this phone.
      *
-     * The read API for the inbox from slice 3 onward: keyset cursor on (capturedAt, id), every row
-     * including incomplete and unreadable ones, and no 200-row cap. Decryption happens here under
-     * the tenant's Keystore key; nothing leaves the device.
+     * No prepared tenant and no account are required, so signing out still reads everything saved.
+     * The keyset cursor is (capturedAt, profileId, id); every row is returned, including incomplete,
+     * unreadable, derived-only and too-large ones. Date bounds narrow the scan itself. Decryption
+     * runs under each profile's Keystore key and deliberately outside `NotificationCaptureStateLock`
+     * so a page read never stalls the notification listener; nothing leaves the device.
      */
     AsyncFunction("getArchivePage") {
-      tenantId: String, beforeCapturedAt: Double?, beforeId: String?, limit: Int,
-        generation: Double ->
-      synchronized(NotificationCaptureStateLock) {
-        requirePreparedCaptureTenant(tenantId, generation)
-        queue.archivePage(
-          tenantId,
-          beforeCapturedAt?.toLong(),
-          beforeId,
-          limit
-        )
-      }
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int,
+        fromCapturedAt: Double?, toCapturedAt: Double? ->
+      queue.archivePage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit,
+        fromCapturedAt?.toLong(),
+        toCapturedAt?.toLong()
+      )
+    }
+
+    /**
+     * One page of archive metadata across every profile, without reading blobs or decrypting.
+     *
+     * Runs outside `NotificationCaptureStateLock`; derivation checks derived state against these
+     * rows and only decrypts the ones that need work, so an idle sync touches no ciphertext.
+     */
+    AsyncFunction("getArchiveMetadataPage") {
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
+      queue.archiveCandidatePage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit
+      )
+    }
+
+    /** Decrypts envelopes for chosen archive rows outside the capture lock; nothing leaves the device. */
+    AsyncFunction("getArchiveEnvelopes") { entries: List<Map<String, Any>> ->
+      queue.archiveEnvelopes(entries)
+    }
+
+    /** Adds archive placeholders for derived-only rows without touching existing captures. */
+    AsyncFunction("recordDerivedOnlyArchiveEntries") { entries: List<Map<String, Any>> ->
+      queue.recordDerivedOnlyArchiveEntries(entries)
+    }
+
+    /** Free disk space and the low-space warning threshold, for the inbox warning. */
+    AsyncFunction("getStorageStatus") {
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      DeviceStorage.status(context)
+    }
+
+    /** Real launcher icons by package name; small PNG data URIs kept only in app memory. */
+    AsyncFunction("getApplicationIcons") { packageNames: List<String> ->
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      ApplicationIcons.iconDataUris(context, packageNames)
+    }
+
+    /** The phone's default SMS application package, for the Texts icon. */
+    AsyncFunction("getDefaultSmsPackageName") {
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      ApplicationIcons.defaultSmsPackage(context)
     }
 
     AsyncFunction("getNotificationCapturePreviews") {

@@ -155,7 +155,7 @@ describe.skipIf(sqlite === undefined)("local inbox read", () => {
     }
   });
 
-  it.fails("keeps the oldest capture reachable past the newest 200 (ADR-0024)", async () => {
+  it("keeps the oldest capture reachable past the newest 200 (ADR-0024)", async () => {
     const { close } = await seededCaptures(201);
     try {
       const items = await listLocalInbox(TENANT);

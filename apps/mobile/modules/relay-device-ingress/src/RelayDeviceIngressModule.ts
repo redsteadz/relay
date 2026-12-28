@@ -77,12 +77,16 @@ export type NativePendingSilence = {
  * `status` is the only state the UI must render: complete has both the saved envelope and content;
  * incomplete is a migrated queue-only or content-only row and keeps whatever fields exist;
  * unreadable means the row is present but could not decrypt or parse and is never deleted;
- * derived-only is a migrated derived row whose original text is unavailable.
+ * too-large means the row is saved intact but too big to display safely, so the inbox must not
+ * present it as damaged; derived-only is a migrated derived row whose original text is unavailable.
  */
-export type ArchiveReadStatus = "complete" | "incomplete" | "unreadable" | "derived-only";
+export type ArchiveReadStatus =
+  "complete" | "incomplete" | "unreadable" | "derived-only" | "too-large";
 
 export type ArchiveReadItem = {
   id: string;
+  /** The local profile (legacy tenant id) that owns this archive row. */
+  profileId: string;
   sourceKind: string;
   capturedAt: number;
   applicationId?: string;
@@ -91,14 +95,65 @@ export type ArchiveReadItem = {
   body?: string;
   occurredAt?: string;
   status: ArchiveReadStatus;
+  /** True only when a recorded quiet decision for this row was dismissed or snoozed. */
+  quiet: boolean;
 };
 
-export type ArchiveCursor = { beforeCapturedAt: number; beforeId: string };
+export type ArchiveCursor = {
+  beforeCapturedAt: number;
+  beforeProfileId: string;
+  beforeId: string;
+};
 
 export type ArchivePage = {
   items: ArchiveReadItem[];
   nextCursor: ArchiveCursor | null;
   hasMore: boolean;
+};
+
+/** One archive metadata row for the derivation pass. Nothing is decrypted to produce this. */
+export type ArchiveMetadataItem = {
+  id: string;
+  profileId: string;
+  sourceKind: string;
+  capturedAt: number;
+  status: ArchiveReadStatus;
+};
+
+export type ArchiveMetadataPage = {
+  items: ArchiveMetadataItem[];
+  nextCursor: ArchiveCursor | null;
+  hasMore: boolean;
+};
+
+/** One archive row whose envelope should be decrypted for the derivation pass. */
+export type ArchiveEnvelopeRequest = {
+  id: string;
+  profileId: string;
+};
+
+/** One archive envelope for the derivation pass. No envelope means the row has none readable. */
+export type ArchiveEnvelopeItem = {
+  id: string;
+  profileId: string;
+  sourceKind: string;
+  capturedAt: number;
+  status: ArchiveReadStatus;
+  envelopeJson?: string;
+};
+
+/** A derived local row recorded as an archive placeholder so it stays listable. */
+export type DerivedArchivePlaceholder = {
+  profileId: string;
+  id: string;
+  sourceKind: string;
+  capturedAt: number;
+};
+
+export type DeviceStorageStatus = {
+  freeBytes: number;
+  lowSpace: boolean;
+  writeReserveBytes: number;
 };
 
 /** What the listener reports the moment a capture lands in the queue. Never capture content. */
@@ -170,16 +225,32 @@ type RelayDeviceIngressNativeModule = {
     generation: number,
   ): Promise<Record<string, string>>;
   /**
-   * One keyset page of the permanent archive, newest first. Pass null for the first page, then
-   * the returned nextCursor's fields. Returns every row including incomplete and unreadable ones.
+   * One keyset page of the permanent archive across every profile, newest first. Pass null for the
+   * first page, then the returned nextCursor's fields. Returns every row including incomplete,
+   * unreadable, derived-only and too-large ones.
    */
   getArchivePage(
-    tenantId: string,
     beforeCapturedAt: number | null,
+    beforeProfileId: string | null,
     beforeId: string | null,
     limit: number,
-    generation: number,
+    fromCapturedAt: number | null,
+    toCapturedAt: number | null,
   ): Promise<{ items: ArchiveReadItem[]; hasMore: boolean }>;
+  /** One keyset page of archive metadata across every profile, without decrypting anything. */
+  getArchiveMetadataPage(
+    beforeCapturedAt: number | null,
+    beforeProfileId: string | null,
+    beforeId: string | null,
+    limit: number,
+  ): Promise<{ items: ArchiveMetadataItem[]; hasMore: boolean }>;
+  /** Decrypts envelopes only for the chosen archive rows. */
+  getArchiveEnvelopes(entries: ArchiveEnvelopeRequest[]): Promise<ArchiveEnvelopeItem[]>;
+  /** Adds archive placeholders for derived-only local rows without overwriting captures. */
+  recordDerivedOnlyArchiveEntries(entries: DerivedArchivePlaceholder[]): Promise<void>;
+  getStorageStatus(): Promise<DeviceStorageStatus>;
+  getApplicationIcons(packageNames: string[]): Promise<Record<string, string>>;
+  getDefaultSmsPackageName(): Promise<string | null>;
   openApplicationNotificationSettings(packageName: string): Promise<void>;
   configureNotificationSilence(
     tenantId: string,
