@@ -47,6 +47,15 @@ issue numbers to be attached.
      again on the next pass (expected failure).
    - `apps/mobile/lib/local-store/durability.test.ts`: derived rows survive 31 days and 2,001 newer
      captures on real SQLite. Both are expected failures.
+   - `NotificationIdentityLossesTest.kt`: two messages differing only in expanded text are separate
+     captures (expected failure); a repeat of the same notification is stored as a new arrival
+     (expected failure).
+   - `GroupSummaryLossTest.kt`: a group summary from an allowed application is stored (expected
+     failure).
+   - Emulator run 2026-12-28 (current app before fixes,
+     `~/.bloks/relay-emulator/runs/orion-check-clock-31d`): after three captures, advancing the
+     device clock 31 days and reopening the queue left it empty. The queue screen polled and showed
+     "Queue is empty"; all three pending captures were gone.
 2. **Capture continues past 500 notifications with no network.**
    - `CaptureQueueLossesTest.kt`: 500 queued notifications then a 501st is queued and counted. Expected
      failure today, because `CaptureQueueStore.enqueue` throws `capture_queue_limit`.
@@ -61,17 +70,26 @@ issue numbers to be attached.
      row intact, and a repeated migration changes nothing.
    - `CaptureQueueUpgradeTest.kt`: a version 1 encrypted queue upgrades to version 4 with its queued
      row still decryptable and readable.
-   - Still to cover on the emulator: signing out and preparing another account currently clear every
-     row (`lib/auth-context.tsx`, `RelayDeviceIngressModule.kt`).
+   - Emulator runs 2026-12-28 (current app before fixes,
+     `~/.bloks/relay-emulator/runs/orion-check-sign-out` and `orion-check-prepare-switch`): signing
+     out after capturing under a signed-in account cleared all 4 queue rows, 4 retained content rows
+     and all derived local rows for that tenant; launching while prepared for another tenant cleared
+     the previous tenant's 4 queue and content rows. This reproduces the loss in
+     `lib/auth-context.tsx` and `RelayDeviceIngressModule.kt`. Sign-in used a local synthetic
+     Supabase auth endpoint because the development build has no account.
 5. **A fresh install in airplane mode can capture, read, sort, write a rule and quiet.**
    - `apps/mobile/features/inbox/api/localInbox.test.ts`: 201 derived captures are all reachable from
      the inbox read; today it stops at the newest 200 with no way to load older ones. Expected failure.
-   - Emulator journey, not built yet. Start with airplane mode on before first launch. Grant the real
-     notification listener, capture synthetic notifications including long expanded ones, read them
-     from the inbox, file/sort them, write a rule, publish and exercise a quiet rule, all with network
-     off. Today sign-in, the inbox primary read, categories, rule saving and quiet publication still
-     reach Supabase or the hosted API; these are listed in
-     [`docs/product/direction.md`](../product/direction.md).
+   - Emulator run 2026-12-28 (current app before fixes,
+     `~/.bloks/relay-emulator/runs/orion-check-fresh-offline`): started with airplane mode on before
+     first launch, allowlisted the fixture app through the UI, acknowledged consent and posted three
+     synthetic notifications (including 5,000-character expanded text). The real listener captured
+     all three into the queue offline, but Inbox said "Sign in to see your inbox" with 0 items,
+     Rules said "Sign-in required", and Quiet was behind "Sign in to set up quiet rules". Capture
+     worked; reading, filing/sorting, writing a rule and quieting did not. Today sign-in, the inbox
+     primary read, categories, rule saving and quiet publication still reach Supabase or the hosted
+     API; these are listed in [`docs/product/direction.md`](../product/direction.md). The
+     development APK also needs Metro over `adb reverse`; a release build does not.
 6. **Every screen is reachable, has no clipped control, and works in light, dark and large text.**
    - Emulator journey plus the web preview by hand. Sweep every route from the app shell, saving a
      screenshot and the UI tree for each. Check every interactive control is inside its parent bounds
