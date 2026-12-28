@@ -1,5 +1,5 @@
 import { useRouter } from "expo-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AccessibilityInfo } from "react-native";
 
 import { ReceiptList } from "@/components/ReceiptList";
@@ -13,36 +13,94 @@ import {
   LoadingState,
   StatusMessage,
 } from "@/components/ui";
-import { useHiddenInbox } from "@/features/inbox/hooks/useHiddenInbox";
-import { appIconFor, formatCaptureTime } from "@/features/inbox/models/inboxPresentation";
-import { logMobileError } from "@/lib/observability";
+import {
+  listArchiveInbox,
+  restoreArchiveInboxItem,
+  type ArchiveInboxItem,
+} from "@/features/inbox/api/archiveInbox";
+import {
+  appIconFor,
+  formatCaptureTime,
+  type InboxSource,
+} from "@/features/inbox/models/inboxPresentation";
+import { mergeArchiveRows } from "@/features/inbox/models/archiveInboxPresentation";
+import { notifyArchiveChanged } from "@/lib/archive-change-signal";
+import type { ArchiveCursor } from "@/modules/relay-device-ingress";
+
+function hiddenKey(item: ArchiveInboxItem): string {
+  return `${item.profileId}:${item.id}`;
+}
+
+function sourceForIcon(item: ArchiveInboxItem): InboxSource {
+  return {
+    applicationId: item.applicationId,
+    kind: item.sourceKind,
+    occurredAt: item.occurredAt ?? new Date(item.capturedAt).toISOString(),
+    sender: item.sender,
+    subject: item.subject,
+    threadId: undefined,
+  };
+}
 
 /**
  * Captures this reader took out of their inbox.
  *
- * Hiding is reversible in the schema by design -- restoring deletes the record rather than clearing
- * a flag -- so a mistake has to stay recoverable after the undo offer expires. This is where it
- * goes. Nothing here was deleted: the source item, its facts, and its event all remain, and the
- * notification on the device was never touched.
+ * Removed rows are hidden in relay-local.db by profile and archive id, so this list works signed in
+ * or out. Restoring deletes only that local hide record: the archive row, its facts, and its event
+ * remain, and the notification on the device was never touched.
  */
 export default function HiddenInboxScreen() {
   const router = useRouter();
-  const hidden = useHiddenInbox();
+  const [items, setItems] = useState<readonly ArchiveInboxItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
   const [pending, setPending] = useState<string | undefined>();
   const [status, setStatus] = useState<string | undefined>();
+  const [attempt, setAttempt] = useState(0);
 
-  async function restore(eventId: string, title: string): Promise<void> {
-    setPending(eventId);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setUnavailable(false);
+    void (async () => {
+      try {
+        let collected: ArchiveInboxItem[] = [];
+        let cursor: ArchiveCursor | null = null;
+        for (let pageCount = 0; pageCount < 100; pageCount += 1) {
+          const page = await listArchiveInbox({ visibility: "hidden", cursor, limit: 200 });
+          if (!active) return;
+          collected = mergeArchiveRows(collected, page.items);
+          if (!page.hasMore || page.nextCursor === null) break;
+          cursor = page.nextCursor;
+        }
+        if (active) {
+          setItems(collected);
+          setLoading(false);
+        }
+      } catch {
+        // listArchiveInbox records its own terminal error.
+        if (active) {
+          setUnavailable(true);
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [attempt]);
+
+  async function restore(item: ArchiveInboxItem, title: string): Promise<void> {
+    const key = hiddenKey(item);
+    setPending(key);
     setStatus(undefined);
     try {
-      await hidden.restore(eventId);
+      await restoreArchiveInboxItem(item.profileId, item.id);
+      notifyArchiveChanged();
+      setItems((current) => current.filter((candidate) => hiddenKey(candidate) !== key));
       AccessibilityInfo.announceForAccessibility(`${title} is back in your inbox`);
     } catch (error: unknown) {
-      logMobileError("ui.inbox_restore_failed", error, {
-        code: "INBOX_RESTORE_FAILED",
-        integration: "supabase-postgrest",
-        operation: "restoreInboxEvent",
-      });
+      void error;
       setStatus("Could not put this back in your inbox.");
     } finally {
       setPending(undefined);
@@ -52,20 +110,29 @@ export default function HiddenInboxScreen() {
   return (
     <ReceiptScreen onBack={() => router.back()} scroll={false} title="Removed">
       <ReceiptList
-        data={hidden.items}
+        data={items}
         header={
           <>
-            {hidden.loading ? <LoadingState label="Reading removed captures..." /> : null}
+            {loading ? <LoadingState label="Reading removed captures..." /> : null}
 
-            {hidden.unavailable ? (
-              <FeedbackState
-                detail="Relay could not read your removed captures. Pull to try again."
-                kind="error"
-                title="Unavailable"
-              />
+            {unavailable ? (
+              <>
+                <FeedbackState
+                  action={
+                    <AppButton
+                      label="Try again"
+                      onPress={() => setAttempt((value) => value + 1)}
+                      tone="secondary"
+                    />
+                  }
+                  detail="Relay could not read your removed captures."
+                  kind="error"
+                  title="Unavailable"
+                />
+              </>
             ) : null}
 
-            {!hidden.loading && !hidden.unavailable && hidden.items.length === 0 ? (
+            {!loading && !unavailable && items.length === 0 ? (
               <FeedbackState
                 detail="Anything you remove from your inbox will wait here so you can put it back."
                 kind="empty"
@@ -75,7 +142,7 @@ export default function HiddenInboxScreen() {
 
             {status === undefined ? null : <StatusMessage tone="error">{status}</StatusMessage>}
 
-            {hidden.items.length === 0 ? null : (
+            {items.length === 0 ? null : (
               <ContextualNotice accessibilityLabel="What removed means" tone="info">
                 These were taken out of your inbox view. Their captures, facts, and events are all
                 still recorded, and no notification was cleared from your device.
@@ -83,24 +150,31 @@ export default function HiddenInboxScreen() {
             )}
           </>
         }
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <EditorialSurface
-            icon={appIconFor(item.source)}
-            meta={formatCaptureTime(item.source.occurredAt)}
-            title={item.title}
-            variant="raised"
-          >
-            {item.summary === undefined ? null : <AppText tone="muted">{item.summary}</AppText>}
-            <AppButton
-              accessibilityHint="Puts this capture back in your inbox"
-              label="Put back"
-              loading={pending === item.id}
-              onPress={() => void restore(item.id, item.title)}
-              tone="secondary"
-            />
-          </EditorialSurface>
-        )}
+        keyExtractor={(item) => hiddenKey(item)}
+        renderItem={({ item }) => {
+          const summary =
+            item.preview ??
+            item.body ??
+            (item.subject !== undefined && item.subject !== item.title ? item.subject : undefined);
+          const occurredAt = item.occurredAt ?? new Date(item.capturedAt).toISOString();
+          return (
+            <EditorialSurface
+              icon={appIconFor(sourceForIcon(item))}
+              meta={formatCaptureTime(occurredAt)}
+              title={item.title}
+              variant="raised"
+            >
+              {summary === undefined ? null : <AppText tone="muted">{summary}</AppText>}
+              <AppButton
+                accessibilityHint="Puts this capture back in your inbox"
+                label="Put back"
+                loading={pending === hiddenKey(item)}
+                onPress={() => void restore(item, item.title)}
+                tone="secondary"
+              />
+            </EditorialSurface>
+          );
+        }}
       />
     </ReceiptScreen>
   );

@@ -1,8 +1,11 @@
 import type {
+  ArchiveAppTotal,
+  ArchiveCategoryTotal,
   ArchiveInboxFilter,
   ArchiveInboxItem,
   ArchiveInboxList,
   ArchiveInboxQuery,
+  ArchiveInboxTotals,
   ArchiveReason,
 } from "../api/archiveInbox";
 import { formatCaptureTime } from "./inboxPresentation";
@@ -330,6 +333,8 @@ export type BentoRowTag = {
 
 export type BentoRowView = {
   key: string;
+  profileId: string;
+  archiveId: string;
   app: BentoAppIdentity;
   message: string;
   time: string;
@@ -419,6 +424,8 @@ export function presentArchiveRow(
   const eventId = item.eventId ?? item.derived?.id ?? undefined;
   return {
     key: `${item.profileId}:${item.id}`,
+    profileId: item.profileId,
+    archiveId: item.id,
     app,
     message,
     time: formatRowTime(item.capturedAt, options.now),
@@ -488,6 +495,47 @@ export function summariseBentoCategories(
     summaries.push({
       key,
       ...(category.id === undefined ? {} : { id: category.id }),
+      name: category.name,
+      slug: category.slug,
+      count,
+      appNames,
+      subtitle,
+      tone: categoryTone(category),
+    });
+  }
+  return summaries.sort((left, right) => {
+    if (right.count !== left.count) return right.count - left.count;
+    return left.name.localeCompare(right.name);
+  });
+}
+
+/** Categories list built from exact archive totals rather than only the loaded page. */
+export function summariseBentoCategoriesFromTotals(
+  totals: ArchiveInboxTotals,
+  items: readonly ArchiveInboxItem[],
+  labels: ReadonlyMap<string, string>,
+  smsPackage: string | undefined,
+): BentoCategorySummary[] {
+  const summaries: BentoCategorySummary[] = [];
+  for (const category of totals.categories) {
+    const matching = items.filter(
+      (item) => item.category !== null && item.category.id === category.id,
+    );
+    const appNames = [
+      ...new Set(matching.map((item) => archiveAppIdentity(item, labels, smsPackage).name)),
+    ];
+    const count = category.count;
+    const from =
+      count > 0 && matching.length === count && appNames.length === 1 ? appNames[0] : undefined;
+    const subtitle =
+      count === 0
+        ? "No messages yet"
+        : from === undefined
+          ? `${String(count)} ${count === 1 ? "message" : "messages"}`
+          : `${String(count)} ${count === 1 ? "message" : "messages"} · from ${from}`;
+    summaries.push({
+      key: categoryKey(category),
+      id: category.id,
       name: category.name,
       slug: category.slug,
       count,
@@ -607,4 +655,96 @@ export function mergeArchiveRows(
 
 export function sameArchiveItem(left: ArchiveInboxItem, right: ArchiveInboxItem): boolean {
   return left.profileId === right.profileId && left.id === right.id;
+}
+
+/**
+ * Filter app choices from the whole-archive app list, with labels from the phone or a loaded row.
+ *
+ * Text messages share one choice named after the phone's SMS app. An app whose name is still unknown
+ * is left out rather than showing a package identifier, matching how rows name unknown apps.
+ */
+export function applicationOptionsFromTotals(
+  apps: readonly ArchiveAppTotal[],
+  labels: ReadonlyMap<string, string>,
+  smsPackage: string | undefined,
+  knownItems: readonly ArchiveInboxItem[] = [],
+): BentoAppOption[] {
+  const knownLabels = new Map<string, string>();
+  const knownTones = new Map<string, BentoAppTone | "neutral">();
+  const knownLetters = new Map<string, string>();
+  for (const item of knownItems) {
+    if (item.applicationId === undefined || knownLabels.has(item.applicationId)) continue;
+    const identity = archiveAppIdentity(item, labels, smsPackage);
+    if (identity.name === "Unknown app") continue;
+    knownLabels.set(item.applicationId, identity.name);
+    knownTones.set(item.applicationId, identity.tone);
+    knownLetters.set(item.applicationId, identity.letter);
+  }
+
+  const options = new Map<string, BentoAppOption>();
+  const addSms = () => {
+    if (options.has("sms")) return;
+    const label = (smsPackage === undefined ? undefined : labels.get(smsPackage)) ?? "Messages";
+    options.set("sms", {
+      key: "sms",
+      label,
+      sourceKind: "sms",
+      ...(smsPackage === undefined ? {} : { packageName: smsPackage }),
+      isSms: true,
+      letter: label.slice(0, 1).toUpperCase() || "?",
+      tone: "lilac",
+    });
+  };
+
+  for (const app of apps) {
+    if (app.sourceKind === "sms") {
+      addSms();
+      continue;
+    }
+    const applicationId = app.applicationId;
+    if (applicationId === null || applicationId.length === 0) continue;
+    const label = labels.get(applicationId) ?? knownLabels.get(applicationId);
+    if (label === undefined || label.length === 0) continue;
+    if (options.has(applicationId)) continue;
+    const tone =
+      knownTones.get(applicationId) ??
+      (isPackageId(applicationId) ? toneHash(applicationId) : toneHash(label));
+    const letter =
+      knownLetters.get(applicationId) ??
+      ([...label].find((character) => /[a-z0-9]/i.test(character)) ?? "?").toUpperCase();
+    options.set(applicationId, {
+      key: applicationId,
+      label,
+      applicationId,
+      packageName: applicationId,
+      isSms: false,
+      letter,
+      tone,
+    });
+  }
+  if (smsPackage !== undefined) addSms();
+  return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
+}
+
+/** Filter category choices from exact archive totals, including categories with no loaded rows. */
+export function categoryOptionsFromTotals(
+  categories: readonly ArchiveCategoryTotal[],
+  knownItems: readonly ArchiveInboxItem[] = [],
+): { id: string; label: string; slug: string }[] {
+  const options = new Map<string, { id: string; label: string; slug: string }>();
+  for (const category of categories) {
+    if (category.id.length === 0) continue;
+    options.set(category.id, { id: category.id, label: category.name, slug: category.slug });
+  }
+  for (const item of knownItems) {
+    if (item.category === null) continue;
+    if (!options.has(item.category.id)) {
+      options.set(item.category.id, {
+        id: item.category.id,
+        label: item.category.name,
+        slug: item.category.slug,
+      });
+    }
+  }
+  return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
 }

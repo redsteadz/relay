@@ -82,6 +82,29 @@ describe("archive pager", () => {
     expect(fetchPage.mock.calls[1]?.[0]).toEqual({ cursor: cursor1 });
   });
 
+  it("stops after the in-flight page when a newer search cancels the walk", async () => {
+    let cancelled = false;
+    const fetchPage = vi.fn().mockImplementation(() => {
+      cancelled = true;
+      return Promise.resolve(page({ items: [], hasMore: true, nextCursor: cursor1 }));
+    });
+    const result = await walkArchivePages(fetchPage, null, (cursor) => ({ cursor }), {
+      isCancelled: () => cancelled,
+    });
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(result.cancelled).toBe(true);
+  });
+
+  it("does not fetch a page when the walk is already cancelled", async () => {
+    const fetchPage = vi.fn();
+    const result = await walkArchivePages(fetchPage, null, (cursor) => ({ cursor }), {
+      isCancelled: () => true,
+    });
+    expect(fetchPage).not.toHaveBeenCalled();
+    expect(result.cancelled).toBe(true);
+    expect(result.items).toEqual([]);
+  });
+
   it("stops once rows are found even when more pages remain", async () => {
     const fetchPage = vi
       .fn()

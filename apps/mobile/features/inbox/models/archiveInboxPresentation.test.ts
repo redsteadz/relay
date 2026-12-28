@@ -5,10 +5,12 @@ import {
   activeFilterChips,
   activeFilterCount,
   applicationOptionsFor,
+  applicationOptionsFromTotals,
   archiveFilterFor,
   archiveQueryFor,
   archiveAppIdentity,
   categoryOptionsFor,
+  categoryOptionsFromTotals,
   categoryTone,
   dateRangeFor,
   formatRowTime,
@@ -18,6 +20,7 @@ import {
   presentArchiveRow,
   removeActiveFilter,
   summariseBentoCategories,
+  summariseBentoCategoriesFromTotals,
   type BentoFilterState,
 } from "./archiveInboxPresentation";
 
@@ -363,6 +366,59 @@ describe("Bento categories, options and pages", () => {
       { id: "cat-personal", name: "Personal", slug: "personal" },
     ]);
     expect(categories.map((category) => category.label)).toEqual(["Deliveries", "Personal"]);
+  });
+
+  it("uses whole-archive totals for category counts and apps beyond the loaded page", () => {
+    const labels = new Map([
+      ["com.unloaded.app", "Trainline"],
+      ["com.google.android.apps.messaging", "Messages"],
+    ]);
+    const loaded = [
+      item({
+        id: "1",
+        category: { id: "cat-delivery", name: "Deliveries", slug: "delivery" },
+      }),
+    ];
+    const totals = {
+      categories: [
+        { id: "cat-delivery", name: "Deliveries", slug: "delivery", count: 12 },
+        { id: "cat-travel", name: "Travel", slug: "travel", count: 0 },
+      ],
+      unfiledCount: 2,
+      apps: [
+        { applicationId: "com.unloaded.app", sourceKind: "notification", count: 5 },
+        { applicationId: "com.example.app", sourceKind: "notification", count: 1 },
+        { applicationId: null, sourceKind: "sms", count: 2 },
+      ],
+    };
+    const summaries = summariseBentoCategoriesFromTotals(
+      totals,
+      loaded,
+      labels,
+      "com.google.android.apps.messaging",
+    );
+    expect(summaries.find((entry) => entry.slug === "delivery")).toMatchObject({
+      count: 12,
+      subtitle: "12 messages",
+    });
+    expect(summaries.find((entry) => entry.slug === "travel")).toMatchObject({
+      count: 0,
+      subtitle: "No messages yet",
+    });
+
+    const apps = applicationOptionsFromTotals(
+      totals.apps,
+      labels,
+      "com.google.android.apps.messaging",
+      loaded,
+    );
+    expect(apps.map((app) => app.label)).toEqual(["Example", "Messages", "Trainline"]);
+    expect(apps.find((app) => app.applicationId === "com.unloaded.app")).toMatchObject({
+      label: "Trainline",
+    });
+
+    const categories = categoryOptionsFromTotals(totals.categories, loaded);
+    expect(categories.map((category) => category.label)).toEqual(["Deliveries", "Travel"]);
   });
 
   it("merges pages by profile and archive id without duplicates", () => {

@@ -4,7 +4,6 @@ import { ActivityIndicator, FlatList, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText } from "@/components/ui";
-import type { ArchiveInboxItem } from "@/features/inbox/api/archiveInbox";
 import { BentoActiveFilters } from "@/features/inbox/components/bento/BentoActiveFilters";
 import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
 import { BentoCategoryRow } from "@/features/inbox/components/bento/BentoCategoryRow";
@@ -15,17 +14,20 @@ import { BentoInboxRow } from "@/features/inbox/components/bento/BentoInboxRow";
 import { BentoListTabs } from "@/features/inbox/components/bento/BentoListTabs";
 import { BentoLoadingRows } from "@/features/inbox/components/bento/BentoLoadingRows";
 import { BentoStorageBanner } from "@/features/inbox/components/bento/BentoStorageBanner";
-import { useArchiveCategories, useArchiveVisuals } from "@/features/inbox/hooks/useArchiveVisuals";
+import { useArchiveTotals, useArchiveVisuals } from "@/features/inbox/hooks/useArchiveVisuals";
 import { useArchiveInbox } from "@/features/inbox/hooks/useArchiveInbox";
 import {
   activeFilterChips,
   activeFilterCount,
   applicationOptionsFor,
+  applicationOptionsFromTotals,
   categoryOptionsFor,
+  categoryOptionsFromTotals,
   hasActiveSearchOrFilter,
   presentArchiveRow,
   removeActiveFilter,
   summariseBentoCategories,
+  summariseBentoCategoriesFromTotals,
   type BentoActiveFilter,
   type BentoCategorySummary,
   type BentoFilterKey,
@@ -38,7 +40,6 @@ import { openStorageSettings } from "@/lib/storage-settings";
 import { useRelayTheme } from "@/theme";
 
 const SEARCH_DEBOUNCE_MS = 250;
-const MAX_SEEN_ITEMS = 400;
 
 /**
  * The Bento inbox: what arrived across every account on the phone, signed in or not.
@@ -70,35 +71,35 @@ export default function InboxScreen() {
 
   const inbox = useArchiveInbox({ list, filter, query });
   const items = inbox.items;
-  const categories = useArchiveCategories();
+  const totalsState = useArchiveTotals();
+  const totals = totalsState.totals;
 
   const applicationIds = useMemo(
-    () => items.flatMap((item) => (item.applicationId === undefined ? [] : [item.applicationId])),
-    [items],
+    () => [
+      ...items.flatMap((item) => (item.applicationId === undefined ? [] : [item.applicationId])),
+      ...(totals?.apps.flatMap((app) => (app.applicationId === null ? [] : [app.applicationId])) ??
+        []),
+    ],
+    [items, totals],
   );
   const visuals = useArchiveVisuals(applicationIds);
 
-  // Filter options come from apps and categories seen across every list loaded this session, so
-  // opening Filter on Needs you still offers the apps the All list already revealed.
-  const [seenItems, setSeenItems] = useState<readonly ArchiveInboxItem[]>([]);
-  useEffect(() => {
-    if (items.length === 0) return;
-    setSeenItems((current) => {
-      const seen = new Set(current.map((item) => `${item.profileId}:${item.id}`));
-      const fresh = items.filter((item) => !seen.has(`${item.profileId}:${item.id}`));
-      if (fresh.length === 0) return current;
-      const merged = [...current, ...fresh];
-      return merged.length > MAX_SEEN_ITEMS ? merged.slice(-MAX_SEEN_ITEMS) : merged;
-    });
-  }, [items]);
-
+  // Filter options come from whole-archive totals once loaded, so an app or category whose messages
+  // are all older than the loaded page is still offered. The loaded rows remain a fallback while
+  // totals are in flight.
   const appOptions = useMemo(
-    () => applicationOptionsFor(seenItems, visuals.labels, visuals.smsPackage),
-    [seenItems, visuals.labels, visuals.smsPackage],
+    () =>
+      totals === undefined
+        ? applicationOptionsFor(items, visuals.labels, visuals.smsPackage)
+        : applicationOptionsFromTotals(totals.apps, visuals.labels, visuals.smsPackage, items),
+    [items, totals, visuals.labels, visuals.smsPackage],
   );
   const categoryOptions = useMemo(
-    () => categoryOptionsFor(seenItems, categories),
-    [seenItems, categories],
+    () =>
+      totals === undefined
+        ? categoryOptionsFor(items, [])
+        : categoryOptionsFromTotals(totals.categories, items),
+    [items, totals],
   );
 
   const activeChips = useMemo<BentoActiveFilter[]>(() => {
@@ -112,16 +113,12 @@ export default function InboxScreen() {
       filter.categoryId === undefined
         ? undefined
         : categoryOptions.find((option) => option.id === filter.categoryId);
-    const itemMatch =
-      filter.categoryId === undefined || optionMatch !== undefined
-        ? undefined
-        : seenItems.find((item) => item.category?.id === filter.categoryId)?.category;
-    const categoryName = optionMatch?.label ?? itemMatch?.name;
+    const categoryName = optionMatch?.label;
     return activeFilterChips(filter, {
       appName: app?.label,
       categoryName,
     });
-  }, [appOptions, categoryOptions, filter, seenItems]);
+  }, [appOptions, categoryOptions, filter]);
   const filterCount = activeFilterCount(filter);
 
   const now = new Date();
@@ -137,8 +134,11 @@ export default function InboxScreen() {
     [items, visuals.labels, visuals.smsPackage],
   );
   const categorySummaries = useMemo<BentoCategorySummary[]>(
-    () => summariseBentoCategories(items, categories, visuals.labels, visuals.smsPackage),
-    [categories, items, visuals.labels, visuals.smsPackage],
+    () =>
+      totals === undefined
+        ? summariseBentoCategories(items, [], visuals.labels, visuals.smsPackage)
+        : summariseBentoCategoriesFromTotals(totals, items, visuals.labels, visuals.smsPackage),
+    [items, totals, visuals.labels, visuals.smsPackage],
   );
 
   const rowListRef = useRef<FlatList<BentoRowView>>(null);
@@ -202,8 +202,10 @@ export default function InboxScreen() {
 
   const openRow = useCallback(
     (row: BentoRowView) => {
-      if (row.eventId === undefined) return;
-      router.push(`/inbox/${encodeURIComponent(row.eventId)}`);
+      router.push({
+        pathname: "/inbox/[id]",
+        params: { id: row.archiveId, profileId: row.profileId },
+      });
     },
     [router],
   );
@@ -215,11 +217,7 @@ export default function InboxScreen() {
 
   const renderRow = useCallback(
     ({ item }: { item: BentoRowView }) => (
-      <BentoInboxRow
-        icons={visuals.icons}
-        onPress={item.eventId === undefined ? undefined : () => openRow(item)}
-        row={item}
-      />
+      <BentoInboxRow icons={visuals.icons} onPress={() => openRow(item)} row={item} />
     ),
     [openRow, visuals.icons],
   );
@@ -242,7 +240,7 @@ export default function InboxScreen() {
         >
           <ActivityIndicator color={bento.blue} size="small" />
           <AppText style={{ color: bento.muted }} variant="caption">
-            Loading older messages
+            {inbox.stillSearching ? "Still searching" : "Loading older messages"}
           </AppText>
         </View>
       );
@@ -354,9 +352,22 @@ export default function InboxScreen() {
         />
       )
     ) : showLoading ? (
-      <View style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.sm }}>
-        <BentoLoadingRows />
-      </View>
+      inbox.stillSearching ? (
+        <View style={styles.fill}>
+          <BentoCenterState
+            detail={
+              filtered ? "Checking the archive for a match." : "Checking the archive for messages."
+            }
+            icon="magnify"
+            title="Still searching"
+            tone="blue"
+          />
+        </View>
+      ) : (
+        <View style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.sm }}>
+          <BentoLoadingRows />
+        </View>
+      )
     ) : rows.length === 0 ? (
       <View style={styles.fill}>{listEmpty()}</View>
     ) : (
@@ -370,6 +381,7 @@ export default function InboxScreen() {
         data={rows}
         keyExtractor={(item) => item.key}
         ListFooterComponent={rowFooter}
+        maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
         onEndReached={inbox.loadMore}
         onEndReachedThreshold={0.4}
         ref={rowListRef}

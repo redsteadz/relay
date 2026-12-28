@@ -672,6 +672,42 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
+  it("answers demo totals and single-item reads, and removes or restores in the demo archive", async () => {
+    demo.enabled.mockReturnValue(true);
+    store.supported.mockReturnValue(true);
+    store.open.mockClear();
+    try {
+      const totals = await listArchiveTotals();
+      expect(totals.categories.find((category) => category.slug === "delivery")?.count).toBe(4);
+      expect(totals.categories.find((category) => category.slug === "travel")?.count).toBe(1);
+      expect(
+        totals.apps.some((app) => app.applicationId === "com.amazon.mShop.android.shopping"),
+      ).toBe(true);
+      expect(totals.apps.some((app) => app.sourceKind === "sms")).toBe(true);
+
+      const row = await getArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      expect(row?.title).toBe("Your parcel is out for delivery");
+      expect(await getArchiveInboxItem("demo-profile", "missing")).toBeNull();
+
+      await removeArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      const hidden = await listArchiveInbox({ visibility: "hidden", limit: 50 });
+      expect(hidden.items.map((entry) => entry.id)).toContain("demo-amazon-parcel");
+      const visible = await listArchiveInbox({ limit: 50 });
+      expect(visible.items.map((entry) => entry.id)).not.toContain("demo-amazon-parcel");
+      expect((await listArchiveTotals()).categories.find((c) => c.slug === "delivery")?.count).toBe(
+        3,
+      );
+
+      await restoreArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      const restored = await listArchiveInbox({ limit: 50 });
+      expect(restored.items.map((entry) => entry.id)).toContain("demo-amazon-parcel");
+      expect(store.open).not.toHaveBeenCalled();
+    } finally {
+      await restoreArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      demo.enabled.mockReturnValue(false);
+    }
+  });
+
   it("reads one archived message by profile and id and removes or restores it without an account", async () => {
     const base = Date.parse("2026-09-27T10:00:00Z");
     const id = "20000000-0000-4000-8000-000000000501";

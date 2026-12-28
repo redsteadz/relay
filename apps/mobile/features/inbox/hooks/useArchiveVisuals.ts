@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { AppState } from "react-native";
 
+import { subscribeArchiveChanges } from "@/lib/archive-change-signal";
 import { logMobileError } from "@/lib/observability";
 import RelayDeviceIngress from "@/modules/relay-device-ingress";
 
-import { listArchiveCategories } from "../api/archiveCategories";
-import type { BentoCategoryOption } from "../models/archiveInboxPresentation";
+import { listArchiveTotals, type ArchiveInboxTotals } from "../api/archiveInbox";
 
 type VisualState = {
   icons: ReadonlyMap<string, string>;
@@ -99,17 +100,48 @@ export function useArchiveVisuals(applicationIds: readonly string[]): VisualStat
   return { icons, labels, smsPackage };
 }
 
-/** Reads the local category list once for the filter sheet and the Categories list. */
-export function useArchiveCategories(): readonly BentoCategoryOption[] {
-  const [categories, setCategories] = useState<readonly BentoCategoryOption[]>([]);
+export type ArchiveTotalsState = {
+  totals: ArchiveInboxTotals | undefined;
+  reload: () => void;
+};
+
+/**
+ * Whole-archive category counts and the full app list for the filter sheet and Categories list.
+ *
+ * Refreshes on foreground and whenever a capture sync, derivation, quiet resolution or local
+ * remove/restore announces a change, so counts never drift from what filtering the archive returns.
+ */
+export function useArchiveTotals(): ArchiveTotalsState {
+  const [totals, setTotals] = useState<ArchiveInboxTotals | undefined>();
+  const [reloadToken, setReloadToken] = useState(0);
+  const reload = useCallback(() => {
+    setReloadToken((token) => token + 1);
+  }, []);
+
   useEffect(() => {
     let active = true;
-    void listArchiveCategories().then((result) => {
-      if (active) setCategories(result);
-    });
+    void listArchiveTotals()
+      .then((result) => {
+        if (active) setTotals(result);
+      })
+      .catch(() => {
+        // listArchiveTotals records its own terminal error; keep the last totals on screen.
+      });
     return () => {
       active = false;
     };
-  }, []);
-  return categories;
+  }, [reloadToken]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") reload();
+    });
+    const unsubscribe = subscribeArchiveChanges(reload);
+    return () => {
+      subscription.remove();
+      unsubscribe();
+    };
+  }, [reload]);
+
+  return { totals, reload };
 }

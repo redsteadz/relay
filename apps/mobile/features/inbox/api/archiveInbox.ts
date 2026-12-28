@@ -1,6 +1,11 @@
 import { AppError } from "@relay/observability";
 
-import { demoArchiveInboxPage } from "@/lib/demo/archive";
+import {
+  demoArchiveInboxPage,
+  demoArchiveItem,
+  demoArchiveTotals,
+  demoSetArchiveHidden,
+} from "@/lib/demo/archive";
 import { demoModeEnabled } from "@/lib/demo/mode";
 import { localStoreSupported, openLocalStore, type LocalStore } from "@/lib/local-store";
 import { logMobileError } from "@/lib/observability";
@@ -970,7 +975,8 @@ export async function getArchiveInboxItem(
   id: string,
 ): Promise<ArchiveInboxItem | null> {
   if (profileId.length === 0 || id.length === 0) return null;
-  if (demoModeEnabled() || !localStoreSupported()) return null;
+  if (demoModeEnabled()) return demoArchiveItem(profileId, id);
+  if (!localStoreSupported()) return null;
   try {
     const database = await openLocalStore();
     await ensureDerivedOnlyArchivePlaceholders(database);
@@ -995,7 +1001,11 @@ async function setArchiveInboxItemHidden(
   hidden: boolean,
 ): Promise<void> {
   if (profileId.length === 0 || id.length === 0) return;
-  if (demoModeEnabled() || !localStoreSupported()) return;
+  if (demoModeEnabled()) {
+    demoSetArchiveHidden(profileId, id, hidden);
+    return;
+  }
+  if (!localStoreSupported()) return;
   try {
     const database = await openLocalStore();
     if (hidden) {
@@ -1143,7 +1153,8 @@ function emptyTotals(): ArchiveInboxTotals {
  * only their envelopes are decrypted to name their application.
  */
 export async function listArchiveTotals(): Promise<ArchiveInboxTotals> {
-  if (demoModeEnabled() || !localStoreSupported()) return emptyTotals();
+  if (demoModeEnabled()) return demoArchiveTotals();
+  if (!localStoreSupported()) return emptyTotals();
   try {
     const database = await openLocalStore();
     await ensureDerivedOnlyArchivePlaceholders(database);

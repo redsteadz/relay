@@ -23,6 +23,7 @@ import { ActionRow, AppButton, FeedbackState, LoadingState } from "@/components/
 import { resolvePendingSilencesForTenant } from "@/features/silence/api/silenceResolution";
 import { publishSilenceOnForeground } from "@/features/silence/api/silenceSnapshot";
 import { SubscriptionProvider } from "@/features/subscription/context/subscription-context";
+import { notifyArchiveChanged } from "@/lib/archive-change-signal";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { restoreBackgroundSyncRegistration } from "@/lib/background-capture-sync";
 import {
@@ -222,18 +223,26 @@ function DeviceCaptureSync() {
       if (session === null) {
         // Reading and deriving do not need an account: the archive spans every profile on the
         // phone. The signed-in path below derives inside syncDeviceCaptures before uploading.
-        runInBackground(deriveArchivedCaptures(), "background.capture_derivation_failed", {
-          code: "CAPTURE_DERIVATION_FAILED",
-          integration: "relay-device-ingress",
-          operation: "deriveArchivedCaptures",
-        });
+        runInBackground(
+          deriveArchivedCaptures().finally(notifyArchiveChanged),
+          "background.capture_derivation_failed",
+          {
+            code: "CAPTURE_DERIVATION_FAILED",
+            integration: "relay-device-ingress",
+            operation: "deriveArchivedCaptures",
+          },
+        );
         return;
       }
-      runInBackground(syncDeviceCaptures(session), "background.device_capture_sync_failed", {
-        code: "DEVICE_CAPTURE_SYNC_FAILED",
-        integration: "relay-device-ingress",
-        operation: "syncDeviceCaptures",
-      });
+      runInBackground(
+        syncDeviceCaptures(session).finally(notifyArchiveChanged),
+        "background.device_capture_sync_failed",
+        {
+          code: "DEVICE_CAPTURE_SYNC_FAILED",
+          integration: "relay-device-ingress",
+          operation: "syncDeviceCaptures",
+        },
+      );
       // Finishes the quiet decisions the notification listener could not make. The listener runs in
       // a system-bound process with no session and cannot reach a model, so a rule carrying a
       // semantic clause records a candidate and leaves the notification alone; this pass and the
@@ -243,7 +252,7 @@ function DeviceCaptureSync() {
       // a pass that only ran alongside a classification write would leave notifications waiting.
       if (client !== undefined && tenantId !== undefined) {
         runInBackground(
-          resolvePendingSilencesForTenant(client, tenantId),
+          resolvePendingSilencesForTenant(client, tenantId).finally(notifyArchiveChanged),
           "silence.resolution_pass_failed",
           {
             code: "SILENCE_RESOLUTION_PASS_FAILED",

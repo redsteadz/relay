@@ -10,9 +10,12 @@
 import type { ArchiveCursor, DeviceStorageStatus } from "@/modules/relay-device-ingress";
 
 import type {
+  ArchiveAppTotal,
+  ArchiveCategoryTotal,
   ArchiveInboxItem,
   ArchiveInboxPage,
   ArchiveInboxQuery,
+  ArchiveInboxTotals,
   ArchiveReason,
 } from "../../features/inbox/api/archiveInbox";
 import type { BentoCategoryOption } from "../../features/inbox/models/archiveInboxPresentation";
@@ -331,14 +334,77 @@ function rowFromSeed(seed: RowSeed, index: number): ArchiveInboxItem {
   };
 }
 
+const hiddenKeys = new Set<string>();
+
+function archiveKey(profileId: string, id: string): string {
+  return `${profileId}:${id}`;
+}
+
+/** Records a removed row in this demo session, matching the local hidden_archive_items table. */
+export function demoSetArchiveHidden(profileId: string, id: string, hidden: boolean): void {
+  const key = archiveKey(profileId, id);
+  if (hidden) hiddenKeys.add(key);
+  else hiddenKeys.delete(key);
+}
+
 export function demoArchiveItems(now: Date = new Date()): ArchiveInboxItem[] {
   return seeds(now)
-    .map((seed, index) => rowFromSeed(seed, index))
+    .map((seed, index) => {
+      const row = rowFromSeed(seed, index);
+      return hiddenKeys.has(archiveKey(row.profileId, row.id)) ? { ...row, hidden: true } : row;
+    })
     .sort((left, right) => {
       if (left.capturedAt !== right.capturedAt) return right.capturedAt - left.capturedAt;
       if (left.profileId !== right.profileId) return right.profileId.localeCompare(left.profileId);
       return right.id.localeCompare(left.id);
     });
+}
+
+/** One synthetic archive row by profile and archive id, for the message detail screen. */
+export function demoArchiveItem(
+  profileId: string,
+  id: string,
+  now: Date = new Date(),
+): ArchiveInboxItem | null {
+  return (
+    demoArchiveItems(now).find((item) => item.profileId === profileId && item.id === id) ?? null
+  );
+}
+
+/** Exact demo totals shaped like listArchiveTotals, including zero-count categories. */
+export function demoArchiveTotals(now: Date = new Date()): ArchiveInboxTotals {
+  const items = demoArchiveItems(now).filter((item) => !item.hidden);
+  const categoryCounts = new Map<string, number>();
+  const appsByKey = new Map<string, ArchiveAppTotal>();
+  let unfiledCount = 0;
+  for (const item of items) {
+    if (item.category === null) unfiledCount += 1;
+    else categoryCounts.set(item.category.id, (categoryCounts.get(item.category.id) ?? 0) + 1);
+    const key = `${item.sourceKind}\u0000${item.applicationId ?? ""}`;
+    const existing = appsByKey.get(key);
+    if (existing === undefined) {
+      appsByKey.set(key, {
+        applicationId: item.applicationId ?? null,
+        sourceKind: item.sourceKind,
+        count: 1,
+      });
+    } else {
+      existing.count += 1;
+    }
+  }
+  const categories: ArchiveCategoryTotal[] = DEMO_ARCHIVE_CATEGORIES.map((category) => ({
+    id: category.id,
+    name: category.name,
+    slug: category.slug,
+    count: categoryCounts.get(category.id) ?? 0,
+  })).sort((left, right) => left.name.localeCompare(right.name));
+  const apps = [...appsByKey.values()].sort((left, right) => {
+    if (right.count !== left.count) return right.count - left.count;
+    if (left.sourceKind !== right.sourceKind)
+      return left.sourceKind.localeCompare(right.sourceKind);
+    return (left.applicationId ?? "").localeCompare(right.applicationId ?? "");
+  });
+  return { categories, unfiledCount, apps };
 }
 
 function cursorKey(item: {
