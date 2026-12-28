@@ -35,11 +35,19 @@ import {
  *
  * Filters are part of this read, not a filter over the loaded page: the pager walks the whole
  * archive until it has a page of matching rows, so an old message that matches only after the
- * filter still appears even when hundreds of newer rows do not match.
+ * filter still appears even when hundreds of newer rows do not match. Each call is bounded to
+ * ARCHIVE_INBOX_SCAN_LIMIT checked messages and returns a cursor so a rare match or a filter with
+ * no matches stays responsive instead of scanning the whole archive in one call. Date bounds are
+ * pushed into the archive scan itself.
+ *
+ * Quiet is recorded, not inferred: a row is quiet only when a rule cleared it with a dismissed or
+ * snoozed decision. A message can be both Needs you and Quiet.
  */
 
 export const ARCHIVE_INBOX_PAGE_SIZE = 50;
 const ARCHIVE_INBOX_MAX_PAGE_SIZE = 200;
+/** Most archive rows one call checks and decrypts before returning results so far and a cursor. */
+export const ARCHIVE_INBOX_SCAN_LIMIT = 200;
 const ARCHIVE_SCAN_BATCH = 200;
 const PLACEHOLDER_BATCH_SIZE = 200;
 
@@ -85,6 +93,7 @@ export type ArchiveInboxItem = {
   preview?: string | undefined;
   needsYou: boolean;
   reason: ArchiveReason | null;
+  /** True when a rule cleared this message with a recorded dismissed or snoozed decision. */
   quiet: boolean;
   hidden: boolean;
   category: { id: string; name: string; slug: string } | null;
@@ -441,7 +450,7 @@ function itemFromArchive(
     ...(preview === undefined ? {} : { preview }),
     needsYou,
     reason,
-    quiet: !needsYou,
+    quiet: item.quiet,
     hidden: current.hidden,
     category,
     scheduledAt: derived?.scheduledAt ?? null,
@@ -472,7 +481,7 @@ function matchesQuery(
   const wantHidden = (query.visibility ?? "visible") === "hidden";
   if (item.hidden !== wantHidden) return false;
   if (list === "needs-you" && !item.needsYou) return false;
-  if (list === "quiet" && item.needsYou) return false;
+  if (list === "quiet" && !item.quiet) return false;
   const filter = query.filter;
   if (filter === undefined) return true;
   if (filter.applicationId !== undefined && item.applicationId !== filter.applicationId)
@@ -545,8 +554,10 @@ function emptyPage(storage: DeviceStorageStatus): ArchiveInboxPage {
 /**
  * Reads one page of the archive inbox, newest first, across every account on the phone.
  *
- * Filtering scans forward from the cursor through the whole archive until a full page matches or
- * the archive ends, so a filter never only applies to rows already loaded by the screen.
+ * Filtering scans forward from the cursor through the archive until a full page matches, the
+ * message cap is reached, or the archive ends, so a filter never only applies to rows already
+ * loaded by the screen. A page can be empty while `hasMore` is true when the scanned rows did not
+ * match; pass `nextCursor` back to continue. Date bounds narrow the archive scan itself.
  */
 export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<ArchiveInboxPage> {
   const storage = await readStorageStatus();
@@ -565,13 +576,24 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
     let scanCursor: ArchiveCursor | null = query.cursor ?? null;
     let nextCursor: ArchiveCursor | null = null;
     let hasMore = false;
+    let checked = 0;
     let done = false;
+    const filter = query.filter;
+    const dateBounds = {
+      ...(filter?.fromCapturedAt === undefined ? {} : { fromCapturedAt: filter.fromCapturedAt }),
+      ...(filter?.toCapturedAt === undefined ? {} : { toCapturedAt: filter.toCapturedAt }),
+    };
 
     while (!done) {
-      const page = await RelayDeviceIngress.getArchivePage(
-        scanCursor,
-        Math.max(ARCHIVE_SCAN_BATCH, limit),
-      );
+      const remaining = ARCHIVE_INBOX_SCAN_LIMIT - checked;
+      if (remaining <= 0) {
+        // This should only be reachable if a previous page ended exactly at the cap with more rows.
+        nextCursor = scanCursor;
+        hasMore = scanCursor !== null;
+        break;
+      }
+      const pageLimit = Math.min(Math.max(ARCHIVE_SCAN_BATCH, limit), remaining);
+      const page = await RelayDeviceIngress.getArchivePage(scanCursor, pageLimit, dateBounds);
       if (page.items.length === 0) {
         nextCursor = null;
         hasMore = false;
@@ -579,12 +601,29 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
       }
       const enriched = await enrichArchiveItems(database, page.items, now);
       for (let index = 0; index < enriched.length; index += 1) {
+        const raw = page.items[index];
         const item = enriched[index];
-        if (item === undefined || !matchesQuery(item, query, list)) continue;
-        items.push(item);
-        if (items.length >= limit) {
-          nextCursor = cursorAfter(item);
-          hasMore = index < enriched.length - 1 || page.hasMore;
+        if (raw === undefined || item === undefined) continue;
+        checked += 1;
+        if (matchesQuery(item, query, list)) {
+          items.push(item);
+          if (items.length >= limit) {
+            nextCursor = cursorAfter(item);
+            hasMore = index < enriched.length - 1 || page.hasMore;
+            done = true;
+            break;
+          }
+        }
+        if (checked >= ARCHIVE_INBOX_SCAN_LIMIT) {
+          const moreInPage = index < enriched.length - 1;
+          const moreAfterPage = page.hasMore;
+          if (moreInPage || moreAfterPage) {
+            nextCursor = cursorAfter(item);
+            hasMore = true;
+          } else {
+            nextCursor = null;
+            hasMore = false;
+          }
           done = true;
           break;
         }
@@ -597,6 +636,12 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
         break;
       }
       scanCursor = cursorAfter(last);
+      if (checked >= ARCHIVE_INBOX_SCAN_LIMIT) {
+        // The page ended exactly on the scan cap; continue from the next row on the next call.
+        nextCursor = scanCursor;
+        hasMore = true;
+        break;
+      }
     }
 
     return { items, nextCursor, hasMore, storage };

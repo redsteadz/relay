@@ -1,6 +1,7 @@
 package com.redsteadz.relaydeviceingress
 
 import android.content.pm.PackageInfo
+import android.content.pm.ResolveInfo
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.provider.Settings

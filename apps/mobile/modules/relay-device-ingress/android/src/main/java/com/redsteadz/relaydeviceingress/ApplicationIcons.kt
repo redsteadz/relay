@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.provider.Settings
+import android.provider.Telephony
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 
@@ -54,12 +55,24 @@ internal object ApplicationIcons {
     }
   }
 
-  /** The phone's default SMS application, so Texts can use its real icon. */
-  fun defaultSmsPackage(context: Context): String? =
-    try {
+  /**
+   * The phone's default SMS application, so Texts can use its real icon.
+   *
+   * Reads Android's canonical default SMS package first; some environments leave that null, so the
+   * same underlying secure setting is the fallback rather than leaving Texts without its icon.
+   */
+  fun defaultSmsPackage(context: Context): String? {
+    val fromTelephony = try {
+      Telephony.Sms.getDefaultSmsPackage(context)?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+      null
+    }
+    if (fromTelephony != null) return fromTelephony
+    return try {
       Settings.Secure.getString(context.contentResolver, "sms_default_application")
         ?.takeIf { it.isNotBlank() }
     } catch (_: Exception) {
       null
     }
+  }
 }

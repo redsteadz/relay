@@ -506,39 +506,47 @@ class RelayDeviceIngressModule : Module() {
      *
      * No prepared tenant and no account are required, so signing out still reads everything saved.
      * The keyset cursor is (capturedAt, profileId, id); every row is returned, including incomplete,
-     * unreadable, derived-only and too-large ones, and no 200-row cap remains. Decryption happens
-     * here under each profile's Keystore key; nothing leaves the device.
+     * unreadable, derived-only and too-large ones. Date bounds narrow the scan itself. Decryption
+     * runs under each profile's Keystore key and deliberately outside `NotificationCaptureStateLock`
+     * so a page read never stalls the notification listener; nothing leaves the device.
      */
     AsyncFunction("getArchivePage") {
-      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
-      synchronized(NotificationCaptureStateLock) {
-        queue.archivePage(
-          beforeCapturedAt?.toLong(),
-          beforeProfileId,
-          beforeId,
-          limit
-        )
-      }
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int,
+        fromCapturedAt: Double?, toCapturedAt: Double? ->
+      queue.archivePage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit,
+        fromCapturedAt?.toLong(),
+        toCapturedAt?.toLong()
+      )
     }
 
-    /** One page of archive envelopes, across every profile, for derivation without an account. */
-    AsyncFunction("getArchiveEnvelopePage") {
+    /**
+     * One page of archive metadata across every profile, without reading blobs or decrypting.
+     *
+     * Runs outside `NotificationCaptureStateLock`; derivation checks derived state against these
+     * rows and only decrypts the ones that need work, so an idle sync touches no ciphertext.
+     */
+    AsyncFunction("getArchiveMetadataPage") {
       beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
-      synchronized(NotificationCaptureStateLock) {
-        queue.archiveEnvelopePage(
-          beforeCapturedAt?.toLong(),
-          beforeProfileId,
-          beforeId,
-          limit
-        )
-      }
+      queue.archiveCandidatePage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit
+      )
+    }
+
+    /** Decrypts envelopes for chosen archive rows outside the capture lock; nothing leaves the device. */
+    AsyncFunction("getArchiveEnvelopes") { entries: List<Map<String, Any>> ->
+      queue.archiveEnvelopes(entries)
     }
 
     /** Adds archive placeholders for derived-only rows without touching existing captures. */
     AsyncFunction("recordDerivedOnlyArchiveEntries") { entries: List<Map<String, Any>> ->
-      synchronized(NotificationCaptureStateLock) {
-        queue.recordDerivedOnlyArchiveEntries(entries)
-      }
+      queue.recordDerivedOnlyArchiveEntries(entries)
     }
 
     /** Free disk space and the low-space warning threshold, for the inbox warning. */

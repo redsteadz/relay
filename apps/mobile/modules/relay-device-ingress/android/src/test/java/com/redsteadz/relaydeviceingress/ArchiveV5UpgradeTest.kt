@@ -34,6 +34,19 @@ class ArchiveV5UpgradeTest {
     try {
       db.execSQL(
         """
+        CREATE TABLE silence_outcome_history (
+          tenant_id TEXT NOT NULL,
+          envelope_id TEXT NOT NULL,
+          application_id TEXT NOT NULL,
+          filter_rule_id TEXT,
+          decision TEXT NOT NULL,
+          decided_at INTEGER NOT NULL,
+          PRIMARY KEY (tenant_id, envelope_id)
+        )
+        """.trimIndent()
+      )
+      db.execSQL(
+        """
         CREATE TABLE capture_archive (
           tenant_id TEXT NOT NULL,
           envelope_id TEXT NOT NULL,

@@ -145,7 +145,7 @@ class ArchiveReadTest {
   }
 
   @Test
-  fun `envelope pages walk every account and skip rows without a readable envelope`() {
+  fun `candidate metadata walks every account and envelopes decrypt only chosen readable rows`() {
     archive(tenantA, "env-a", now + 3)
     archive(tenantB, "env-b", now + 2)
     archive(tenantA, "env-corrupt", now + 1)
@@ -155,36 +155,100 @@ class ArchiveReadTest {
     )
     store.recordDerivedOnlyArchiveEntry(tenantB, "derived-only", "notification", now)
 
-    val first = store.archiveEnvelopePage(null, null, null, 2)
-    assertEquals(2, (first["items"] as List<*>).size)
+    val first = store.archiveCandidatePage(null, null, null, 3)
+    assertEquals(3, (first["items"] as List<*>).size)
     assertEquals(true, first["hasMore"])
     val secondLast = (first["items"] as List<*>).last() as Map<*, *>
-    val second = store.archiveEnvelopePage(
+    val second = store.archiveCandidatePage(
       secondLast["capturedAt"] as Long,
       secondLast["profileId"] as String,
       secondLast["id"] as String,
-      2
+      3
     )
-    val thirdLast = (second["items"] as List<*>).last() as Map<*, *>
-    val third = store.archiveEnvelopePage(
-      thirdLast["capturedAt"] as Long,
-      thirdLast["profileId"] as String,
-      thirdLast["id"] as String,
-      2
-    )
-
-    val rows = ((first["items"] as List<*>) + (second["items"] as List<*>) + (third["items"] as List<*>))
+    val rows = ((first["items"] as List<*>) + (second["items"] as List<*>))
       .associateBy { (it as Map<*, *>)["id"] as String }
     assertEquals(4, rows.size)
-    val envA = rows["env-a"] as Map<*, *>
-    val envB = rows["env-b"] as Map<*, *>
-    val corrupt = rows["env-corrupt"] as Map<*, *>
-    val derived = rows["derived-only"] as Map<*, *>
-    assertNotNull(envA["envelopeJson"])
-    assertNotNull(envB["envelopeJson"])
+    // Metadata pages never carry decrypted content or blobs.
+    assertTrue(rows.values.none { it as Map<*, *>; it.containsKey("envelopeJson") })
+    assertEquals(ARCHIVE_COMPLETE, (rows["env-a"] as Map<*, *>)["status"])
+    assertEquals(ARCHIVE_COMPLETE, (rows["env-corrupt"] as Map<*, *>)["status"])
+    assertEquals(ARCHIVE_DERIVED_ONLY, (rows["derived-only"] as Map<*, *>)["status"])
+
+    val envelopes = store.archiveEnvelopes(
+      listOf(
+        mapOf("profileId" to tenantA, "id" to "env-a"),
+        mapOf("profileId" to tenantB, "id" to "env-b"),
+        mapOf("profileId" to tenantA, "id" to "env-corrupt"),
+        mapOf("profileId" to tenantB, "id" to "derived-only"),
+        mapOf("profileId" to tenantA, "id" to "missing")
+      )
+    ).associateBy { (it as Map<*, *>)["id"] as String }
+    assertEquals(4, envelopes.size)
+    assertNotNull((envelopes["env-a"] as Map<*, *>)["envelopeJson"])
+    assertNotNull((envelopes["env-b"] as Map<*, *>)["envelopeJson"])
+    val corrupt = envelopes["env-corrupt"] as Map<*, *>
     assertEquals(ARCHIVE_UNREADABLE, corrupt["status"])
     assertNull(corrupt["envelopeJson"])
+    val derived = envelopes["derived-only"] as Map<*, *>
     assertEquals(ARCHIVE_DERIVED_ONLY, derived["status"])
     assertNull(derived["envelopeJson"])
+  }
+
+  @Test
+  fun `quiet comes only from recorded dismissed or snoozed decisions`() {
+    archive(tenantA, "dismissed-row", now + 4)
+    archive(tenantA, "snoozed-row", now + 3)
+    archive(tenantB, "declined-row", now + 2)
+    archive(tenantA, "plain-row", now + 1)
+    store.recordSilenceOutcome(
+      tenantA, "dismissed-row", "com.example.syntheticchat", "rule", "dismissed", now
+    )
+    store.recordSilenceOutcome(
+      tenantA, "snoozed-row", "com.example.syntheticchat", "rule", "snoozed", now
+    )
+    store.recordSilenceOutcome(
+      tenantB, "declined-row", "com.example.syntheticchat", "rule", "declined", now
+    )
+
+    val rows = (store.archivePage(null, null, null, 10)["items"] as List<*>)
+      .associate { (it as Map<*, *>)["id"] as String to it["quiet"] as Boolean }
+    assertEquals(true, rows["dismissed-row"])
+    assertEquals(true, rows["snoozed-row"])
+    assertEquals(false, rows["declined-row"])
+    assertEquals(false, rows["plain-row"])
+  }
+
+  @Test
+  fun `date bounds narrow the archive scan with inclusive lower and exclusive upper`() {
+    archive(tenantA, "too-old", now)
+    archive(tenantA, "at-lower", now + 100)
+    archive(tenantA, "inside", now + 200)
+    archive(tenantA, "at-upper", now + 300)
+
+    val page = store.archivePage(null, null, null, 10, now + 100, now + 300)
+    val ids = (page["items"] as List<*>).map { (it as Map<*, *>)["id"] as String }
+    assertEquals(listOf("inside", "at-lower"), ids)
+    assertEquals(false, page["hasMore"])
+  }
+
+  @Test
+  fun `archive reads do not hold the capture lock`() {
+    val source = listOf(
+      java.io.File("src/main/java/com/redsteadz/relaydeviceingress/RelayDeviceIngressModule.kt"),
+      java.io.File(
+        "apps/mobile/modules/relay-device-ingress/android/src/main/java/" +
+          "com/redsteadz/relaydeviceingress/RelayDeviceIngressModule.kt"
+      )
+    ).first { it.exists() }.readText()
+    for (name in listOf("getArchivePage", "getArchiveMetadataPage", "getArchiveEnvelopes")) {
+      val start = source.indexOf("AsyncFunction(\"$name\")")
+      assertTrue("missing $name", start >= 0)
+      val next = source.indexOf("AsyncFunction(", start + 1)
+      val block = if (next < 0) source.substring(start) else source.substring(start, next)
+      assertFalse(
+        "$name must decrypt outside the capture lock",
+        block.contains("synchronized(NotificationCaptureStateLock)")
+      )
+    }
   }
 }

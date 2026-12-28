@@ -36,7 +36,7 @@ vi.mock("@/lib/local-store", () => ({
   openLocalStore: store.open,
 }));
 
-const { listArchiveInbox } = await import("./archiveInbox");
+const { ARCHIVE_INBOX_SCAN_LIMIT, listArchiveInbox } = await import("./archiveInbox");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("@/lib/local-store/node-sqlite");
 const { persistDerivedCapture } = await import("@/lib/local-store/captures");
 const { normalizeSourceFacts, extractSourceEvents } = await import("@relay/domain");
@@ -64,6 +64,7 @@ function item(
     subject: `Subject ${id}`,
     body: `Body ${id}`,
     occurredAt: new Date(capturedAt).toISOString(),
+    quiet: false,
   };
   const next = { ...base, ...overrides } as Record<string, unknown>;
   for (const [key, value] of Object.entries(overrides)) {
@@ -146,17 +147,33 @@ beforeEach(() => {
             sourceKind: entry.sourceKind,
             capturedAt: entry.capturedAt,
             status: "derived-only",
+            quiet: false,
           });
         }
       }
       return Promise.resolve();
     },
   );
-  native.getArchivePage.mockImplementation((cursor: ArchiveCursor | null, limit: number) => {
-    const sorted = [...native.rows].sort(compareDesc);
-    const eligible = cursor === null ? sorted : sorted.filter((row) => beforeCursor(row, cursor));
-    return Promise.resolve({ items: eligible.slice(0, limit), hasMore: eligible.length > limit });
-  });
+  native.getArchivePage.mockImplementation(
+    (
+      cursor: ArchiveCursor | null,
+      limit: number,
+      dateBounds?: { fromCapturedAt?: number; toCapturedAt?: number },
+    ) => {
+      const sorted = [...native.rows]
+        .filter(
+          (row) =>
+            dateBounds?.fromCapturedAt === undefined || row.capturedAt >= dateBounds.fromCapturedAt,
+        )
+        .filter(
+          (row) =>
+            dateBounds?.toCapturedAt === undefined || row.capturedAt < dateBounds.toCapturedAt,
+        )
+        .sort(compareDesc);
+      const eligible = cursor === null ? sorted : sorted.filter((row) => beforeCursor(row, cursor));
+      return Promise.resolve({ items: eligible.slice(0, limit), hasMore: eligible.length > limit });
+    },
+  );
   demo.enabled.mockReturnValue(false);
 });
 
@@ -180,7 +197,7 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       const ids = [...first.items, ...second.items].map((row) => `${row.profileId}:${row.id}`);
       expect(ids.sort()).toEqual(["profile-a:a-new", "profile-a:a-old", "profile-b:b-new"]);
       const archiveOnly = first.items.find((row) => row.id === "a-new");
-      expect(archiveOnly?.quiet).toBe(true);
+      expect(archiveOnly?.quiet).toBe(false);
       expect(archiveOnly?.needsYou).toBe(false);
       expect(archiveOnly?.derived).toBeNull();
     } finally {
@@ -315,6 +332,111 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       });
       expect(unfiled.items).toHaveLength(5);
       expect(unfiled.items.every((row) => row.category === null)).toBe(true);
+    } finally {
+      close();
+    }
+  });
+
+  it("lists only recorded quiet decisions in Quiet and lets one message be in both lists", async () => {
+    const base = Date.parse("2026-09-27T10:00:00Z");
+    const dueId = "20000000-0000-4000-8000-000000000401";
+    const dueEnvelope = archiveEnvelope(dueId);
+    native.rows = [
+      item(dueId, base + 2_000, { quiet: true }),
+      item("unquiet", base + 1_000, { quiet: false }),
+      item("plain-quiet", base, { quiet: true, applicationId: "com.example.other" }),
+    ];
+    const { close, database } = localStore();
+    try {
+      await persistDerivedCapture(
+        database,
+        TENANT,
+        dueEnvelope,
+        derivationFor(dueEnvelope),
+        new Date(base + 2_000).toISOString(),
+      );
+      await database.runAsync(
+        "UPDATE relay_events SET due_at = ? WHERE tenant_id = ? AND source_item_id = ?",
+        ["2026-09-28T17:00:00.000Z", TENANT, dueId],
+      );
+
+      const all = await listArchiveInbox({ limit: 10 });
+      expect(all.items.find((row) => row.id === dueId)?.quiet).toBe(true);
+      expect(all.items.find((row) => row.id === "unquiet")?.quiet).toBe(false);
+
+      const needsYou = await listArchiveInbox({ list: "needs-you", limit: 10 });
+      expect(needsYou.items.map((row) => row.id)).toEqual([dueId]);
+
+      const quiet = await listArchiveInbox({ list: "quiet", limit: 10 });
+      expect(quiet.items.map((row) => row.id).sort()).toEqual([dueId, "plain-quiet"].sort());
+    } finally {
+      close();
+    }
+  });
+
+  it("caps checked messages per call and returns a cursor to keep scanning for a rare match", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    native.rows = [item("old-match", base, { applicationId: "com.example.match" })];
+    for (let index = 1; index <= ARCHIVE_INBOX_SCAN_LIMIT + 20; index += 1) {
+      native.rows.push(
+        item(`newer-${String(index).padStart(3, "0")}`, base + index * 60_000, {
+          applicationId: "com.example.other",
+          body: "Unrelated",
+          subject: "Unrelated",
+        }),
+      );
+    }
+    const { close } = localStore();
+    try {
+      const first = await listArchiveInbox({
+        filter: { applicationId: "com.example.match" },
+        limit: 5,
+      });
+      expect(first.items).toEqual([]);
+      expect(first.hasMore).toBe(true);
+      expect(first.nextCursor).not.toBeNull();
+      expect(native.getArchivePage).toHaveBeenCalledTimes(1);
+      expect(native.getArchivePage.mock.calls[0]?.[1]).toBe(ARCHIVE_INBOX_SCAN_LIMIT);
+
+      let cursor = first.nextCursor;
+      let found: string[] = [];
+      let calls = 0;
+      while (cursor !== null && found.length === 0 && calls < 10) {
+        const next = await listArchiveInbox({
+          cursor,
+          filter: { applicationId: "com.example.match" },
+          limit: 5,
+        });
+        found = next.items.map((row) => row.id);
+        cursor = next.hasMore ? next.nextCursor : null;
+        calls += 1;
+      }
+      expect(found).toEqual(["old-match"]);
+      expect(calls).toBe(1);
+      expect(native.getArchivePage).toHaveBeenCalledTimes(2);
+    } finally {
+      close();
+    }
+  });
+
+  it("passes date limits into the archive scan itself", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    native.rows = [
+      item("older", base - 1_000),
+      item("inside", base + 1_000),
+      item("newer", base + 5_000),
+    ];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({
+        filter: { fromCapturedAt: base, toCapturedAt: base + 2_000 },
+        limit: 10,
+      });
+      expect(page.items.map((row) => row.id)).toEqual(["inside"]);
+      expect(native.getArchivePage.mock.calls[0]?.[2]).toEqual({
+        fromCapturedAt: base,
+        toCapturedAt: base + 2_000,
+      });
     } finally {
       close();
     }
