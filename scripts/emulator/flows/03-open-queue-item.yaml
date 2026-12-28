@@ -1,0 +1,21 @@
+appId: com.redsteadz.relay
+---
+- extendedWaitUntil:
+    visible: "com.redsteadz.notificationfixture"
+    timeout: 30000
+- tapOn:
+    text: "com.redsteadz.notificationfixture.*"
+- extendedWaitUntil:
+    visible: "Notification details"
+    timeout: 20000
+- scrollUntilVisible:
+    element:
+      text: "Allowed metadata"
+    direction: DOWN
+    timeout: 20000
+- scrollUntilVisible:
+    element:
+      text: "Subject"
+    direction: DOWN
+    timeout: 20000
+- takeScreenshot: "notification-details"

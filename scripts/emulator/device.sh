@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Device controls for the Relay emulator: clock, network, listener access, fixture notifications,
+# and per-step evidence capture (screenshot, UI tree, filtered log).
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=env.sh
+source "$here/env.sh"
+# shellcheck source=lib.sh
+source "$here/lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/emulator/device.sh <command> [args]
+
+  status
+  time [now | @<epoch> | +<N><s|m|h|d> | <ISO date>]
+  advance <N><s|m|h|d>
+  airplane <on|off|status>
+  listener <grant|revoke|status>
+  seed-capture [package ...]           seed synthetic local tenant for the fixture app
+  notify [--id N] [--title TEXT] [--text TEXT] [--big-text TEXT] [--long CHARS]
+         [--lines "one\ntwo"] [--summary TEXT] [--sub-text TEXT] [--ongoing]
+  clear-notifications [--id N]
+  snapshot <run-dir> <step>
+  ui                                  print current UI hierarchy
+  logs                                print filtered logcat
+EOF
+}
+
+duration_seconds() {
+  local value="$1"
+  if [[ ! "$value" =~ ^([0-9]+)([smhd])$ ]]; then
+    emulator_die "duration must look like 31d, 6h, 30m or 45s"
+  fi
+  local amount="${BASH_REMATCH[1]}"
+  case "${BASH_REMATCH[2]}" in
+    s) echo "$amount" ;;
+    m) echo $((amount * 60)) ;;
+    h) echo $((amount * 3600)) ;;
+    d) echo $((amount * 86400)) ;;
+  esac
+}
+
+print_device_time() {
+  adbd shell date -u '+%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n'
+  printf ' (epoch %s)\n' "$(device_time_epoch)"
+}
+
+command="${1:-status}"
+[[ $# -gt 0 ]] && shift
+
+case "$command" in
+  status)
+    state="$(adbd get-state 2>/dev/null || echo missing)"
+    echo "serial: $RELAY_ANDROID_SERIAL"
+    echo "state: $state"
+    if [[ "$state" == "device" ]]; then
+      echo "android: $(adbd shell getprop ro.build.version.release | tr -d '\r\n') ($(adbd shell getprop ro.build.type | tr -d '\r\n'))"
+      echo "root: $(adbd shell id -u | tr -d '\r\n')"
+      echo "time: $(print_device_time)"
+      echo "airplane: $(adbd shell settings get global airplane_mode_on | tr -d '\r\n')"
+      echo "listener: $(adbd shell settings get secure enabled_notification_listeners | tr -d '\r\n')"
+    fi
+    ;;
+
+  time)
+    target="${1:-show}"
+    if [[ "$target" == "show" ]]; then
+      print_device_time
+      exit 0
+    fi
+    if [[ "$target" == "now" ]]; then
+      epoch="$(date +%s)"
+    elif [[ "$target" =~ ^@([0-9]+)$ ]]; then
+      epoch="${BASH_REMATCH[1]}"
+    elif [[ "$target" =~ ^\+([0-9]+[smhd])$ ]]; then
+      epoch=$(( $(device_time_epoch) + $(duration_seconds "${BASH_REMATCH[1]}") ))
+    elif [[ "$target" =~ ^[0-9]+$ ]]; then
+      epoch="$target"
+    else
+      epoch="$(date -u -d "$target" +%s)" || emulator_die "could not parse time: $target"
+    fi
+    set_device_time_epoch "$epoch"
+    print_device_time
+    ;;
+
+  advance)
+    [[ $# -ge 1 ]] || emulator_die "advance needs a duration, e.g. 31d"
+    epoch=$(( $(device_time_epoch) + $(duration_seconds "$1") ))
+    set_device_time_epoch "$epoch"
+    print_device_time
+    ;;
+
+  airplane)
+    state="${1:-status}"
+    if [[ "$state" == "status" ]]; then
+      value="$(adbd shell settings get global airplane_mode_on | tr -d '\r\n')"
+      echo "$value"
+    else
+      set_airplane_mode "$state"
+      echo "airplane $state"
+    fi
+    ;;
+
+  listener)
+    action="${1:-status}"
+    case "$action" in
+      grant)
+        adbd shell cmd notification allow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null
+        adbd shell appops set "$RELAY_APP_PACKAGE" RECEIVE_SENSITIVE_NOTIFICATIONS allow \
+          >/dev/null 2>&1 || true
+        ;;
+      revoke)
+        adbd shell cmd notification disallow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null
+        ;;
+      status)
+        ;;
+      *) emulator_die "listener action must be grant, revoke or status" ;;
+    esac
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      listeners="$(adbd shell settings get secure enabled_notification_listeners | tr -d '\r\n')"
+      if [[ "$action" == "grant" && "$listeners" == *"$RELAY_APP_PACKAGE"* ]]; then
+        echo "listener granted"
+        exit 0
+      fi
+      if [[ "$action" == "revoke" && "$listeners" != *"$RELAY_APP_PACKAGE"* ]]; then
+        echo "listener revoked"
+        exit 0
+      fi
+      if [[ "$action" == "status" ]]; then
+        break
+      fi
+      sleep 0.25
+    done
+    if [[ "$listeners" == *"$RELAY_APP_PACKAGE"* ]]; then
+      echo "listener granted"
+    else
+      echo "listener not granted: $listeners"
+      [[ "$action" == "status" ]] || exit 1
+    fi
+    ;;
+
+  seed-capture)
+    packages=("$@")
+    if [[ ${#packages[@]} -eq 0 ]]; then
+      packages=("$RELAY_FIXTURE_PACKAGE")
+    fi
+    if ! adbd shell pm path "$RELAY_APP_PACKAGE" >/dev/null 2>&1; then
+      emulator_die "$RELAY_APP_PACKAGE is not installed"
+    fi
+    adbd shell am force-stop "$RELAY_APP_PACKAGE" >/dev/null 2>&1 || true
+    xml_file="$(mktemp "${TMPDIR:-/tmp}/relay-capture-prefs.XXXXXX")"
+    trap 'rm -f "$xml_file"' EXIT
+    {
+      printf '%s\n' "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"
+      printf '%s\n' '<map>'
+      printf '    <string name="tenant_id">%s</string>\n' "$RELAY_SYNTHETIC_TENANT"
+      printf '%s\n' '    <set name="allowed_packages">'
+      for package in "${packages[@]}"; do
+        printf '        <string>%s</string>\n' "$package"
+      done
+      printf '%s\n' '    </set>'
+      printf '%s\n' '    <boolean name="paused" value="false" />'
+      printf '%s\n' '</map>'
+    } > "$xml_file"
+    prefs_given=0
+    if adbd shell "run-as $RELAY_APP_PACKAGE sh -c 'mkdir -p shared_prefs && cat > shared_prefs/relay-notification-capture.xml'" < "$xml_file"; then
+      prefs_given=1
+    else
+      adbd push "$xml_file" /data/local/tmp/relay-notification-capture.xml >/dev/null
+      uid="$(adbd shell stat -c %u "/data/data/$RELAY_APP_PACKAGE" | tr -d '\r\n')"
+      if [[ -n "$uid" ]] && adbd shell "mkdir -p /data/data/$RELAY_APP_PACKAGE/shared_prefs && cp /data/local/tmp/relay-notification-capture.xml /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml && chown $uid:$uid /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml && chmod 660 /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml && restorecon /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml"; then
+        prefs_given=1
+      fi
+      adbd shell rm -f /data/local/tmp/relay-notification-capture.xml >/dev/null 2>&1 || true
+    fi
+    [[ "$prefs_given" == "1" ]] || emulator_die "could not write capture preferences"
+    echo "seeded synthetic capture tenant for: ${packages[*]}"
+    ;;
+
+  notify)
+    id=""
+    title="Fixture notification"
+    text="Synthetic notification body"
+    big_text=""
+    long_chars=""
+    lines=""
+    summary=""
+    sub_text=""
+    ongoing=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --id) id="$2"; shift 2 ;;
+        --title) title="$2"; shift 2 ;;
+        --text) text="$2"; shift 2 ;;
+        --big-text) big_text="$2"; shift 2 ;;
+        --long) long_chars="$2"; shift 2 ;;
+        --lines) lines="$2"; shift 2 ;;
+        --summary) summary="$2"; shift 2 ;;
+        --sub-text) sub_text="$2"; shift 2 ;;
+        --ongoing) ongoing=1; shift ;;
+        *) emulator_die "unknown notify option: $1" ;;
+      esac
+    done
+    broadcast=(-a com.redsteadz.notificationfixture.POST -n "$RELAY_FIXTURE_PACKAGE/.PostNotificationReceiver")
+    [[ -n "$id" ]] && broadcast+=(--ei id "$id")
+    broadcast+=(--es "titleB64" "$(printf '%s' "$title" | base64 -w0)")
+    broadcast+=(--es "textB64" "$(printf '%s' "$text" | base64 -w0)")
+    [[ -n "$big_text" ]] && broadcast+=(--es "bigTextB64" "$(printf '%s' "$big_text" | base64 -w0)")
+    [[ -n "$long_chars" ]] && broadcast+=(--ei longChars "$long_chars")
+    [[ -n "$lines" ]] && broadcast+=(--es "linesB64" "$(printf '%s' "$lines" | base64 -w0)")
+    [[ -n "$summary" ]] && broadcast+=(--es "summaryTextB64" "$(printf '%s' "$summary" | base64 -w0)")
+    [[ -n "$sub_text" ]] && broadcast+=(--es "subTextB64" "$(printf '%s' "$sub_text" | base64 -w0)")
+    [[ "$ongoing" == "1" ]] && broadcast+=(--ez ongoing true)
+    adbd shell am broadcast "${broadcast[@]}" | tail -1
+    ;;
+
+  clear-notifications)
+    broadcast=(-a com.redsteadz.notificationfixture.CLEAR -n "$RELAY_FIXTURE_PACKAGE/.PostNotificationReceiver")
+    if [[ "${1:-}" == "--id" ]]; then
+      broadcast+=(--ei id "$2")
+    fi
+    adbd shell am broadcast "${broadcast[@]}" | tail -1
+    ;;
+
+  snapshot)
+    [[ $# -eq 2 ]] || emulator_die "snapshot needs <run-dir> <step>"
+    capture_snapshot "$1" "$2"
+    echo "captured $2 in $1"
+    ;;
+
+  ui)
+    adbd shell uiautomator dump /sdcard/relay-emulator-ui.xml >/dev/null 2>&1 || true
+    adbd exec-out cat /sdcard/relay-emulator-ui.xml
+    adbd shell rm -f /sdcard/relay-emulator-ui.xml >/dev/null 2>&1 || true
+    ;;
+
+  logs)
+    filtered_logcat
+    ;;
+
+  -h|--help|help)
+    usage
+    ;;
+
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

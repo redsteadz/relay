@@ -1,0 +1,116 @@
+# Android emulator harness
+
+Runs the real Relay Android build with the real notification listener on a headless, rooted
+emulator. Demo mode is never enabled, and everything the harness installs lives under
+`${RELAY_EMULATOR_HOME:-$HOME/.bloks/relay-emulator}` on this workstation.
+
+## Prerequisites
+
+- Linux with `/dev/kvm` read and writable.
+- JDK 17 (`$HOME/.local/share/jdk/17` on this workstation).
+- Node 22.23.2 via nvm (`$HOME/.config/nvm/nvm.sh`) and pnpm 11.23.0.
+- An existing Android SDK (`platforms/android-36`, `build-tools/36.0.0`) at `$HOME/Android/Sdk`;
+  the harness links those read-only pieces into a writable SDK root under
+  `~/.bloks/relay-emulator/sdk`.
+
+## One-time install
+
+```bash
+scripts/emulator/install.sh
+```
+
+Installs the pinned `emulator` package, the rootable `system-images/android-35/google_apis/x86_64`
+image (Android 15, `userdebug`), creates the `relay_api35` AVD (Pixel 7 profile, 3 GB data partition),
+installs Maestro CLI 2.14.0 with hash verification, and builds the notification fixture APK.
+
+## Commands
+
+```bash
+# Boot the emulator headless, root it, disable animations, reset the clock to host time,
+# turn airplane mode off, and install the notification fixture app.
+scripts/emulator/start.sh          # or: pnpm emulator:start
+
+# Run the full smoke journey: fresh install of Relay, real listener, fixture notifications,
+# onboarding and queue navigation through Maestro. Saves per-step evidence.
+scripts/emulator/run.sh smoke      # or: pnpm emulator:smoke
+
+# Device helpers
+scripts/emulator/device.sh status
+scripts/emulator/device.sh time 2027-01-31T00:00:00Z   # disables auto_time, sets clock
+scripts/emulator/device.sh advance 31d
+scripts/emulator/device.sh airplane on
+scripts/emulator/device.sh listener grant
+scripts/emulator/device.sh seed-capture com.redsteadz.notificationfixture
+scripts/emulator/device.sh notify --id 101 --title "Fixture order" --text "Parcel is ready"
+scripts/emulator/device.sh notify --id 102 --title "Long" --long 5000
+scripts/emulator/device.sh notify --id 103 --title "Chat" --lines $'Sam: Dinner?\nSam: 8pm'
+scripts/emulator/device.sh snapshot <run-dir> <step>
+scripts/emulator/device.sh logs
+
+# Stop emulator and Metro
+scripts/emulator/stop.sh           # or: pnpm emulator:stop
+```
+
+`run.sh` options: `--apk PATH`, `--rebuild-app`, `--keep-data`, `--offline`, `--out DIR`, `--stop`.
+By default it uses the cached development APK at
+`~/.bloks/relay-emulator/apks/relay-development.apk`; build it with
+`scripts/emulator/build-app.sh` or `--rebuild-app`. The development build is debuggable, which is
+what enables its synthetic local capture tenant without an account. It loads JavaScript from Metro
+on port 8088, so `run.sh` starts Metro and sets up `adb reverse`. `--offline` enables airplane mode
+after the bundle is loaded, before the fixture notifications are posted.
+
+Build tooling (`build-app.sh`) works only in an x86_64 ABI and uses a Gradle home under
+`~/.bloks/relay-emulator/gradle-home`. The NDK and Gradle task caches are downloaded on the first
+build; `install.sh` does not need them. The cached APK can be tested after those rebuild caches are
+removed.
+
+## What a run leaves behind
+
+Each run writes to `~/.bloks/relay-emulator/runs/<UTC timestamp>-<flow>/`:
+
+- `screenshots/<step>.png` for every step (screen secure flags may black out queue previews, which
+  is the app protecting captured content).
+- `ui/<step>.xml` from `uiautomator dump`.
+- `logs/<step>.log` filtered logcat (`RelayNotificationCapture`, `ReactNativeJS`, `ReactNative`,
+  `AndroidRuntime`).
+- `maestro/<step>/` Maestro's own commands, logs and screenshots.
+- `run.log` and `RESULT` on pass.
+
+The fixture app `com.redsteadz.notificationfixture` has a tiny launcher UI and an exported receiver
+for automated posts: `POST` accepts base64 title/text/bigText/lines/summary/subText extras plus
+`id`, `longChars` and `ongoing`; `CLEAR` cancels by id or all. `device.sh notify` does the base64
+encoding so long expanded bodies survive `adb shell` quoting.
+
+## Notes and limits
+
+- The AVD is `userdebug`, so `adb root` works and `date -s @<epoch>` can move the clock for
+  retention tests.
+- Smoke posts three fixture notifications (short, 5,000-character expanded, and multi-line), checks
+  three `capture enqueued` events and three `Notification captured` rows in the queue UI tree, then
+  opens one queue item and checks its subject and body. A cold run with `--offline --stop` completes
+  in about 75 seconds.
+- The current app is not local-first yet: its development build reaches Metro for JavaScript, and its
+  inbox still needs an account. Smoke reads the native capture queue screen, which does not need an
+  account in development builds. Offline fresh-install testing of the final app should use a release
+  APK once the local-first changes land; `run.sh --apk <release.apk>` installs any APK, and the
+  harness can start it without Metro only after such a build exists.
+- Queue preview routes set `FLAG_SECURE`, so screenshots of the queue and item detail are black by
+  design; the UI tree and filtered listener log carry the evidence.
+- The first development launch shows Expo's developer menu once; `run.sh` dismisses it before
+  starting Maestro.
+- `scripts/emulator/run.sh` is not in GitHub Actions; the emulator would need KVM and a runner with
+  enough disk.
+
+## Rollback and cleanup
+
+This is test-only automation; it touches no hosted environment. To roll it back, revert the commit
+or close the PR that adds this directory and the `emulator:*` root scripts. On the workstation:
+
+```bash
+scripts/emulator/stop.sh
+rm -rf "${RELAY_EMULATOR_HOME:-$HOME/.bloks/relay-emulator}"
+```
+
+That removes the SDK overlay, system image, AVD, Maestro, APKs, Gradle module cache, and run
+artifacts (about 9 GB; first rebuild re-downloads the NDK and Gradle task caches). Repo dependencies
+in `node_modules` are separate.

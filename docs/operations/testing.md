@@ -14,7 +14,7 @@ problem.
 | Unit (Vitest)    | Pure rules, presentation, the local store on real SQLite          | Runs in CI                                                                     |
 | Web preview      | Layout, copy and overflow, with demo data                         | Works, run by hand (`.claude/skills/web-preview`)                              |
 | Android unit     | Capture policy, identity, native storage                          | Tests exist, not in CI ([#199](https://github.com/redsteadz/relay/issues/199)) |
-| Emulator journey | Real notifications through the real listener, storage and screens | Not built yet                                                                  |
+| Emulator journey | Real notifications through the real listener, storage and screens | Local: `scripts/emulator/run.sh` ([runbook](android-emulator.md)), not in CI   |
 | Physical phone   | Manufacturer behavior, battery limits, real apps                  | By hand ([wireless ADB](mobile-wireless-adb.md))                               |
 
 ## Rules
