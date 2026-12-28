@@ -550,6 +550,53 @@ class RelayDeviceIngressModule : Module() {
       queue.recordDerivedOnlyArchiveEntries(entries)
     }
 
+    /**
+     * Reads one archived message by profile and archive id without an account or prepared tenant.
+     *
+     * Runs outside `NotificationCaptureStateLock` because it decrypts under the row's own profile
+     * key; a missing row answers null and oversized rows are reported without loading their blobs.
+     */
+    AsyncFunction("getArchiveItem") { profileId: String, id: String ->
+      queue.archiveItem(profileId, id)
+    }
+
+    /** Decrypts only the chosen archive rows for a filtered inbox page, outside the capture lock. */
+    AsyncFunction("getArchiveItems") { entries: List<Map<String, Any>> ->
+      queue.archiveItems(entries)
+    }
+
+    /**
+     * One page of inbox metadata across every profile, with no blobs read and nothing decrypted.
+     *
+     * The caller narrows with the local derived store before asking for rows through
+     * `getArchiveItems`, and date, quiet and source-kind conditions are applied in SQL here.
+     */
+    AsyncFunction("getArchiveInboxMetadataPage") {
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int,
+        fromCapturedAt: Double?, toCapturedAt: Double?, quietOnly: Boolean?, sourceKind: String? ->
+      queue.archiveInboxMetadataPage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit,
+        fromCapturedAt?.toLong(),
+        toCapturedAt?.toLong(),
+        quietOnly == true,
+        sourceKind
+      )
+    }
+
+    /** Count of listable archive rows across every profile, for exact unfiled totals. */
+    AsyncFunction("getArchiveVisibleCount") {
+      fromCapturedAt: Double?, toCapturedAt: Double?, sourceKind: String? ->
+      queue.archiveVisibleCount(fromCapturedAt?.toLong(), toCapturedAt?.toLong(), sourceKind)
+    }
+
+    /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
+    AsyncFunction("getArchiveHiddenSummaryKeys") {
+      queue.archiveHiddenSummaryKeys()
+    }
+
     /** Free disk space and the low-space warning threshold, for the inbox warning. */
     AsyncFunction("getStorageStatus") {
       val context = requireNotNull(appContext.reactContext).applicationContext

@@ -43,6 +43,15 @@ internal const val ARCHIVE_TOO_LARGE = "too-large"
  */
 internal const val ARCHIVE_READ_MAX_BYTES = 1_500_000
 
+private val ARCHIVE_QUIET_SQL = """
+  EXISTS (
+    SELECT 1 FROM silence_outcome_history history
+    WHERE history.tenant_id = capture_archive.tenant_id
+      AND history.envelope_id = capture_archive.envelope_id
+      AND history.decision IN ('dismissed', 'snoozed')
+  )
+""".trimIndent()
+
 /**
  * How many queued uploads one pass reads and decrypts.
  *
@@ -868,18 +877,11 @@ internal class CaptureQueueStore(context: Context) :
     fromCapturedAt: Long? = null,
     toCapturedAt: Long? = null,
     withQuiet: Boolean = true,
-    quietOnly: Boolean = false
+    quietOnly: Boolean = false,
+    sourceKind: String? = null
   ): Pair<List<ArchiveMeta>, Boolean> {
     val bounded = limit.coerceIn(1, 200)
-    val quietExpression = """
-      EXISTS (
-        SELECT 1 FROM silence_outcome_history history
-        WHERE history.tenant_id = capture_archive.tenant_id
-          AND history.envelope_id = capture_archive.envelope_id
-          AND history.decision IN ('dismissed', 'snoozed')
-      )
-    """.trimIndent()
-    val quietColumn = if (withQuiet) "$quietExpression AS quiet" else "0 AS quiet"
+    val quietColumn = if (withQuiet) "$ARCHIVE_QUIET_SQL AS quiet" else "0 AS quiet"
     val sql = StringBuilder(
       """
       SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
@@ -890,7 +892,11 @@ internal class CaptureQueueStore(context: Context) :
     val conditions = mutableListOf<String>()
     val args = mutableListOf<String>()
     if (quietOnly) {
-      conditions += quietExpression
+      conditions += ARCHIVE_QUIET_SQL
+    }
+    if (sourceKind != null) {
+      conditions += "source_kind = ?"
+      args += sourceKind
     }
     if (hideGroupSummaries) {
       conditions += """
@@ -1033,6 +1039,175 @@ internal class CaptureQueueStore(context: Context) :
       else -> ARCHIVE_INCOMPLETE
     }
     return row
+  }
+
+  private fun archiveMetaById(profileId: String, id: String): ArchiveMeta? =
+    readableDatabase.rawQuery(
+      """
+      SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
+             $ARCHIVE_QUIET_SQL AS quiet
+        FROM capture_archive
+       WHERE tenant_id = ? AND envelope_id = ?
+      """.trimIndent(),
+      arrayOf(profileId, id)
+    ).use { cursor ->
+      if (!cursor.moveToFirst()) return@use null
+      ArchiveMeta(
+        id = cursor.getString(0),
+        profileId = cursor.getString(1),
+        sourceKind = cursor.getString(2).orEmpty(),
+        capturedAt = cursor.getLong(3),
+        completeness = cursor.getString(4) ?: ARCHIVE_INCOMPLETE,
+        byteCount = cursor.getLong(5),
+        quiet = cursor.getInt(6) == 1
+      )
+    }
+
+  /**
+   * Reads one archived message by profile and archive id, with no account and no prepared tenant.
+   *
+   * An oversized row is reported as too-large without reading its blobs, and an unreadable row is
+   * returned with its status rather than deleted. Missing rows answer null.
+   */
+  fun archiveItem(profileId: String, id: String): Map<String, Any>? {
+    val normalizedProfile = profileId.trim()
+    val normalizedId = id.trim()
+    if (normalizedProfile.isEmpty() || normalizedId.isEmpty()) return null
+    val meta = archiveMetaById(normalizedProfile, normalizedId) ?: return null
+    return archiveReadItem(meta)
+  }
+
+  /**
+   * Decrypts only the selected archive rows for a filtered inbox page, in the order asked.
+   *
+   * The caller narrows the page using local metadata first, then asks for only these rows so a
+   * filter never decrypts messages it already knows cannot match. Missing keys are skipped.
+   */
+  fun archiveItems(entries: List<Map<String, Any>>): List<Map<String, Any>> {
+    if (entries.isEmpty()) return emptyList()
+    val rows = mutableListOf<Map<String, Any>>()
+    for (entry in entries) {
+      val profileId = (entry["profileId"] as? String)?.trim().orEmpty()
+      val id = (entry["id"] as? String)?.trim().orEmpty()
+      if (profileId.isEmpty() || id.isEmpty()) continue
+      val meta = archiveMetaById(profileId, id) ?: continue
+      rows += archiveReadItem(meta)
+    }
+    return rows
+  }
+
+  /**
+   * One page of archive metadata for the inbox, without reading blobs or decrypting anything.
+   *
+   * Hides group summaries that have a captured child, carries recorded quiet state, and applies
+   * date, quiet-only and source-kind conditions in SQL so the caller can narrow using the local
+   * store before asking for any decrypted row.
+   */
+  fun archiveInboxMetadataPage(
+    beforeCapturedAt: Long?,
+    beforeProfileId: String?,
+    beforeId: String?,
+    limit: Int,
+    fromCapturedAt: Long? = null,
+    toCapturedAt: Long? = null,
+    quietOnly: Boolean = false,
+    sourceKind: String? = null
+  ): Map<String, Any> {
+    val (metadata, hasMore) = archiveMetadataPage(
+      beforeCapturedAt,
+      beforeProfileId,
+      beforeId,
+      limit,
+      hideGroupSummaries = true,
+      fromCapturedAt = fromCapturedAt,
+      toCapturedAt = toCapturedAt,
+      withQuiet = true,
+      quietOnly = quietOnly,
+      sourceKind = sourceKind
+    )
+    val rows = metadata.map { meta ->
+      val row = baseArchiveRow(meta)
+      row["quiet"] = meta.quiet
+      row["status"] = when {
+        meta.completeness == ARCHIVE_DERIVED_ONLY -> ARCHIVE_DERIVED_ONLY
+        meta.byteCount > ARCHIVE_READ_MAX_BYTES -> ARCHIVE_TOO_LARGE
+        meta.completeness == ARCHIVE_COMPLETE -> ARCHIVE_COMPLETE
+        else -> ARCHIVE_INCOMPLETE
+      }
+      row
+    }
+    return mapOf("items" to rows, "hasMore" to hasMore)
+  }
+
+  /**
+   * Count of archive rows the inbox can list, across every profile, hiding group summaries.
+   *
+   * Optional date bounds (inclusive lower, exclusive upper) and source kind narrow the count in
+   * SQL so filtered totals do not need to walk the archive.
+   */
+  fun archiveVisibleCount(
+    fromCapturedAt: Long? = null,
+    toCapturedAt: Long? = null,
+    sourceKind: String? = null
+  ): Int {
+    val conditions = mutableListOf(
+      """
+      NOT (
+        group_summary = 1
+        AND group_key IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM capture_archive child
+           WHERE child.tenant_id = capture_archive.tenant_id
+             AND child.group_key = capture_archive.group_key
+             AND child.group_summary = 0
+        )
+      )
+      """.trimIndent()
+    )
+    val args = mutableListOf<String>()
+    if (fromCapturedAt != null) {
+      conditions += "captured_at >= ?"
+      args += fromCapturedAt.toString()
+    }
+    if (toCapturedAt != null) {
+      conditions += "captured_at < ?"
+      args += toCapturedAt.toString()
+    }
+    if (sourceKind != null) {
+      conditions += "source_kind = ?"
+      args += sourceKind
+    }
+    return readableDatabase.rawQuery(
+      "SELECT COUNT(*) FROM capture_archive WHERE ${conditions.joinToString(" AND ")}",
+      args.toTypedArray()
+    ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+  }
+
+  /**
+   * Archive rows that are group summaries hidden because a child from the same group was captured.
+   * Returned as keys only so whole-archive totals exclude the same rows the inbox listing hides.
+   */
+  fun archiveHiddenSummaryKeys(): List<Map<String, Any>> {
+    val result = mutableListOf<Map<String, Any>>()
+    readableDatabase.rawQuery(
+      """
+      SELECT envelope_id, tenant_id FROM capture_archive
+       WHERE group_summary = 1
+         AND group_key IS NOT NULL
+         AND EXISTS (
+           SELECT 1 FROM capture_archive child
+            WHERE child.tenant_id = capture_archive.tenant_id
+              AND child.group_key = capture_archive.group_key
+              AND child.group_summary = 0
+         )
+      """.trimIndent(),
+      emptyArray()
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        result += mapOf("id" to cursor.getString(0), "profileId" to cursor.getString(1))
+      }
+    }
+    return result
   }
 
   /**

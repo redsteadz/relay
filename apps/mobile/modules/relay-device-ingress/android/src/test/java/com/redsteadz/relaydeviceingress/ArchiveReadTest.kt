@@ -37,11 +37,21 @@ class ArchiveReadTest {
     id: String,
     capturedAt: Long,
     body: String = "Body $id",
-    app: String = "com.example.syntheticchat"
+    app: String = "com.example.syntheticchat",
+    sourceKind: String = "notification",
+    groupKey: String? = null,
+    groupSummary: Boolean = false
   ) {
-    val envelope = """{"id":"$id","occurredAt":"2026-12-28T10:00:00Z","source":{"kind":"notification","applicationId":"$app"},"subject":"Subject $id","body":"$body"}"""
+    val source = if (sourceKind == "sms") {
+      """{"kind":"sms","externalId":"synthetic-$id"}"""
+    } else {
+      """{"kind":"notification","externalId":"synthetic-$id","applicationId":"$app"}"""
+    }
+    val envelope = """{"id":"$id","occurredAt":"2026-12-28T10:00:00Z","source":$source,"subject":"Subject $id","body":"$body"}"""
     val content = """{"subject":"Subject $id","body":"$body"}"""
-    store.archiveCapture(tenantId, id, "notification", capturedAt, envelope, content)
+    store.archiveCapture(
+      tenantId, id, sourceKind, capturedAt, envelope, content, groupKey, groupSummary
+    )
   }
 
   private fun pageKeys(page: Map<String, Any>): List<Triple<Long, String, String>> =
@@ -275,6 +285,110 @@ class ArchiveReadTest {
   }
 
   @Test
+  fun `reads one item by profile and id and decodes only selected rows`() {
+    archive(tenantA, "a-one", now + 3)
+    archive(tenantB, "b-one", now + 2)
+    archive(tenantA, "a-corrupt", now + 1)
+    archive(tenantA, "a-oversized", now, body = "x".repeat(1_600_000))
+    store.writableDatabase.execSQL(
+      "UPDATE capture_archive SET content_ciphertext = ? WHERE tenant_id=? AND envelope_id=?",
+      arrayOf(byteArrayOf(0, 1, 2, 3), tenantA, "a-corrupt")
+    )
+
+    val one = store.archiveItem(tenantA, "a-one")
+    assertNotNull(one)
+    assertEquals("a-one", one?.get("id"))
+    assertEquals(tenantA, one?.get("profileId"))
+    assertEquals(ARCHIVE_COMPLETE, one?.get("status"))
+    assertEquals("Body a-one", one?.get("body"))
+    assertNull(store.archiveItem(tenantA, "missing"))
+    assertNull(store.archiveItem("", "a-one"))
+
+    val corrupt = store.archiveItem(tenantA, "a-corrupt")
+    assertEquals(ARCHIVE_UNREADABLE, corrupt?.get("status"))
+    val oversized = store.archiveItem(tenantA, "a-oversized")
+    assertEquals(ARCHIVE_TOO_LARGE, oversized?.get("status"))
+
+    val rows = store.archiveItems(
+      listOf(
+        mapOf("profileId" to tenantB, "id" to "b-one"),
+        mapOf("profileId" to tenantA, "id" to "a-one"),
+        mapOf("profileId" to tenantA, "id" to "a-corrupt"),
+        mapOf("profileId" to tenantA, "id" to "missing")
+      )
+    ).associateBy { it["id"] as String }
+    assertEquals(3, rows.size)
+    assertEquals(ARCHIVE_COMPLETE, rows["b-one"]?.get("status"))
+    assertEquals(ARCHIVE_COMPLETE, rows["a-one"]?.get("status"))
+    assertEquals(ARCHIVE_UNREADABLE, rows["a-corrupt"]?.get("status"))
+  }
+
+  @Test
+  fun `inbox metadata page narrows in SQL without reading content`() {
+    archive(tenantA, "quiet-old", now + 1)
+    archive(tenantA, "quiet-new", now + 2)
+    archive(tenantB, "sms-newest", now + 3, sourceKind = "sms")
+    store.recordSilenceOutcome(
+      tenantA, "quiet-new", "com.example.syntheticchat", "rule", "snoozed", now
+    )
+    store.recordSilenceOutcome(
+      tenantA, "quiet-old", "com.example.syntheticchat", "rule", "dismissed", now
+    )
+    store.writableDatabase.execSQL(
+      "UPDATE capture_archive SET envelope_ciphertext = ?, content_ciphertext = ? " +
+        "WHERE tenant_id=? AND envelope_id=?",
+      arrayOf(byteArrayOf(0, 1, 2, 3), byteArrayOf(0, 1, 2, 3), tenantA, "quiet-old")
+    )
+
+    val quiet = store.archiveInboxMetadataPage(null, null, null, 10, quietOnly = true)
+    val quietRows = quiet["items"] as List<*>
+    assertEquals(2, quietRows.size)
+    val quietNew = quietRows[0] as Map<*, *>
+    assertEquals("quiet-new", quietNew["id"])
+    assertEquals(true, quietNew["quiet"])
+    assertEquals(ARCHIVE_COMPLETE, quietNew["status"])
+    assertFalse(quietNew.containsKey("body"))
+    assertFalse(quietNew.containsKey("envelopeJson"))
+
+    val sms = store.archiveInboxMetadataPage(null, null, null, 10, sourceKind = "sms")
+    val smsIds = (sms["items"] as List<*>).map { (it as Map<*, *>)["id"] as String }
+    assertEquals(listOf("sms-newest"), smsIds)
+
+    val bounded = store.archiveInboxMetadataPage(null, null, null, 10, now + 2, now + 3)
+    val boundedIds = (bounded["items"] as List<*>).map { (it as Map<*, *>)["id"] as String }
+    assertEquals(listOf("quiet-new"), boundedIds)
+  }
+
+  @Test
+  fun `visible count and inbox metadata hide group summaries with a captured child`() {
+    archive(tenantA, "child", now + 1, groupKey = "group-1", groupSummary = false)
+    archive(tenantA, "summary-hidden", now + 2, groupKey = "group-1", groupSummary = true)
+    archive(tenantA, "summary-only", now + 3, groupKey = "group-2", groupSummary = true)
+
+    val page = store.archiveInboxMetadataPage(null, null, null, 10)
+    val ids = (page["items"] as List<*>).map { (it as Map<*, *>)["id"] as String }
+    assertEquals(listOf("summary-only", "child"), ids)
+    assertEquals(2, store.archiveVisibleCount())
+    assertEquals(
+      listOf("summary-hidden"),
+      store.archiveHiddenSummaryKeys().map { it["id"] as String }
+    )
+
+    archive(tenantB, "child-two", now + 4, groupKey = "group-1", groupSummary = false)
+    // A child under another profile does not hide this profile's summary.
+    val pageAgain = store.archiveInboxMetadataPage(null, null, null, 10)
+    val idsAgain = (pageAgain["items"] as List<*>).map { (it as Map<*, *>)["id"] as String }
+    assertEquals(listOf("child-two", "summary-only", "child"), idsAgain)
+    assertEquals(3, store.archiveVisibleCount())
+    assertEquals(
+      listOf("summary-hidden"),
+      store.archiveHiddenSummaryKeys().map { it["id"] as String }
+    )
+    assertEquals(1, store.archiveVisibleCount(now + 2, now + 4))
+    assertEquals(1, store.archiveVisibleCount(sourceKind = "notification", fromCapturedAt = now + 4))
+  }
+
+  @Test
   fun `archive reads do not hold the capture lock`() {
     val source = listOf(
       java.io.File("src/main/java/com/redsteadz/relaydeviceingress/RelayDeviceIngressModule.kt"),
@@ -283,7 +397,18 @@ class ArchiveReadTest {
           "com/redsteadz/relaydeviceingress/RelayDeviceIngressModule.kt"
       )
     ).first { it.exists() }.readText()
-    for (name in listOf("getArchivePage", "getArchiveMetadataPage", "getArchiveEnvelopes")) {
+    for (
+      name in listOf(
+        "getArchivePage",
+        "getArchiveMetadataPage",
+        "getArchiveEnvelopes",
+        "getArchiveItem",
+        "getArchiveItems",
+        "getArchiveInboxMetadataPage",
+        "getArchiveVisibleCount",
+        "getArchiveHiddenSummaryKeys"
+      )
+    ) {
       val start = source.indexOf("AsyncFunction(\"$name\")")
       assertTrue("missing $name", start >= 0)
       val next = source.indexOf("AsyncFunction(", start + 1)

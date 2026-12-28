@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 3;
+export const LOCAL_STORE_SCHEMA_VERSION = 4;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -263,6 +263,33 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
     `ALTER TABLE ai_disclosures ADD COLUMN profile_id TEXT`,
     `UPDATE ai_disclosures SET profile_id = tenant_id`,
   ],
+  [
+    /*
+     * Step 1 slice 3 follow-up: local lookup state for the archive.
+     *
+     * `hidden_archive_items` is the local "removed from inbox" record keyed by archive profile and
+     * archive id, so a message can be removed or put back with no account and without needing a
+     * derived event. The archive row and its text are never deleted.
+     *
+     * `archive_placeholder_sync` records which derived local rows have already been offered to the
+     * native archive as derived-only placeholders, so a launch with an existing history does not
+     * resend every identifier again. Rows are keyed by the archive profile and archive id.
+     */
+    `CREATE TABLE hidden_archive_items (
+      tenant_id TEXT NOT NULL,
+      archive_id TEXT NOT NULL,
+      hidden_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, archive_id)
+    )`,
+    `CREATE TABLE archive_placeholder_sync (
+      tenant_id TEXT NOT NULL,
+      archive_id TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, archive_id)
+    )`,
+    `CREATE INDEX source_items_archive ON source_items (archive_id)`,
+    `CREATE INDEX source_items_id ON source_items (id)`,
+  ],
 ];
 
 /**
@@ -285,5 +312,7 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "categories",
   "filter_rules",
   "hidden_inbox_events",
+  "hidden_archive_items",
+  "archive_placeholder_sync",
   "ai_disclosures",
 ];

@@ -75,20 +75,38 @@ Rows that fail to decrypt stay marked `unreadable`; rows saved intact but above 
 limit are marked `too-large`, separate from `unreadable`, and one such row never stops its page.
 Each page carries `quiet`, true only when a recorded quiet decision was `dismissed` or `snoozed`, so
 Quiet is not guessed from Needs you and one message can be in both lists. Derived-only local rows
-get archive placeholders through `recordDerivedOnlyArchiveEntries` so they stay listed. Derivation
-reads metadata without decrypting through `getArchiveMetadataPage`, skips rows already derived at
-the current normalizer and extractor versions, and asks `getArchiveEnvelopes` to decrypt only the
-rest, also outside the capture lock. Decrypted values stay on the device and are never written to
-logs, JavaScript storage, or the network. A failed archive or read-back never lets a quiet rule
-clear the notification.
+get archive placeholders through `recordDerivedOnlyArchiveEntries` so they stay listed; the local
+`archive_placeholder_sync` table records which rows were already offered, so later launches do not
+resend every identifier. Derivation reads metadata without decrypting through
+`getArchiveMetadataPage`, skips rows already derived at the current normalizer and extractor
+versions, and asks `getArchiveEnvelopes` to decrypt only the rest, also outside the capture lock.
+Decrypted values stay on the device and are never written to logs, JavaScript storage, or the
+network. A failed archive or read-back never lets a quiet rule clear the notification.
+
+`getArchiveItem(profileId, id)` reads one archived message by profile and archive id without an
+account or prepared tenant; `getArchiveItems` decrypts only selected rows. Removing or restoring a
+message from the visible inbox is a local `hidden_archive_items` row keyed by profile and archive
+id, so it works signed out and without a derived event; the archive row and its text stay intact.
+`archiveInbox.ts` exposes these as `getArchiveInboxItem`, `removeArchiveInboxItem` and
+`restoreArchiveInboxItem`.
 
 The archive inbox read in `features/inbox/api/archiveInbox.ts` applies app, category, date and
-reason filters while scanning the archive, not just the loaded page. Each call checks at most 200
-messages and returns results so far with a cursor, so a rare match or a filter with no matches does
-not scan the whole archive in one call; a page can be empty while `hasMore` is true. An unfiltered
-All or Quiet page asks the archive for only the messages that page needs, so opening it decrypts
-the rows shown instead of a whole scan batch. Quiet is filtered in the archive query itself, before
-any row is decrypted. `getStorageStatus`
+reason filters while scanning the archive, not just the loaded page. App and category filters use
+`getArchiveInboxMetadataPage` and the local derived store to narrow each metadata page before any
+decryption, then ask `getArchiveItems` only for matching or unprocessed rows; a row with no local
+derived record is kept as a candidate rather than dropped, and belongs to unfiled until classified.
+Each call checks at most 200 messages and returns results so far with a cursor, so a rare match or a
+filter with no matches does not scan the whole archive in one call; a page can be empty while
+`hasMore` is true. An unfiltered All or Quiet page asks the archive for only the messages that page
+needs, so opening it decrypts the rows shown instead of a whole scan batch. Quiet is filtered in the
+archive query itself, before any row is decrypted. `listArchiveTotals(filter)` returns exact
+visible category counts, unfiled count and the full app list, optionally narrowed by app, source
+kind and date: counts come from the local derived store and the archive's visible count,
+unprocessed rows are counted as unfiled with only their envelopes decrypted to name their app, and
+hidden group summaries are subtracted once without binding their ids into SQL. Removed messages are
+read by their saved hidden ids through `getArchiveItems`, so the Removed list never scans or
+decrypts the whole archive. `source_items` has indexes on `archive_id` and `id` in the local schema
+for those lookups. `getStorageStatus`
 reports free space and the low-space warning below 500 MB free with a 64 MB write reserve. A
 storage-full upgrade failure is reported as `DEVICE_STORAGE_FULL` so the app says to free up space;
 existing rows stay untouched for a retry. `getApplicationIcons` returns small PNG data URIs read
