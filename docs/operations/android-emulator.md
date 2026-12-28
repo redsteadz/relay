@@ -28,6 +28,20 @@ the queue UI tree. Adding `--offline` enables airplane mode after JavaScript loa
 notifications are posted; adding `--stop` stops emulator and Metro when the run ends. A cold run
 with both takes under two minutes.
 
+## Upgrade run
+
+```bash
+scripts/emulator/upgrade.sh --new-apk new.apk
+```
+
+Installs the cached `01d5139` baseline APK, captures three fixture notifications through the real
+listener, upgrades with `adb install -r`, launches the new build, and saves database backups, raw
+database files, screenshots, UI trees and filtered logs under
+`~/.bloks/relay-emulator/runs/<timestamp>-upgrade-smoke/`. Use `--old-apk` for another baseline,
+`--messages N` for more seeded captures, `--no-metro` for a release APK, and `--stop` to stop the
+emulator afterwards. The development build loads JavaScript from Metro in the checkout the script
+runs from, so run it from the branch whose APK is under test.
+
 ## Evidence
 
 Every step saves under `~/.bloks/relay-emulator/runs/<timestamp>-smoke/`:

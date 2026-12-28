@@ -15,6 +15,7 @@
     "emulator:start": "bash scripts/emulator/start.sh",
     "emulator:smoke": "bash scripts/emulator/run.sh smoke",
     "emulator:stop": "bash scripts/emulator/stop.sh",
+    "emulator:upgrade": "bash scripts/emulator/upgrade.sh",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "turbo run lint && eslint scripts",

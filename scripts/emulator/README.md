@@ -34,6 +34,10 @@ scripts/emulator/start.sh          # or: pnpm emulator:start
 # onboarding and queue navigation through Maestro. Saves per-step evidence.
 scripts/emulator/run.sh smoke      # or: pnpm emulator:smoke
 
+# Seed the old baseline install with captured notifications, upgrade in place to a newer build
+# with `adb install -r`, launch it, and save databases, logs and UI evidence on both sides.
+scripts/emulator/upgrade.sh --new-apk new.apk   # or: pnpm emulator:upgrade --new-apk new.apk
+
 # Device helpers
 scripts/emulator/device.sh status
 scripts/emulator/device.sh time 2027-01-31T00:00:00Z   # disables auto_time, sets clock
@@ -64,6 +68,13 @@ shared with the other Relay test setups under `~/.bloks/shared-caches` (`gradle`
 overridable with `GRADLE_USER_HOME` and `RELAY_PNPM_STORE_DIR`. The NDK and Gradle task caches are
 downloaded on the first build; `install.sh` does not need them. The cached APK can be tested after
 those rebuild caches are removed.
+
+The old-install baseline APK is `${RELAY_EMULATOR_HOME:-$HOME/.bloks/relay-emulator}/apks/relay-01d5139-development.apk`, the `upgrade.sh` default for `--old-apk`. It is the development
+build whose native sources are unchanged between the harness commit and `01d5139` (only tests and
+docs differ). `upgrade.sh --new-apk` launches a development build through Metro from the checkout
+the script runs in, so check out the branch under test first; pass `--no-metro` for a release APK.
+The exhaustive upgrade checks (normal, killed mid-copy, full storage) live in
+`scripts/emulator/upgrade-check.sh`.
 
 The Android unit tests use Robolectric, which ignores Gradle's own `-Dmaven.repo.local`. When
 `~/.m2` is read-only, export
