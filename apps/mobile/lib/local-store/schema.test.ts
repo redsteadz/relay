@@ -83,6 +83,11 @@ describe("local store schema", () => {
     expect(CAPTURE_SCOPED_TABLES.at(-1)).toBe("source_items");
   });
 
+  it("indexes source_items by archive_id and id for keyed lookups", () => {
+    expect(ddl).toContain("CREATE INDEX source_items_archive ON source_items (archive_id)");
+    expect(ddl).toContain("CREATE INDEX source_items_id ON source_items (id)");
+  });
+
   // The privacy decision for this store is that it holds no source text: the readable copy of what a
   // capture said stays in capture_content under a per-tenant Keystore key. That is a property of the
   // schema, so it is asserted as one rather than left to review.

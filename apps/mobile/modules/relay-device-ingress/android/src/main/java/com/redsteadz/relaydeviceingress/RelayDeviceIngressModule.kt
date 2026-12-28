@@ -588,7 +588,8 @@ class RelayDeviceIngressModule : Module() {
 
     /** Count of listable archive rows across every profile, for exact unfiled totals. */
     AsyncFunction("getArchiveVisibleCount") {
-      queue.archiveVisibleCount()
+      fromCapturedAt: Double?, toCapturedAt: Double?, sourceKind: String? ->
+      queue.archiveVisibleCount(fromCapturedAt?.toLong(), toCapturedAt?.toLong(), sourceKind)
     }
 
     /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */

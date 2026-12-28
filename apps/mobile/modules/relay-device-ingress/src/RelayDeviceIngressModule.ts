@@ -275,7 +275,11 @@ type RelayDeviceIngressNativeModule = {
     sourceKind: string | null,
   ): Promise<{ items: ArchiveInboxMetadataItem[]; hasMore: boolean }>;
   /** Count of listable archive rows across every profile, for exact unfiled totals. */
-  getArchiveVisibleCount(): Promise<number>;
+  getArchiveVisibleCount(
+    fromCapturedAt: number | null,
+    toCapturedAt: number | null,
+    sourceKind: string | null,
+  ): Promise<number>;
   /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
   getArchiveHiddenSummaryKeys(): Promise<ArchiveEnvelopeRequest[]>;
   getStorageStatus(): Promise<DeviceStorageStatus>;

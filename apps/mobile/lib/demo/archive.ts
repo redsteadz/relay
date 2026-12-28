@@ -17,6 +17,7 @@ import type {
   ArchiveInboxQuery,
   ArchiveInboxTotals,
   ArchiveReason,
+  ArchiveTotalsFilter,
 } from "../../features/inbox/api/archiveInbox";
 import type { BentoCategoryOption } from "../../features/inbox/models/archiveInboxPresentation";
 
@@ -372,8 +373,18 @@ export function demoArchiveItem(
 }
 
 /** Exact demo totals shaped like listArchiveTotals, including zero-count categories. */
-export function demoArchiveTotals(now: Date = new Date()): ArchiveInboxTotals {
-  const items = demoArchiveItems(now).filter((item) => !item.hidden);
+export function demoArchiveTotals(
+  filter: ArchiveTotalsFilter = {},
+  now: Date = new Date(),
+): ArchiveInboxTotals {
+  const items = demoArchiveItems(now).filter(
+    (item) =>
+      !item.hidden &&
+      (filter.applicationId === undefined || item.applicationId === filter.applicationId) &&
+      (filter.sourceKind === undefined || item.sourceKind === filter.sourceKind) &&
+      (filter.fromCapturedAt === undefined || item.capturedAt >= filter.fromCapturedAt) &&
+      (filter.toCapturedAt === undefined || item.capturedAt < filter.toCapturedAt),
+  );
   const categoryCounts = new Map<string, number>();
   const appsByKey = new Map<string, ArchiveAppTotal>();
   let unfiledCount = 0;

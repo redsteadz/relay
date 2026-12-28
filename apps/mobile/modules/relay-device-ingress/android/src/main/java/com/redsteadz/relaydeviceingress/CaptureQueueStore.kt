@@ -1139,23 +1139,49 @@ internal class CaptureQueueStore(context: Context) :
     return mapOf("items" to rows, "hasMore" to hasMore)
   }
 
-  /** Count of archive rows the inbox can list, across every profile, hiding group summaries. */
-  fun archiveVisibleCount(): Int = readableDatabase.rawQuery(
-    """
-    SELECT COUNT(*) FROM capture_archive
-     WHERE NOT (
-       group_summary = 1
-       AND group_key IS NOT NULL
-       AND EXISTS (
-         SELECT 1 FROM capture_archive child
-          WHERE child.tenant_id = capture_archive.tenant_id
-            AND child.group_key = capture_archive.group_key
-            AND child.group_summary = 0
-       )
-     )
-    """.trimIndent(),
-    emptyArray()
-  ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+  /**
+   * Count of archive rows the inbox can list, across every profile, hiding group summaries.
+   *
+   * Optional date bounds (inclusive lower, exclusive upper) and source kind narrow the count in
+   * SQL so filtered totals do not need to walk the archive.
+   */
+  fun archiveVisibleCount(
+    fromCapturedAt: Long? = null,
+    toCapturedAt: Long? = null,
+    sourceKind: String? = null
+  ): Int {
+    val conditions = mutableListOf(
+      """
+      NOT (
+        group_summary = 1
+        AND group_key IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM capture_archive child
+           WHERE child.tenant_id = capture_archive.tenant_id
+             AND child.group_key = capture_archive.group_key
+             AND child.group_summary = 0
+        )
+      )
+      """.trimIndent()
+    )
+    val args = mutableListOf<String>()
+    if (fromCapturedAt != null) {
+      conditions += "captured_at >= ?"
+      args += fromCapturedAt.toString()
+    }
+    if (toCapturedAt != null) {
+      conditions += "captured_at < ?"
+      args += toCapturedAt.toString()
+    }
+    if (sourceKind != null) {
+      conditions += "source_kind = ?"
+      args += sourceKind
+    }
+    return readableDatabase.rawQuery(
+      "SELECT COUNT(*) FROM capture_archive WHERE ${conditions.joinToString(" AND ")}",
+      args.toTypedArray()
+    ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+  }
 
   /**
    * Archive rows that are group summaries hidden because a child from the same group was captured.
