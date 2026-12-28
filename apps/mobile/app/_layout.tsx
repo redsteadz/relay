@@ -19,7 +19,7 @@ import { AppState, Platform, StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
-import { FeedbackState, LoadingState } from "@/components/ui";
+import { AppButton, FeedbackState, LoadingState } from "@/components/ui";
 import { resolvePendingSilencesForTenant } from "@/features/silence/api/silenceResolution";
 import { publishSilenceOnForeground } from "@/features/silence/api/silenceSnapshot";
 import { SubscriptionProvider } from "@/features/subscription/context/subscription-context";
@@ -33,10 +33,11 @@ import {
   notificationCaptureMode,
 } from "@/lib/development-access";
 import { syncDeviceCaptures } from "@/lib/device-capture-sync";
+import { deriveArchivedCaptures } from "@/lib/device-derivation";
 import { openLocalStoreForLaunch } from "@/lib/local-store";
 import { OnboardingProvider, useOnboarding } from "@/lib/onboarding-context";
 import { logMobileError, runInBackground } from "@/lib/observability";
-import RelayDeviceIngress from "@/modules/relay-device-ingress";
+import RelayDeviceIngress, { isStorageFullError } from "@/modules/relay-device-ingress";
 import { RelayThemeProvider, useRelayTheme } from "@/theme";
 
 runInBackground(SplashScreen.preventAutoHideAsync(), "ui.splash_prevent_auto_hide_failed", {
@@ -60,7 +61,10 @@ function AuthenticatedStack() {
     Platform.OS,
   );
   const [preparedStateKey, setPreparedStateKey] = useState<string>();
-  const [preparationFailed, setPreparationFailed] = useState(false);
+  const [preparationFailure, setPreparationFailure] = useState<
+    "storage-full" | "other" | undefined
+  >();
+  const [preparationAttempt, setPreparationAttempt] = useState(0);
   const preparationGenerationRef = useRef(0);
   const previousUserIdRef = useRef<string | undefined>(undefined);
 
@@ -80,7 +84,7 @@ function AuthenticatedStack() {
     const generation = Math.max(Date.now(), preparationGenerationRef.current + 1);
     preparationGenerationRef.current = generation;
     setPreparedStateKey(undefined);
-    setPreparationFailed(false);
+    setPreparationFailure(undefined);
     void (async () => {
       await RelayDeviceIngress.prepareNotificationCaptureState(
         captureMode.tenantId,
@@ -98,17 +102,41 @@ function AuthenticatedStack() {
         integration: "relay-device-ingress",
         operation: "prepareNotificationCaptureState",
       });
-      if (active) setPreparationFailed(true);
+      if (active) {
+        setPreparationFailure(isStorageFullError(error) ? "storage-full" : "other");
+      }
     });
     return () => {
       active = false;
     };
-  }, [captureMode.cleanupTenantId, captureMode.stateKey, captureMode.tenantId, initialized]);
+  }, [
+    captureMode.cleanupTenantId,
+    captureMode.stateKey,
+    captureMode.tenantId,
+    initialized,
+    preparationAttempt,
+  ]);
 
   // `seen` is undefined only while the local read is in flight. Holding the existing splash for it
   // is what stops a returning user seeing one frame of the introduction.
   if (!initialized || onboarding.seen === undefined || preparedStateKey !== captureMode.stateKey) {
-    if (!preparationFailed) {
+    if (preparationFailure === "storage-full") {
+      return (
+        <FeedbackState
+          action={
+            <AppButton
+              label="Try again"
+              onPress={() => setPreparationAttempt((attempt) => attempt + 1)}
+              tone="secondary"
+            />
+          }
+          detail="Free up space to finish setting up Relay. Messages already saved are safe."
+          kind="error"
+          title="Phone storage is full"
+        />
+      );
+    }
+    if (preparationFailure !== "other") {
       return (
         <LoadingState
           label={initialized ? "Preparing secure device capture..." : "Restoring secure session..."}
@@ -185,9 +213,18 @@ function DeviceCaptureSync() {
   const { client, session } = useAuth();
 
   useEffect(() => {
-    if (session === null) return;
-    const tenantId = session.user.id;
+    const tenantId = session?.user.id;
     const sync = () => {
+      if (session === null) {
+        // Reading and deriving do not need an account: the archive spans every profile on the
+        // phone. The signed-in path below derives inside syncDeviceCaptures before uploading.
+        runInBackground(deriveArchivedCaptures(), "background.capture_derivation_failed", {
+          code: "CAPTURE_DERIVATION_FAILED",
+          integration: "relay-device-ingress",
+          operation: "deriveArchivedCaptures",
+        });
+        return;
+      }
       runInBackground(syncDeviceCaptures(session), "background.device_capture_sync_failed", {
         code: "DEVICE_CAPTURE_SYNC_FAILED",
         integration: "relay-device-ingress",
@@ -200,7 +237,7 @@ function DeviceCaptureSync() {
       //
       // Separate from filing, because a candidate exists whether or not anything needs filing, and
       // a pass that only ran alongside a classification write would leave notifications waiting.
-      if (client !== undefined) {
+      if (client !== undefined && tenantId !== undefined) {
         runInBackground(
           resolvePendingSilencesForTenant(client, tenantId),
           "silence.resolution_pass_failed",
@@ -250,7 +287,9 @@ function DeviceCaptureSync() {
     // from Quiet, is what stops a rule paused on another device without anyone opening that screen.
     // Not on each capture: a burst of notifications says nothing about whether the rules changed.
     const stopQuietSync =
-      client === undefined ? undefined : publishSilenceOnForeground(client, tenantId);
+      client === undefined || tenantId === undefined
+        ? undefined
+        : publishSilenceOnForeground(client, tenantId);
     return () => {
       subscription.remove();
       unsubscribe();

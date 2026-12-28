@@ -38,8 +38,6 @@ The app does not follow these rules yet. This list is what has to change, checke
 | Signing out, or preparing a different account, deletes everything                 | `lib/auth-context.tsx`, `RelayDeviceIngressModule.kt`        |
 | Waiting captures are deleted after 7 days, sorted into the inbox or not           | `CaptureQueueStore.kt` `expire`                              |
 | A capture that fails 8 uploads, or one decrypt, is never read again               | `CaptureQueueStore.kt` `fail`, `lib/capture-queue.ts`        |
-| Only the oldest 50 waiting captures are sorted into the inbox on each pass        | `CaptureQueueStore.kt` `readyRows`                           |
-| The inbox shows the newest 200 items and has no way to load older ones            | `features/inbox/api/inbox.ts`, `localInbox.ts`               |
 | Message history inside a conversation notification is never read                  | `NotificationEnvelopeFactory.kt` `view`                      |
 | Quiet history is deleted after 30 days or 1000 decisions                          | `CaptureQueueStore.kt` `trimSilenceOutcomes`                 |
 

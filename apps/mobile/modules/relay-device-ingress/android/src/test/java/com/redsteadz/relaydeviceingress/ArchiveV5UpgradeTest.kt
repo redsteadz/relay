@@ -79,7 +79,7 @@ class ArchiveV5UpgradeTest {
       assertTrue(columns.contains("group_summary"))
       assertEquals(1, store.archiveCount(tenant))
       assertTrue(store.archivedCopyReadable(tenant, id))
-      assertEquals(1, (store.archivePage(tenant, null, null, 10)["items"] as List<*>).size)
+      assertEquals(1, (store.archivePage(null, null, null, 10)["items"] as List<*>).size)
     } finally {
       store.close()
     }

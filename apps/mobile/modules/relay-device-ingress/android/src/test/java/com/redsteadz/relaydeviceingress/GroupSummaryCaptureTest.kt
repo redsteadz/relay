@@ -74,7 +74,7 @@ class GroupSummaryCaptureTest {
   }
 
   private fun pageIds(store: CaptureQueueStore): List<String> =
-    (store.archivePage(tenant, null, null, 20)["items"] as List<*>).map {
+    (store.archivePage(null, null, null, 20)["items"] as List<*>).map {
       (it as Map<*, *>)["id"] as String
     }
 

@@ -64,28 +64,26 @@ class QueueReachabilityLossesTest {
     }
 
   @Test
-  fun `every waiting capture reaches a pass after fifty older ones`() =
-    expectKnownLoss("ADR-0024: only the oldest 50 waiting captures reach a pass") {
-      val now = System.currentTimeMillis()
-      for (index in 0 until 51) {
-        store.enqueue(
-          tenant,
-          envelopeId(index),
-          "notification",
-          now + index,
-          envelopeJson(index)
-        )
-      }
-
-      val first = readyIds(now + 100)
-      val second = readyIds(now + 100)
-
-      assertEquals(
-        "The 51st waiting capture never reached a pass",
-        (0 until 51).map(::envelopeId).toSet(),
-        (first + second).toSet()
+  fun `every waiting capture reaches a pass after fifty older ones`() {
+    val now = System.currentTimeMillis()
+    for (index in 0 until 51) {
+      store.enqueue(
+        tenant,
+        envelopeId(index),
+        "notification",
+        now + index,
+        envelopeJson(index)
       )
     }
+
+    val first = readyIds(now + 100)
+
+    assertEquals(
+      "The 51st waiting capture never reached a pass",
+      (0 until 51).map(::envelopeId).toSet(),
+      first.toSet()
+    )
+  }
 
   @Test
   fun `keeps a capture readable after eight failed uploads`() =

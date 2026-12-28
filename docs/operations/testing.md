@@ -68,8 +68,9 @@ issue numbers to be attached.
      reopening adds no duplicates; archived pages include incomplete, unreadable and derived-only
      rows; acknowledging or deleting a queue row leaves the archive untouched.
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../QueueReachabilityLossesTest.kt`:
-     the old upload queue still reproduces the waiting-capture 7-day expiry, the 50-row pass limit
-     and the failed-upload/decrypt reachability losses; those fix slices 2 and 3.
+     every waiting capture reaches a pass; the 50-row pass limit is gone. The old upload queue still
+     reproduces the waiting-capture 7-day expiry and the failed-upload/decrypt reachability losses,
+     which leave with the upload queue in step 3.
    - `apps/mobile/lib/local-store/durability.test.ts`: derived rows survive 31 days and 2,001 newer
      captures on real SQLite, and a v2 store upgrades to v3 with archive/profile link columns filled.
      All are normal guards.
@@ -87,8 +88,8 @@ issue numbers to be attached.
      guard now that the legacy queue no longer stops at 500.
    - `QuietLossesTest.kt`: with the legacy upload queue full, a notification is still archived and
      quieting may proceed. Normal guard.
-   - `QueueReachabilityLossesTest.kt`: 51 waiting captures are all reachable across passes; today only
-     the oldest 50 ever are, so the 51st never reaches the inbox. Expected failure for slice 3.
+   - `QueueReachabilityLossesTest.kt`: 51 waiting captures are all reachable across passes. Normal
+     guard now that the pass limit is gone.
 3. **A notification that could not be saved is never cleared.**
    - `QuietLossesTest.kt`: with an archive write failure (a SQLite trigger raising ABORT), an
      enforcing dismiss rule records no outcome and clears nothing. With a trigger corrupting the
@@ -108,6 +109,14 @@ issue numbers to be attached.
      into the permanent archive and quiet history once, and a reopen adds nothing.
    - `ArchiveV5UpgradeTest.kt`: a version 5 archive gains the group metadata columns and keeps its
      rows readable.
+   - `ArchiveReadTest.kt`: archive pages walk every profile without a prepared tenant; an oversized
+     row is reported as `too-large`, separate from `unreadable`, without stopping its page or being
+     deleted; derived-only placeholders list without overwriting a real capture; envelope pages walk
+     every account and skip rows with no readable envelope.
+   - `ApplicationIconsTest.kt`: a package's real icon comes back as a PNG data URI and an uninstalled
+     package is omitted for the letter fallback; the default SMS package is read from the phone.
+   - `DeviceStorageTest.kt`: the low-space threshold warns below 500 MB and a wrapped full-storage
+     migration failure is recognised.
    - Emulator runs 2026-12-28 (current app before fixes,
      `~/.bloks/relay-emulator/runs/orion-check-sign-out` and `orion-check-prepare-switch`): signing
      out after capturing under a signed-in account cleared all 4 queue rows, 4 retained content rows
@@ -121,7 +130,17 @@ issue numbers to be attached.
      volume. Pending an old and a slice 1 APK.
 5. **A fresh install in airplane mode can capture, read, sort, write a rule and quiet.**
    - `apps/mobile/features/inbox/api/localInbox.test.ts`: 201 derived captures are all reachable from
-     the inbox read; today it stops at the newest 200 with no way to load older ones. Expected failure.
+     the inbox read. Normal guard now that the 200-item cap is gone.
+   - `apps/mobile/features/inbox/api/archiveInbox.test.ts`: the archive read pages across every
+     profile with no account; derived category and reason merge into one Needs you list; app,
+     category, date and reason filters scan the whole archive past hundreds of non-matching rows;
+     a derived-only placeholder is recorded and listed; `too-large` stays separate from `unreadable`;
+     low storage is reported; demo reads nothing.
+   - `apps/mobile/lib/device-derivation.test.ts`: derivation pages the archive across profiles with
+     no session, skips already-derived rows and unreadable envelopes, and reports one incident
+     without leaking content when the archive cannot be read.
+   - `apps/mobile/modules/relay-device-ingress/errors.test.ts`: the storage-full wrapper error and
+     native `ERR_STORAGE_FULL` code are recognised while other failures are not.
    - Emulator run 2026-12-28 (current app before fixes,
      `~/.bloks/relay-emulator/runs/orion-check-fresh-offline`): started with airplane mode on before
      first launch, allowlisted the fixture app through the UI, acknowledged consent and posted three

@@ -29,6 +29,7 @@ import { matchNotificationSilenceRule } from "@relay/domain";
 
 import buildConstants from "../../config/build.constants.json";
 import type {
+  DeviceStorageStatus,
   NativeSilenceOutcome,
   NotificationCapturePreview,
   SelectableNotificationApp,
@@ -641,7 +642,9 @@ export type DemoDeviceIngress = {
   deleteQueuedSms(tenantId: string): Promise<void>;
   enqueueCapture(tenantId: string, envelope: IngressEnvelope): Promise<void>;
   failCapture(tenantId: string, envelopeId: string, terminal: boolean): Promise<void>;
+  getApplicationIcons(packageNames: readonly string[]): Promise<Record<string, string>>;
   getCapabilities(): Promise<DemoNativeCapabilities>;
+  getDefaultSmsPackageName(): Promise<string | undefined>;
   getNotificationCapturePreviews(
     tenantId: string,
     now?: number,
@@ -653,6 +656,7 @@ export type DemoDeviceIngress = {
   ): Promise<Record<string, DemoRetainedContent>>;
   getSelectableNotificationApps(): Promise<SelectableNotificationApp[]>;
   getSmsCapturePreviews(tenantId: string, now?: number): Promise<SmsCapturePreview[]>;
+  getStorageStatus(): Promise<DeviceStorageStatus>;
   configureNotificationSilence(
     tenantId: string,
     snapshotJson: string,
@@ -689,13 +693,21 @@ export const demoDeviceIngress: DemoDeviceIngress = {
   deleteQueuedSms: () => Promise.resolve(),
   enqueueCapture: demoEnqueueCapture,
   failCapture: demoFailCapture,
+  getApplicationIcons: () => Promise.resolve({}),
   getCapabilities: demoCapabilities,
+  getDefaultSmsPackageName: () => Promise.resolve("com.google.android.apps.messaging"),
   getNotificationCapturePreviews: () => demoNotificationPreviews(),
   getReadyCaptures: demoReadyCaptures,
   getRetainedCaptureContent: (_, envelopeIds) => demoRetainedContent(envelopeIds),
   getSelectableNotificationApps: async () =>
     normalizeNotificationAppChoices(await demoSelectableApps()),
   getSmsCapturePreviews: () => demoSmsPreviews(),
+  getStorageStatus: () =>
+    Promise.resolve({
+      freeBytes: 8 * 1024 * 1024 * 1024,
+      lowSpace: false,
+      writeReserveBytes: 64 * 1024 * 1024,
+    }),
   configureNotificationSilence: demoConfigureNotificationSilence,
   getNotificationSilenceCounts: demoSilenceCounts,
   getNotificationSilenceOutcomes: demoSilenceOutcomes,

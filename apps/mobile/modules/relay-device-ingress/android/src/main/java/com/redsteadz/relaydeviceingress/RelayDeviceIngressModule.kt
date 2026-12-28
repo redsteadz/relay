@@ -8,6 +8,7 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.WindowManager
 import expo.modules.kotlin.activityresult.AppContextActivityResultLauncher
+import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
@@ -415,8 +416,16 @@ class RelayDeviceIngressModule : Module() {
         }
         NotificationCaptureStateLock.latestPreparationGeneration = preparationGeneration
         // Opening the store runs the one-time archive copy before capture preparation is ready.
-        // A failure (for example full storage) propagates and leaves every old row untouched.
-        queue.ensureMigrated()
+        // A full disk is reported with its own code so the app can say to free up space; every old
+        // row stays untouched for a retry.
+        try {
+          queue.ensureMigrated()
+        } catch (error: RuntimeException) {
+          if (DeviceStorage.isFullError(error)) {
+            throw CodedException("ERR_STORAGE_FULL", "Phone storage is full", error)
+          }
+          throw error
+        }
         // Signing out or switching accounts never deletes or hides captures. Previous tenant ids
         // stay in place in the archive, local store and per-tenant settings; nothing is cleared.
         NotificationCaptureStateLock.preparedTenantId = tenantId
@@ -493,24 +502,61 @@ class RelayDeviceIngressModule : Module() {
     }
 
     /**
-     * One page of the permanent archive, newest first.
+     * One page of the permanent archive across every profile that has used this phone.
      *
-     * The read API for the inbox from slice 3 onward: keyset cursor on (capturedAt, id), every row
-     * including incomplete and unreadable ones, and no 200-row cap. Decryption happens here under
-     * the tenant's Keystore key; nothing leaves the device.
+     * No prepared tenant and no account are required, so signing out still reads everything saved.
+     * The keyset cursor is (capturedAt, profileId, id); every row is returned, including incomplete,
+     * unreadable, derived-only and too-large ones, and no 200-row cap remains. Decryption happens
+     * here under each profile's Keystore key; nothing leaves the device.
      */
     AsyncFunction("getArchivePage") {
-      tenantId: String, beforeCapturedAt: Double?, beforeId: String?, limit: Int,
-        generation: Double ->
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
       synchronized(NotificationCaptureStateLock) {
-        requirePreparedCaptureTenant(tenantId, generation)
         queue.archivePage(
-          tenantId,
           beforeCapturedAt?.toLong(),
+          beforeProfileId,
           beforeId,
           limit
         )
       }
+    }
+
+    /** One page of archive envelopes, across every profile, for derivation without an account. */
+    AsyncFunction("getArchiveEnvelopePage") {
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
+      synchronized(NotificationCaptureStateLock) {
+        queue.archiveEnvelopePage(
+          beforeCapturedAt?.toLong(),
+          beforeProfileId,
+          beforeId,
+          limit
+        )
+      }
+    }
+
+    /** Adds archive placeholders for derived-only rows without touching existing captures. */
+    AsyncFunction("recordDerivedOnlyArchiveEntries") { entries: List<Map<String, Any>> ->
+      synchronized(NotificationCaptureStateLock) {
+        queue.recordDerivedOnlyArchiveEntries(entries)
+      }
+    }
+
+    /** Free disk space and the low-space warning threshold, for the inbox warning. */
+    AsyncFunction("getStorageStatus") {
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      DeviceStorage.status(context)
+    }
+
+    /** Real launcher icons by package name; small PNG data URIs kept only in app memory. */
+    AsyncFunction("getApplicationIcons") { packageNames: List<String> ->
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      ApplicationIcons.iconDataUris(context, packageNames)
+    }
+
+    /** The phone's default SMS application package, for the Texts icon. */
+    AsyncFunction("getDefaultSmsPackageName") {
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      ApplicationIcons.defaultSmsPackage(context)
     }
 
     AsyncFunction("getNotificationCapturePreviews") {
