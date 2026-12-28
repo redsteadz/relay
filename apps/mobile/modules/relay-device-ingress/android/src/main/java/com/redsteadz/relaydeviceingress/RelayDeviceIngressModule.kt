@@ -512,14 +512,15 @@ class RelayDeviceIngressModule : Module() {
      */
     AsyncFunction("getArchivePage") {
       beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int,
-        fromCapturedAt: Double?, toCapturedAt: Double? ->
+        fromCapturedAt: Double?, toCapturedAt: Double?, quietOnly: Boolean? ->
       queue.archivePage(
         beforeCapturedAt?.toLong(),
         beforeProfileId,
         beforeId,
         limit,
         fromCapturedAt?.toLong(),
-        toCapturedAt?.toLong()
+        toCapturedAt?.toLong(),
+        quietOnly == true
       )
     }
 

@@ -867,21 +867,19 @@ internal class CaptureQueueStore(context: Context) :
     hideGroupSummaries: Boolean,
     fromCapturedAt: Long? = null,
     toCapturedAt: Long? = null,
-    withQuiet: Boolean = true
+    withQuiet: Boolean = true,
+    quietOnly: Boolean = false
   ): Pair<List<ArchiveMeta>, Boolean> {
     val bounded = limit.coerceIn(1, 200)
-    val quietColumn = if (withQuiet) {
-      """
+    val quietExpression = """
       EXISTS (
         SELECT 1 FROM silence_outcome_history history
         WHERE history.tenant_id = capture_archive.tenant_id
           AND history.envelope_id = capture_archive.envelope_id
           AND history.decision IN ('dismissed', 'snoozed')
-      ) AS quiet
-      """.trimIndent()
-    } else {
-      "0 AS quiet"
-    }
+      )
+    """.trimIndent()
+    val quietColumn = if (withQuiet) "$quietExpression AS quiet" else "0 AS quiet"
     val sql = StringBuilder(
       """
       SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
@@ -891,6 +889,9 @@ internal class CaptureQueueStore(context: Context) :
     )
     val conditions = mutableListOf<String>()
     val args = mutableListOf<String>()
+    if (quietOnly) {
+      conditions += quietExpression
+    }
     if (hideGroupSummaries) {
       conditions += """
         NOT (
@@ -1042,8 +1043,9 @@ internal class CaptureQueueStore(context: Context) :
    * Every row is returned, including incomplete, unreadable, derived-only and too-large ones. An
    * oversized row is reported without loading its blobs so it cannot stop its page from loading.
    * Optional date bounds narrow the scan itself, with an inclusive lower and exclusive upper bound.
-   * `quiet` is true only when a recorded quiet decision was dismissed or snoozed, so a row can be both
-   * Needs you and Quiet.
+   * `quietOnly` filters recorded dismissed or snoozed decisions in the query, before any row is
+   * decrypted. `quiet` is true only when a recorded quiet decision was dismissed or snoozed, so a row
+   * can be both Needs you and Quiet.
    */
   fun archivePage(
     beforeCapturedAt: Long?,
@@ -1051,7 +1053,8 @@ internal class CaptureQueueStore(context: Context) :
     beforeId: String?,
     limit: Int,
     fromCapturedAt: Long? = null,
-    toCapturedAt: Long? = null
+    toCapturedAt: Long? = null,
+    quietOnly: Boolean = false
   ): Map<String, Any> {
     val (metadata, hasMore) =
       archiveMetadataPage(
@@ -1061,7 +1064,9 @@ internal class CaptureQueueStore(context: Context) :
         limit,
         true,
         fromCapturedAt,
-        toCapturedAt
+        toCapturedAt,
+        withQuiet = true,
+        quietOnly = quietOnly
       )
     val rows = metadata.map(::archiveReadItem)
     return mapOf("items" to rows, "hasMore" to hasMore)

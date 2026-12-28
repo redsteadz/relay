@@ -159,8 +159,10 @@ beforeEach(() => {
       cursor: ArchiveCursor | null,
       limit: number,
       dateBounds?: { fromCapturedAt?: number; toCapturedAt?: number },
+      quietOnly?: boolean,
     ) => {
       const sorted = [...native.rows]
+        .filter((row) => quietOnly !== true || row.quiet)
         .filter(
           (row) =>
             dateBounds?.fromCapturedAt === undefined || row.capturedAt >= dateBounds.fromCapturedAt,
@@ -414,6 +416,51 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(found).toEqual(["old-match"]);
       expect(calls).toBe(1);
       expect(native.getArchivePage).toHaveBeenCalledTimes(2);
+    } finally {
+      close();
+    }
+  });
+
+  it("reads only as many messages as an unfiltered page needs", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    native.rows = Array.from({ length: 120 }, (_, index) =>
+      item(`row-${String(index).padStart(3, "0")}`, base + index * 1_000),
+    );
+    const { close } = localStore();
+    try {
+      const first = await listArchiveInbox({ limit: 50 });
+      expect(first.items).toHaveLength(50);
+      expect(first.hasMore).toBe(true);
+      expect(native.getArchivePage).toHaveBeenCalledTimes(1);
+      expect(native.getArchivePage.mock.calls[0]?.[1]).toBe(50);
+      expect(native.getArchivePage.mock.calls[0]?.[3]).toBe(false);
+
+      const second = await listArchiveInbox({ cursor: first.nextCursor, limit: 50 });
+      expect(second.items).toHaveLength(50);
+      expect(native.getArchivePage).toHaveBeenLastCalledWith(expect.anything(), 50, {}, false);
+    } finally {
+      close();
+    }
+  });
+
+  it("asks the archive for quiet rows only before decrypting them", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    native.rows = [item("old-quiet", base, { quiet: true })];
+    for (let index = 1; index <= 80; index += 1) {
+      native.rows.push(
+        item(`newer-noisy-${String(index).padStart(3, "0")}`, base + index * 1_000, {
+          quiet: false,
+        }),
+      );
+    }
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ list: "quiet", limit: 10 });
+      expect(page.items.map((row) => row.id)).toEqual(["old-quiet"]);
+      expect(page.hasMore).toBe(false);
+      expect(native.getArchivePage).toHaveBeenCalledTimes(1);
+      expect(native.getArchivePage.mock.calls[0]?.[1]).toBe(10);
+      expect(native.getArchivePage.mock.calls[0]?.[3]).toBe(true);
     } finally {
       close();
     }

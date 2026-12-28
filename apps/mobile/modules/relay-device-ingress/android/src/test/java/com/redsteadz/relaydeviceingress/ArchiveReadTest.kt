@@ -219,6 +219,49 @@ class ArchiveReadTest {
   }
 
   @Test
+  fun `quiet-only page filters in SQL before decrypting anything else`() {
+    archive(tenantA, "quiet-old", now + 1)
+    archive(tenantA, "noisy-new", now + 2)
+    archive(tenantA, "quiet-new", now + 3)
+    store.recordSilenceOutcome(
+      tenantA, "quiet-old", "com.example.syntheticchat", "rule", "dismissed", now
+    )
+    store.recordSilenceOutcome(
+      tenantA, "quiet-new", "com.example.syntheticchat", "rule", "snoozed", now
+    )
+    // If the noisy row were read at all it would come back unreadable, so a clean page proves the
+    // quiet filter ran in SQL before decryption.
+    store.writableDatabase.execSQL(
+      "UPDATE capture_archive SET envelope_ciphertext = ?, content_ciphertext = ? " +
+        "WHERE tenant_id=? AND envelope_id=?",
+      arrayOf(byteArrayOf(0, 1, 2, 3), byteArrayOf(0, 1, 2, 3), tenantA, "noisy-new")
+    )
+
+    val first = store.archivePage(null, null, null, 1, quietOnly = true)
+    val firstItems = first["items"] as List<*>
+    assertEquals(1, firstItems.size)
+    val firstRow = firstItems[0] as Map<*, *>
+    assertEquals("quiet-new", firstRow["id"])
+    assertEquals(true, firstRow["quiet"])
+    assertEquals(ARCHIVE_COMPLETE, firstRow["status"])
+    assertEquals(true, first["hasMore"])
+
+    val second = store.archivePage(
+      firstRow["capturedAt"] as Long,
+      firstRow["profileId"] as String,
+      firstRow["id"] as String,
+      1,
+      quietOnly = true
+    )
+    val secondItems = second["items"] as List<*>
+    assertEquals(1, secondItems.size)
+    val secondRow = secondItems[0] as Map<*, *>
+    assertEquals("quiet-old", secondRow["id"])
+    assertEquals(ARCHIVE_COMPLETE, secondRow["status"])
+    assertEquals(false, second["hasMore"])
+  }
+
+  @Test
   fun `date bounds narrow the archive scan with inclusive lower and exclusive upper`() {
     archive(tenantA, "too-old", now)
     archive(tenantA, "at-lower", now + 100)

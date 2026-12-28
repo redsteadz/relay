@@ -85,7 +85,10 @@ clear the notification.
 The archive inbox read in `features/inbox/api/archiveInbox.ts` applies app, category, date and
 reason filters while scanning the archive, not just the loaded page. Each call checks at most 200
 messages and returns results so far with a cursor, so a rare match or a filter with no matches does
-not scan the whole archive in one call; a page can be empty while `hasMore` is true. `getStorageStatus`
+not scan the whole archive in one call; a page can be empty while `hasMore` is true. An unfiltered
+All or Quiet page asks the archive for only the messages that page needs, so opening it decrypts
+the rows shown instead of a whole scan batch. Quiet is filtered in the archive query itself, before
+any row is decrypted. `getStorageStatus`
 reports free space and the low-space warning below 500 MB free with a 64 MB write reserve. A
 storage-full upgrade failure is reported as `DEVICE_STORAGE_FULL` so the app says to free up space;
 existing rows stay untouched for a retry. `getApplicationIcons` returns small PNG data URIs read

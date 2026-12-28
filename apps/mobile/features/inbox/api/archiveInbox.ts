@@ -41,7 +41,11 @@ import {
  * pushed into the archive scan itself.
  *
  * Quiet is recorded, not inferred: a row is quiet only when a rule cleared it with a dismissed or
- * snoozed decision. A message can be both Needs you and Quiet.
+ * snoozed decision, and the archive query filters Quiet before decrypting anything. A message can
+ * be both Needs you and Quiet.
+ *
+ * An unfiltered All or Quiet page asks the archive for only as many rows as the page needs, so
+ * opening a page decrypts the rows shown rather than a whole scan batch.
  */
 
 export const ARCHIVE_INBOX_PAGE_SIZE = 50;
@@ -473,6 +477,18 @@ async function enrichArchiveItems(
   );
 }
 
+/** True when a predicate needs derived metadata or decrypted text, so the scan must continue. */
+function hasJsSideFilter(filter: ArchiveInboxFilter | undefined): boolean {
+  if (filter === undefined) return false;
+  return (
+    filter.applicationId !== undefined ||
+    filter.sourceKind !== undefined ||
+    filter.categoryId !== undefined ||
+    filter.reason !== undefined ||
+    filter.query !== undefined
+  );
+}
+
 function matchesQuery(
   item: ArchiveInboxItem,
   query: ArchiveInboxQuery,
@@ -584,6 +600,9 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
       ...(filter?.toCapturedAt === undefined ? {} : { toCapturedAt: filter.toCapturedAt }),
     };
 
+    const quietOnly = list === "quiet";
+    const scansWholeArchive = list === "needs-you" || hasJsSideFilter(filter);
+
     while (!done) {
       const remaining = ARCHIVE_INBOX_SCAN_LIMIT - checked;
       if (remaining <= 0) {
@@ -592,8 +611,15 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
         hasMore = scanCursor !== null;
         break;
       }
-      const pageLimit = Math.min(Math.max(ARCHIVE_SCAN_BATCH, limit), remaining);
-      const page = await RelayDeviceIngress.getArchivePage(scanCursor, pageLimit, dateBounds);
+      const pageLimit = scansWholeArchive
+        ? Math.min(Math.max(ARCHIVE_SCAN_BATCH, limit), remaining)
+        : Math.min(limit, remaining);
+      const page = await RelayDeviceIngress.getArchivePage(
+        scanCursor,
+        pageLimit,
+        dateBounds,
+        quietOnly,
+      );
       if (page.items.length === 0) {
         nextCursor = null;
         hasMore = false;

@@ -112,9 +112,10 @@ issue numbers to be attached.
    - `ArchiveReadTest.kt`: archive pages walk every profile without a prepared tenant; an oversized
      row is reported as `too-large`, separate from `unreadable`, without stopping its page or being
      deleted; derived-only placeholders list without overwriting a real capture; quiet comes only
-     from recorded `dismissed` or `snoozed` decisions; date bounds narrow the scan with inclusive
-     lower and exclusive upper limits; metadata pages read no blobs and envelope decryption only
-     runs for chosen rows; archive reads do not synchronize on the capture lock.
+     from recorded `dismissed` or `snoozed` decisions and a quiet-only page filters those in SQL
+     before decrypting any other row; date bounds narrow the scan with inclusive lower and exclusive
+     upper limits; metadata pages read no blobs and envelope decryption only runs for chosen rows;
+     archive reads do not synchronize on the capture lock.
    - `ApplicationIconsTest.kt`: a package's real icon comes back as a PNG data URI and an uninstalled
      package is omitted for the letter fallback; the default SMS package is read from the phone.
    - `DeviceStorageTest.kt`: the low-space threshold warns below 500 MB and a wrapped full-storage
@@ -138,7 +139,9 @@ issue numbers to be attached.
      only recorded quiet decisions and a message can be in both Needs you and Quiet; app, category,
      date and reason filters scan the archive past hundreds of non-matching rows; a rare match stops
      at the per-call message cap and continues from its cursor; date limits are passed into the
-     archive scan; a derived-only placeholder is recorded and listed; `too-large` stays separate
+     archive scan; an unfiltered page asks the archive for only its page size and the Quiet list
+     asks the archive for quiet rows only; a derived-only placeholder is recorded and listed;
+     `too-large` stays separate
      from `unreadable`; low storage is reported; demo reads nothing.
    - `apps/mobile/lib/device-derivation.test.ts`: derivation pages archive metadata across profiles
      with no session, skips already-derived rows before asking for envelopes, decrypts only the

@@ -236,6 +236,7 @@ type RelayDeviceIngressNativeModule = {
     limit: number,
     fromCapturedAt: number | null,
     toCapturedAt: number | null,
+    quietOnly: boolean,
   ): Promise<{ items: ArchiveReadItem[]; hasMore: boolean }>;
   /** One keyset page of archive metadata across every profile, without decrypting anything. */
   getArchiveMetadataPage(

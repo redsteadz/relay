@@ -251,6 +251,7 @@ const RelayDeviceIngress = {
     cursor: ArchiveCursor | null = null,
     limit = 50,
     dateBounds: { fromCapturedAt?: number; toCapturedAt?: number } = {},
+    quietOnly = false,
   ): Promise<ArchivePage> {
     if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
@@ -263,6 +264,7 @@ const RelayDeviceIngress = {
       limit,
       dateBounds.fromCapturedAt ?? null,
       dateBounds.toCapturedAt ?? null,
+      quietOnly,
     );
     const items = page.items;
     const last = items.at(-1);
