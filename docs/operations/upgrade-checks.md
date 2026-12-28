@@ -64,7 +64,10 @@ only hides that overlay without saving the acknowledgement and can finish Relay 
 development launcher, where the check cannot see the app. Both wait helpers tap `Continue` and
 then `Close` on the developer menu, reopen the development-client URL if the launcher home is
 showing, and never use Back to dismiss it. Sign-out stops the run with a screenshot and UI dump
-when the expected screen (`Get started`, `Today`, or `Your data`) does not appear.
+when the expected screen (`Get started`, `Today`, or `Your data`) does not appear after one
+retry. A failed Maestro flow also fails the scenario instead of continuing to the row checks, and
+the synthetic Supabase log must contain the logout request, so `--scenario all` cannot pass with
+an incomplete sign-out.
 
 ## Checks
 

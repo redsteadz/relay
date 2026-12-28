@@ -790,6 +790,11 @@ run_full() {
   fi
   sleep 8
   capture_snapshot "$sub" "full-attempt"
+  if grep -qF "Phone storage is full" "$sub/ui/full-attempt.xml" 2>/dev/null; then
+    report "full-volume UI shows Phone storage is full"
+  else
+    report "warning: full-volume UI did not show Phone storage is full"
+  fi
   stop_app
   adbd logcat -d -v threadtime > "$sub/full-launch-logcat.log" 2>&1 || true
   save_raw_dbs "$sub/full-failed-raw"
@@ -851,8 +856,16 @@ run_signout() {
     report "sign-out run did not reach the welcome screen"
     return 1
   fi
-  run_maestro_flow "$sub/maestro/onboarding" "$here/flows/01-onboarding.yaml"
-  run_maestro_flow "$sub/maestro/signin" "$here/flows/04-signin-request.yaml"
+  if ! run_maestro_flow "$sub/maestro/onboarding" "$here/flows/01-onboarding.yaml"; then
+    capture_snapshot "$sub" "fail-maestro-onboarding"
+    report "Maestro onboarding flow failed"
+    return 1
+  fi
+  if ! run_maestro_flow "$sub/maestro/signin" "$here/flows/04-signin-request.yaml"; then
+    capture_snapshot "$sub" "fail-maestro-signin"
+    report "Maestro sign-in flow failed"
+    return 1
+  fi
   adbd shell "am start -W -a android.intent.action.VIEW -d 'com.redsteadz.relay://auth/callback?code=synthetic-code' '$RELAY_APP_PACKAGE'" >/dev/null
   local tries=0
   while (( tries < 40 )); do
@@ -897,9 +910,13 @@ run_signout() {
 
   launch_app 0
   if ! wait_for_text "Today" 60; then
-    capture_snapshot "$sub" "fail-signed-in-launch"
-    report "signed-in launch did not reach Today"
-    return 1
+    report "signed-in launch did not reach Today; retrying once"
+    launch_app 0
+    if ! wait_for_text "Today" 60; then
+      capture_snapshot "$sub" "fail-signed-in-launch"
+      report "signed-in launch did not reach Today after retry"
+      return 1
+    fi
   fi
   sleep "$settle_seconds"
   stop_app
@@ -909,9 +926,13 @@ run_signout() {
   ensure_metro
   launch_app 0
   if ! wait_for_text "Today" 90; then
-    capture_snapshot "$sub" "fail-relaunch-before-signout"
-    report "relaunch before sign-out did not reach Today"
-    return 1
+    report "relaunch before sign-out did not reach Today; retrying once"
+    launch_app 0
+    if ! wait_for_text "Today" 90; then
+      capture_snapshot "$sub" "fail-relaunch-before-signout"
+      report "relaunch before sign-out did not reach Today after retry"
+      return 1
+    fi
   fi
   adbd shell "am start -W -a android.intent.action.VIEW -d 'com.redsteadz.relay://settings' '$RELAY_APP_PACKAGE'" >/dev/null
   if ! wait_for_text "Your data" 30; then
@@ -919,7 +940,11 @@ run_signout() {
     report "settings route did not open for sign-out"
     return 1
   fi
-  run_maestro_flow "$sub/maestro/signout" "$here/flows/05-signout-settings.yaml"
+  if ! run_maestro_flow "$sub/maestro/signout" "$here/flows/05-signout-settings.yaml"; then
+    capture_snapshot "$sub" "fail-maestro-signout"
+    report "Maestro sign-out flow failed"
+    return 1
+  fi
   capture_snapshot "$sub" "after-signout"
   stop_app
   snapshot_dbs "$sub/after-signout"
