@@ -276,14 +276,61 @@ def require_complete(
             result.fail(f"marker {other} missing after upgrade")
 
 
+def parse_iso_ms(value: object) -> int | None:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+    return int(parsed.timestamp() * 1000)
+
+
+def iso_from_ms(value: int) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S."
+    ) + f"{value % 1000:03d}Z"
+
+
+def capture_captured_ms(pre: dict[str, sqlite3.Connection]) -> dict[str, int]:
+    times: dict[str, int] = {}
+    for conn in pre.values():
+        tables = set(schema(conn))
+        if "capture_queue" not in tables:
+            continue
+        columns = [row[1] for row in conn.execute('PRAGMA table_info("capture_queue")')]
+        if "envelope_id" not in columns or "captured_at" not in columns:
+            continue
+        for envelope_id, captured_at in conn.execute(
+            'SELECT envelope_id, captured_at FROM "capture_queue"'
+        ):
+            if isinstance(captured_at, int):
+                times[envelope_id] = captured_at
+    return times
+
+
 def require_old_rows_intact(
     pre: dict[str, sqlite3.Connection],
     post: dict[str, sqlite3.Connection],
     manifest: dict,
     result: Result,
 ) -> None:
-    """Before or after a failed/interrupted migration, every old source row must still be there."""
+    """Before or after a failed/interrupted migration, every old source row must still be there.
+
+    A legacy ``source_items`` row that came from a saved capture may have its subject and capture
+    times refreshed from that capture. It must then carry that capture's test title and capture
+    time, and every other old column must stay exact. Rows with no saved original must match the
+    pre-upgrade row exactly in every old column.
+    """
     post_tables = all_table_names(post)
+    captures_by_id = {capture["id"]: capture for capture in manifest.get("captures", [])}
+    captured_ms = capture_captured_ms(pre)
     for table in ("capture_queue", "capture_content", "silence_outcome",
                   "source_items", "source_facts", "relay_events", "classifications",
                   "categories", "filter_rules", "hidden_inbox_events"):
@@ -301,23 +348,105 @@ def require_old_rows_intact(
                 continue
             pre_rows = table_rows(pre_conn, table)
             post_rows = table_rows(post[db_name], table)
-            post_index = {column: index for index, column in enumerate(post_columns)}
-            post_projected = defaultdict(int)
-            for row in post_rows:
-                post_projected[tuple(row[post_index[column]] for column in pre_columns)] += 1
-            pre_expected = defaultdict(int)
-            for row in pre_rows:
-                pre_expected[tuple(row)] += 1
-            lost = sum(
-                max(0, count - post_projected[key]) for key, count in pre_expected.items()
-            )
-            if lost:
-                result.fail(
-                    f"{db_name}:{table} changed or lost {lost} old row(s) during migration"
+
+            if table != "source_items":
+                post_index = {column: index for index, column in enumerate(post_columns)}
+                post_projected = defaultdict(int)
+                for row in post_rows:
+                    post_projected[tuple(row[post_index[column]] for column in pre_columns)] += 1
+                pre_expected = defaultdict(int)
+                for row in pre_rows:
+                    pre_expected[tuple(row)] += 1
+                lost = sum(
+                    max(0, count - post_projected[key]) for key, count in pre_expected.items()
                 )
+                if lost:
+                    result.fail(
+                        f"{db_name}:{table} changed or lost {lost} old row(s) during migration"
+                    )
+                else:
+                    result.ok(
+                        f"{db_name}:{table} old rows unchanged ({len(pre_rows)} -> {len(post_rows)})"
+                    )
+                continue
+
+            pre_index = {column: index for index, column in enumerate(pre_columns)}
+            post_index = {column: index for index, column in enumerate(post_columns)}
+            post_by_key = {
+                (row[post_index["tenant_id"]], row[post_index["id"]]): row
+                for row in post_rows
+            }
+            refreshable = {"subject", "occurred_at", "captured_at"}
+            refreshed = 0
+            problems: list[str] = []
+            for pre_row in pre_rows:
+                key = (pre_row[pre_index["tenant_id"]], pre_row[pre_index["id"]])
+                tenant, row_id = key
+                post_row = post_by_key.get(key)
+                if post_row is None:
+                    problems.append(f"old row {row_id} is missing")
+                    continue
+                changed = {
+                    column: (pre_row[pre_index[column]], post_row[post_index[column]])
+                    for column in pre_columns
+                    if pre_row[pre_index[column]] != post_row[post_index[column]]
+                }
+                if not changed:
+                    continue
+                capture = captures_by_id.get(row_id)
+                if capture is None or capture["tenant"] != tenant:
+                    problems.append(
+                        f"row {row_id} with no saved original changed "
+                        + ", ".join(sorted(changed))
+                    )
+                    continue
+                unexpected = sorted(set(changed) - refreshable)
+                if unexpected:
+                    problems.append(
+                        f"linked row {row_id} changed non-derived columns "
+                        + ", ".join(unexpected)
+                    )
+                    continue
+                new_subject = post_row[post_index["subject"]]
+                if new_subject != capture["title"]:
+                    problems.append(
+                        f"linked row {row_id} subject {new_subject!r} does not match "
+                        f"capture title {capture['title']!r}"
+                    )
+                    continue
+                expected_ms = captured_ms.get(row_id)
+                new_captured = post_row[post_index["captured_at"]]
+                new_occurred = post_row[post_index["occurred_at"]]
+                if expected_ms is None:
+                    problems.append(f"linked row {row_id} has no capture time in the pre snapshot")
+                    continue
+                if new_captured != iso_from_ms(expected_ms):
+                    problems.append(
+                        f"linked row {row_id} captured_at {new_captured!r} does not match "
+                        f"capture time {iso_from_ms(expected_ms)!r}"
+                    )
+                    continue
+                occurred_ms = parse_iso_ms(new_occurred)
+                if occurred_ms is None or not (0 <= expected_ms - occurred_ms <= 30000):
+                    problems.append(
+                        f"linked row {row_id} occurred_at {new_occurred!r} is not within "
+                        "30 seconds of its capture"
+                    )
+                    continue
+                if "profile_id" in post_columns and post_row[post_index["profile_id"]] != tenant:
+                    problems.append(f"linked row {row_id} has the wrong profile_id")
+                    continue
+                if "archive_id" in post_columns and post_row[post_index["archive_id"]] != row_id:
+                    problems.append(f"linked row {row_id} has the wrong archive_id")
+                    continue
+                refreshed += 1
+            if problems:
+                for problem in problems:
+                    result.fail(f"{db_name}:{table} {problem}")
             else:
                 result.ok(
-                    f"{db_name}:{table} old rows unchanged ({len(pre_rows)} -> {len(post_rows)})"
+                    f"{db_name}:{table} old rows intact ({len(pre_rows)} -> {len(post_rows)}, "
+                    f"{refreshed} refreshed from their saved capture match title and capture time)"
                 )
 
 
