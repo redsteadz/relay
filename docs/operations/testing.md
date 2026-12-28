@@ -37,7 +37,13 @@ issue numbers to be attached.
    and after 2,001 newer ones.**
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../NotificationTextLossTest.kt`:
      expanded `EXTRA_BIG_TEXT` is kept, not only `EXTRA_TEXT`; a title over 4,096 characters is kept
-     whole; a body over 4,096 characters is kept whole. Three expected failures, one per loss.
+     whole; a body over 4,096 characters is kept whole. Normal guards now that slice 2 captures
+     every text field whole.
+   - `SliceTwoCaptureTest.kt`: the device record keeps title, short and expanded text, text lines,
+     conversation and historic messages, subtext, summary, sender list, group metadata and times
+     whole while uploads keep today's fields and bounds; SMS keeps a 40,000-character body.
+   - `GroupSummaryCaptureTest.kt`: a summary is archived without upload, listed when no child was
+     captured, and hidden from the listing once a child from the same group is archived.
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../CaptureQueueLossesTest.kt`: text
      survives a store restart, 31 days, 2,001 newer captures, and a failed decrypt keeps the archived
      row instead of deleting it. All are normal guards now that the permanent archive exists.
@@ -52,10 +58,10 @@ issue numbers to be attached.
      captures on real SQLite, and a v2 store upgrades to v3 with archive/profile link columns filled.
      All are normal guards.
    - `NotificationIdentityLossesTest.kt`: two messages differing only in expanded text are separate
-     captures (expected failure); a repeat of the same notification is stored as a new arrival
-     (expected failure).
-   - `GroupSummaryLossTest.kt`: a group summary from an allowed application is stored (expected
-     failure).
+     captures; a repeat of the same notification is stored as a new arrival. Normal guards now that
+     slice 2 amends ADR-0011; `SliceTwoCaptureTest.kt` also covers conversation history, group
+     metadata, post time and ongoing/progress reposts.
+   - `GroupSummaryLossTest.kt`: a group summary from an allowed application is stored. Normal guard.
    - Emulator run 2026-12-28 (current app before fixes,
      `~/.bloks/relay-emulator/runs/orion-check-clock-31d`): after three captures, advancing the
      device clock 31 days and reopening the queue left it empty. The queue screen polled and showed
@@ -66,10 +72,14 @@ issue numbers to be attached.
    - `QuietLossesTest.kt`: with the legacy upload queue full, a notification is still archived and
      quieting may proceed. Normal guard.
    - `QueueReachabilityLossesTest.kt`: 51 waiting captures are all reachable across passes; today only
-     the oldest 50 ever are, so the 51st never reaches the inbox. Expected failure for slices 2 and 3.
+     the oldest 50 ever are, so the 51st never reaches the inbox. Expected failure for slice 3.
 3. **A notification that could not be saved is never cleared.**
    - `QuietLossesTest.kt`: with an archive write failure (a SQLite trigger raising ABORT), an
-     enforcing dismiss rule records no outcome and clears nothing. Normal guard.
+     enforcing dismiss rule records no outcome and clears nothing. With a trigger corrupting the
+     archived content, neither a live quiet rule nor a deferred one acts, including when an
+     existing archive row is unreadable. After a failed save, calling
+     `retryPendingCaptures` records the notification once saving works, without reconnecting the
+     listener. Normal guards for slice 2.
 4. **An app update keeps every row.**
    - `apps/mobile/lib/local-store/durability.test.ts`: a version 1 store with a capture, its fact,
      event, classification, category, rule and hidden row upgrades to the current schema with every
@@ -79,6 +89,8 @@ issue numbers to be attached.
      row still decryptable and readable.
    - `CaptureArchiveMigrationTest.kt`: a version 4 store copies every queue, content and quiet row
      into the permanent archive and quiet history once, and a reopen adds nothing.
+   - `ArchiveV5UpgradeTest.kt`: a version 5 archive gains the group metadata columns and keeps its
+     rows readable.
    - Emulator runs 2026-12-28 (current app before fixes,
      `~/.bloks/relay-emulator/runs/orion-check-sign-out` and `orion-check-prepare-switch`): signing
      out after capturing under a signed-in account cleared all 4 queue rows, 4 retained content rows

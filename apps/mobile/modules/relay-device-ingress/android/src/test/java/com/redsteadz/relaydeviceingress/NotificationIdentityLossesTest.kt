@@ -49,41 +49,39 @@ class NotificationIdentityLossesTest {
   )
 
   @Test
-  fun `two messages differing only in expanded text are separate captures`() =
-    expectKnownLoss("ADR-0024: expanded text is not part of the capture identity") {
-      val postedAt = 1_800_000_000_000L
-      val first = NotificationEnvelopeFactory.create(
-        posted(notification("Short preview", "First expanded message"), postedAt),
-        postedAt
-      )
-      val second = NotificationEnvelopeFactory.create(
-        posted(notification("Short preview", "Second expanded message"), postedAt),
-        postedAt
-      )
+  fun `two messages differing only in expanded text are separate captures`() {
+    val postedAt = 1_800_000_000_000L
+    val first = NotificationEnvelopeFactory.create(
+      posted(notification("Short preview", "First expanded message"), postedAt),
+      postedAt
+    )
+    val second = NotificationEnvelopeFactory.create(
+      posted(notification("Short preview", "Second expanded message"), postedAt),
+      postedAt
+    )
 
-      assertNotEquals(
-        "The second message was counted as a duplicate of the first",
-        first.envelopeId,
-        second.envelopeId
-      )
-    }
+    assertNotEquals(
+      "The second message was counted as a duplicate of the first",
+      first.envelopeId,
+      second.envelopeId
+    )
+  }
 
   @Test
-  fun `a repeat of the same notification is stored as a new arrival`() =
-    expectKnownLoss("ADR-0024: a repeat is counted as a duplicate") {
-      val first = NotificationEnvelopeFactory.create(
-        posted(notification("Short preview"), 1_800_000_000_000L),
-        1_800_000_000_000L
-      )
-      val repeat = NotificationEnvelopeFactory.create(
-        posted(notification("Short preview"), 1_800_000_005_000L),
-        1_800_000_005_000L
-      )
+  fun `a repeat of the same notification is stored as a new arrival`() {
+    val first = NotificationEnvelopeFactory.create(
+      posted(notification("Short preview"), 1_800_000_000_000L),
+      1_800_000_000_000L
+    )
+    val repeat = NotificationEnvelopeFactory.create(
+      posted(notification("Short preview"), 1_800_000_005_000L),
+      1_800_000_005_000L
+    )
 
-      assertNotEquals(
-        "The repeat was counted as a duplicate of the earlier arrival",
-        first.envelopeId,
-        repeat.envelopeId
-      )
-    }
+    assertNotEquals(
+      "The repeat was counted as a duplicate of the earlier arrival",
+      first.envelopeId,
+      repeat.envelopeId
+    )
+  }
 }

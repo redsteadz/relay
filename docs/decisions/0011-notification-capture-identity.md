@@ -1,11 +1,11 @@
 ---
 status: accepted
 date: 2026-08-31
+last_verified: 2026-12-28
 owners: mobile
-last_verified: 2026-08-31
 ---
 
-# ADR-0011: Notification Capture Identity Includes Visible Content
+# ADR-0011: Notification Capture Identity Includes Every Stored Text Field and Post Time
 
 ## Context
 
@@ -24,40 +24,61 @@ Observed on a hosted device: one Gmail group summary stored at `21:19:10Z`, then
 `21:27:55Z` when the same key was rewritten as new mail arrived. Every notification edit after the
 first failed this way, so any messaging application would dead-letter continuously.
 
+The first revision of this decision fingerprinted only the visible title, short text and structured
+sender, and excluded post time. Under [ADR-0024](0024-local-only-keep-everything.md) that still lost
+content: expanded text, conversation history, text lines, subtext, summary and senders could change
+without changing identity, a repeat posting with new content under the same slot was collapsed, and
+group summaries were never captured at all.
+
 ## Decision
 
-Notification envelope identity is deterministic over the posting package, the notification key, and a
-SHA-256 fingerprint of the visible title and text.
+Notification envelope identity is deterministic over:
 
-Post time is excluded. Including it would mint a new identity for a retry of one unchanged
-notification and defeat the idempotency this identity exists to provide. The consequence is that two
-notifications sharing a key and visible content deduplicate to one capture; identical content is
-treated as one observation.
+- the posting slot: package name and Android notification key;
+- every text field stored for the capture: title, short text, expanded text, big title, text lines,
+  conversation and historic messages (sender, text and time), subtext, summary text, info text,
+  conversation title, structured sender and sender list;
+- group key and the group summary flag; and
+- post time, except for ongoing and progress notifications.
 
-Relay additionally skips any notification carrying `FLAG_GROUP_SUMMARY`. A grouped application must
-post a summary beside its children, that summary only aggregates content the children already carry,
-and it is rewritten whenever a child arrives. Capturing it duplicates observations, churns identity,
-and widens capture scope for no added signal.
+A new posting at a new post time is therefore a new arrival with its own capture time, even when the
+text matches an earlier one. A listener reconnect that re-reads the same posting with the same key
+and post time reproduces the same identity and adds nothing.
 
-Source items remain immutable observations. An edited notification becomes a distinct source item
-rather than a new version of an existing one. Versioned source items were rejected: they require a
-schema and pipeline change to express a distinction no consumer reads today.
+Ongoing and progress notifications (`FLAG_ONGOING_EVENT`, `CATEGORY_PROGRESS`, or a progress bar
+extra) are the exception to the repeat rule. Downloads and media players repost themselves
+constantly, so post time is excluded from their identity and they are stored again only when their
+text changes.
+
+Every text field Android supplies is extracted whole into the encrypted device record. The upload
+envelope keeps the same fields and length limits as before, so step 1 does not send new text or
+longer fields off the phone. Group summaries are captured and archived like any other notification,
+not queued for upload, and hidden from the listed inbox page only while a child from the same group
+was captured.
+
+Source items remain immutable observations. An edited notification or a repeat becomes a distinct
+source item rather than a new version of an existing one. Versioned source items were rejected:
+they require a schema and pipeline change to express a distinction no consumer reads.
 
 ## Consequences
 
-An unchanged redelivery stays idempotent, and an edit becomes its own observation instead of a
-dead-letter. Downstream consumers may see several source items describing one evolving notification
-and must treat them as separate observations of the same slot rather than as duplicates.
+An unchanged redelivery stays idempotent. An edit, a repeat posting and a message that differs only
+in expanded text or conversation history each become their own observation instead of a dead-letter
+or a silent drop. Downstream consumers may see several source items describing one evolving
+notification and must treat them as separate observations of the same slot.
 
-Identity changed shape, so envelope IDs minted before this decision do not match IDs minted after it
-for the same notification. Dead-lettered items carrying a pre-change identity conflict again if
-replayed and are discarded rather than retried.
+Identity changed shape, so envelope IDs minted before this amendment do not match IDs minted after
+it for the same notification. Dead-lettered items carrying an older identity conflict again if
+replayed and are discarded rather than retried. Archived rows keep their old IDs and remain readable.
 
 This decision covers notification identity only. SMS identity continues to follow the provider row
-described in [Android notifications and SMS](../integrations/android.md).
+described in [Android notifications and SMS](../integrations/android.md). Its device record keeps
+the whole body, sender, date and provider row ID with no shortening, while the upload envelope keeps
+the earlier length bound.
 
 ## Sources
 
 - [Android notification and SMS integration](../integrations/android.md)
 - [End-to-end data flow](../architecture/data-flow.md)
 - [Android notification grouping](https://developer.android.com/develop/ui/views/notifications/group)
+- [Android MessagingStyle messages](https://developer.android.com/reference/android/app/Notification.MessagingStyle.Message)

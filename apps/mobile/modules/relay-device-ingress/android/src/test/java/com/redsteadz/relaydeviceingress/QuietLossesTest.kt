@@ -72,6 +72,7 @@ class QuietLossesTest {
     NotificationSilenceSettings(context).write(tenant, snapshotJson, 1L)
     CaptureQueueStore(context).use {
       it.writableDatabase.execSQL("DROP TRIGGER IF EXISTS reject_archive_insert")
+      it.writableDatabase.execSQL("DROP TRIGGER IF EXISTS corrupt_archive_content")
       it.clearTenant(tenant)
     }
   }
@@ -121,6 +122,112 @@ class QuietLossesTest {
         store.silenceOutcomes(tenant, 10).isEmpty()
       )
       assertEquals(0, store.archiveCount(tenant))
+    }
+  }
+
+  @Test
+  fun `a quiet rule does not act when the archived copy cannot be read back`() {
+    CaptureQueueStore(context).use { store ->
+      store.writableDatabase.execSQL(
+        """
+        CREATE TRIGGER corrupt_archive_content AFTER INSERT ON capture_archive
+        BEGIN
+          UPDATE capture_archive SET content_ciphertext = X'00010203'
+          WHERE tenant_id = NEW.tenant_id AND envelope_id = NEW.envelope_id;
+        END
+        """.trimIndent()
+      )
+    }
+    val now = System.currentTimeMillis()
+    val service = Robolectric
+      .buildService(RelayNotificationListenerService::class.java)
+      .create()
+      .get()
+
+    service.onNotificationPosted(postedNotification(now))
+
+    CaptureQueueStore(context).use { store ->
+      val id = NotificationEnvelopeFactory.create(postedNotification(now), now).envelopeId
+      assertTrue(
+        "A quiet rule acted on a notification whose archived copy is unreadable",
+        store.silenceOutcomes(tenant, 10).isEmpty()
+      )
+      assertEquals(1, store.archiveCount(tenant))
+      assertTrue("The unreadable row should stay in the archive", !store.archivedCopyReadable(tenant, id))
+    }
+  }
+
+  @Test
+  fun `an existing unreadable archive row does not let quiet clear the only good copy`() {
+    val now = System.currentTimeMillis()
+    val envelopeId = NotificationEnvelopeFactory.create(postedNotification(now), now).envelopeId
+    CaptureQueueStore(context).use { store ->
+      store.archiveCapture(
+        tenant,
+        envelopeId,
+        "notification",
+        now,
+        """{"id":"$envelopeId","subject":"Synthetic title","body":"Synthetic body"}""",
+        """{"subject":"Synthetic title","body":"Synthetic body"}"""
+      )
+      store.writableDatabase.execSQL(
+        "UPDATE capture_archive SET content_ciphertext = ? WHERE tenant_id=? AND envelope_id=?",
+        arrayOf(byteArrayOf(0, 1, 2, 3), tenant, envelopeId)
+      )
+      assertTrue(!store.archivedCopyReadable(tenant, envelopeId))
+    }
+    val service = Robolectric
+      .buildService(RelayNotificationListenerService::class.java)
+      .create()
+      .get()
+
+    service.onNotificationPosted(postedNotification(now))
+
+    CaptureQueueStore(context).use { store ->
+      assertTrue(
+        "A quiet rule cleared the live notification while the only archived row was unreadable",
+        store.silenceOutcomes(tenant, 10).isEmpty()
+      )
+      assertTrue(
+        "The existing unreadable row must stay in the archive",
+        !store.archivedCopyReadable(tenant, envelopeId)
+      )
+    }
+  }
+
+  @Test
+  fun `a failed save is recaptured once saving works without reconnecting the listener`() {
+    val now = System.currentTimeMillis()
+    CaptureQueueStore(context).use { store ->
+      store.writableDatabase.execSQL(
+        """
+        CREATE TRIGGER reject_archive_insert BEFORE INSERT ON capture_archive
+        BEGIN SELECT RAISE(ABORT, 'synthetic archive write failure'); END
+        """.trimIndent()
+      )
+    }
+    val service = Robolectric
+      .buildService(RelayNotificationListenerService::class.java)
+      .create()
+      .get()
+
+    service.onNotificationPosted(postedNotification(now))
+    CaptureQueueStore(context).use { store ->
+      assertEquals(0, store.archiveCount(tenant))
+      assertTrue(store.silenceOutcomes(tenant, 10).isEmpty())
+      store.writableDatabase.execSQL("DROP TRIGGER reject_archive_insert")
+    }
+
+    RelayNotificationListenerService.retryPendingCaptures()
+
+    CaptureQueueStore(context).use { store ->
+      val id = NotificationEnvelopeFactory.create(postedNotification(now), now).envelopeId
+      assertEquals(1, store.archiveCount(tenant))
+      assertTrue(store.archivedCopyReadable(tenant, id))
+      assertTrue(
+        "The rule should finish once the recaptured notification is safely archived",
+        store.silenceOutcomes(tenant, 10).isNotEmpty()
+      )
     }
   }
 

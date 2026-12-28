@@ -76,6 +76,9 @@ internal object SmsInboxSynchronizer {
                   capture.json,
                   capture.content
                 )
+                if (!queue.archivedCopyReadable(tenantId, capture.envelopeId)) {
+                  throw IllegalStateException("sms_archive_readback_failed")
+                }
               } catch (error: RuntimeException) {
                 SmsDebugDiagnostics.failure("sms archive write failed", error)
                 lastProcessed = SmsInboxCursor.afterRow(
