@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: qa
-last_verified: 2026-12-28
+last_verified: 2026-12-29
 ---
 
 # Upgrade Checks
@@ -27,8 +27,11 @@ direct legacy-row inserts, upgrades with `adb install -r`, and verifies SQLite s
 
 The seed is deterministic and synthetic. Every capture is posted by the fixture application through
 the real listener under the default synthetic tenant (6 captures in the normal scenario, 12 with
-long bodies in the full scenario, and 30 in the killed scenario unless `--seed-count` changes it).
-Two more captures sit under a second legacy tenant to cover the two-tenant migration rule.
+long bodies in the full scenario, and 30 with long bodies in the killed scenario unless
+`--seed-count` changes it; the slice 1+2 run used 60). After seeding, the fixture notifications are
+cleared so the upgraded listener's connect sweep does not enqueue new captures, and the aged queue
+row is not expired, before the archive copy under test starts. Two more captures sit under a
+second legacy tenant to cover the two-tenant migration rule.
 
 | Old row or state                        | How it is seeded                                                                              | What the upgrade must keep                                  |
 | --------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -67,17 +70,20 @@ Expected: every item in the table above survives; a repeat launch changes nothin
 
 ### 2. Killed during copying
 
-1. Seed 30 captures plus the edge states, install the new APK and watch for the first non-empty
-   SQLite journal or WAL during launch.
-2. Send `SIGKILL` to the app process as soon as that write starts. Save the raw databases, then
-   snapshot copies of them so the journal is recovered only on the copies, leaving the app to
-   recover its own database on relaunch.
+1. Seed captures plus the edge states, clear the fixture notifications, install the new APK and
+   watch for the first non-empty SQLite journal or WAL during launch.
+2. Freeze the app with `SIGSTOP` as soon as that write starts, copy the raw database and journal
+   files on the device into a frozen snapshot, then send `SIGKILL`. The snapshot is pulled and
+   backed up on the host so SQLite recovers the journal only on the copy; the app's next process
+   cannot finish the interrupted transaction before the snapshot is taken.
 3. Verify every old queue, content, quiet-outcome and derived row is still present and unchanged.
-4. Relaunch the new build normally and verify every capture arrives in the archive exactly once.
+4. Restore the frozen post-kill raw files onto the device so relaunch starts from the exact crash
+   state, then launch the new build normally and verify every capture arrives in the archive
+   exactly once.
 
 Expected: kill leaves the old rows intact, never removes a row before it is copied, and the next
 launch completes the copy without duplicates. The check retries with a fresh seed if no interrupted
-write was observed.
+write was observed or if the kill landed after copying had already finished (inconclusive).
 
 ### 3. Phone full during copying
 
@@ -88,12 +94,31 @@ write was observed.
    disk.
 3. Install and launch the new build. The migration attempt must fail, leave every old row intact,
    and not delete anything. A completed migration here is a failure of the test volume sizing, not a
-   pass.
+   pass. Save the screenshot, UI tree, full logcat and filtered `full-attempt.log`; at `6983cae` the
+   UI shows "Could not prepare secure device capture" and SQLite logs error 13 (`SQLITE_FULL`) on
+   `CREATE TABLE silence_outcome_history`.
 4. Save the failed-state databases, unmount the tmpfs, restore that failed state into normal
    storage, and relaunch.
 5. Verify every capture, derived row, quiet outcome and settings row survives exactly once.
 
 Expected: no data loss on a failed copy, and a later launch with free space completes it.
+
+### 4. Sign out after an upgrade
+
+1. Run the normal seed and upgrade checks, then direct the app to Settings and sign in through a
+   synthetic local Supabase endpoint (`scripts/emulator/fixtures/mock-supabase.py`, which returns
+   synthetic OTP, token and logout responses). Synthetic reads to `/rest/v1/*` return empty
+   arrays so the dev LogBox error toast does not cover the tab bar.
+2. Capture one new notification under the signed-in tenant and settle the app, then snapshot both
+   databases before signing out.
+3. Sign out through Settings using the Maestro flows (`04-signin-request.yaml`,
+   `05-signout-settings.yaml`) and snapshot both databases after the UI returns to signed out.
+4. Verify with `scripts/emulator/verify-signout.py` that every row in every table is byte-for-byte
+   unchanged across sign-out (queue, content, archive, quiet history, derived tables), that every
+   seeded capture and the new post-upgrade capture remain in `capture_archive`, and that quiet
+   history still has all 1,007 rows. The synthetic Supabase log records the 204 logout.
+
+Expected: signing out removes only the session; every old and new message stays on the phone.
 
 ## Not Yet Covered
 
@@ -102,7 +127,7 @@ Expected: no data loss on a failed copy, and a later launch with free space comp
 - Reading full text through the inbox UI belongs to slice 3. Until then the emulator check proves
   row, identity, ciphertext preservation and migration completion; the Kotlin tests for the archive
   store hold the decrypt-and-compare-text assertions.
-- Signing out after an upgrade needs the synthetic local Supabase endpoint used for the earlier
-  sign-out check; rerun it once slice 1 is on the emulator.
+- The full-storage screen at `6983cae` still uses the generic "Could not prepare secure device
+  capture" error; slice 3 adds the specific "Phone storage is full" copy.
 - The development APK still loads JavaScript from Metro; a release APK can be checked with
   `--no-metro` once one exists.

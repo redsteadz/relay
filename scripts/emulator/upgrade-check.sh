@@ -15,6 +15,8 @@
 #            rows stay intact, relaunch and verify every capture arrives once
 #   full     expose app databases on a small tmpfs, upgrade with ENOSPC, verify old rows intact,
 #            restore the failed state, free space, relaunch and verify every capture arrives once
+#   signout  upgrade normally, sign in through a synthetic Supabase endpoint, capture one more
+#            message, sign out through Settings, verify every message row survives
 #
 # The verifier needs no slice-1 class names: it compares the before and after SQLite schemas and
 # looks for every seeded capture id in tables that did not exist before the upgrade. Run it on a
@@ -33,7 +35,7 @@ Usage: scripts/emulator/upgrade-check.sh --old-apk PATH --new-apk PATH [options]
 
   --old-apk PATH       Relay APK built from the old install (01d5139 baseline)
   --new-apk PATH       Relay APK built from the slice under test
-  --scenario NAME      normal, killed, full, or all (default: all)
+  --scenario NAME      normal, killed, full, signout, or all (default: all)
   --out DIR            Evidence directory (default: $RELAY_EMULATOR_HOME/runs/<timestamp>-upgrade)
   --no-metro           Do not start Metro or use the development-client deep link
   --settle-seconds N   Wait after the app reaches its first screen before snapshotting (default 25)
@@ -75,7 +77,7 @@ done
 [[ -n "$old_apk" && -n "$new_apk" ]] || { usage >&2; exit 2; }
 [[ -f "$old_apk" ]] || emulator_die "old APK not found: $old_apk"
 [[ -f "$new_apk" ]] || emulator_die "new APK not found: $new_apk"
-case "$scenario" in normal|killed|full|all) ;; *) emulator_die "unknown scenario: $scenario" ;; esac
+case "$scenario" in normal|killed|full|signout|all) ;; *) emulator_die "unknown scenario: $scenario" ;; esac
 
 if [[ -z "$out_dir" ]]; then
   out_dir="$RELAY_EMULATOR_RUNS_DIR/$(date -u +%Y%m%dT%H%M%SZ)-upgrade"
@@ -96,6 +98,7 @@ APP_UID_GID=""
 APP_DB_CTX=""
 METRO_STARTED=0
 TMPFS_MOUNTED=0
+MOCK_SUPABASE_PID=""
 
 cleanup() {
   local status=$?
@@ -104,6 +107,10 @@ cleanup() {
     adbd shell "umount '$APP_DB_DIR' 2>/dev/null || true; umount '$APP_LOCAL_DB_DIR' 2>/dev/null || true" >/dev/null 2>&1 || true
     TMPFS_MOUNTED=0
   fi
+  if [[ -n "${MOCK_SUPABASE_PID:-}" ]]; then
+    kill "$MOCK_SUPABASE_PID" >/dev/null 2>&1 || true
+  fi
+  adbd reverse --remove tcp:55321 >/dev/null 2>&1 || true
   if [[ "$METRO_STARTED" == "1" ]]; then
     if [[ -f "$RELAY_EMULATOR_HOME/metro.pid" ]]; then
       kill "$(cat "$RELAY_EMULATOR_HOME/metro.pid" 2>/dev/null || echo 0)" >/dev/null 2>&1 || true
@@ -229,6 +236,51 @@ save_raw_dbs() {
   fi
 }
 
+snapshot_local_raw() {
+  local src="$1" dest="$2"
+  mkdir -p "$dest"
+  : > "$dest/.dbs"
+  local work="/tmp/opencode/relay-upgrade-snap-$$"
+  local db base
+  for db in "$src/databases"/*.db "$src/files-sqlite"/*.db; do
+    [[ -f "$db" ]] || continue
+    base="$(basename "$db")"
+    rm -rf "$work"
+    mkdir -p "$work"
+    cp -p "$db" "$work/$base"
+    local suffix
+    for suffix in -journal -wal; do
+      if [[ -f "$db$suffix" ]]; then
+        cp -p "$db$suffix" "$work/$base$suffix"
+      fi
+    done
+    sqlite3 "$work/$base" ".backup '$work/$base.snap'" >/dev/null 2>&1 || true
+    if [[ -s "$work/$base.snap" ]]; then
+      cp "$work/$base.snap" "$dest/$base"
+      echo "$base" >> "$dest/.dbs"
+    fi
+  done
+  rm -rf "$work"
+}
+
+pull_kill_raw() {
+  local dest="$1"
+  mkdir -p "$dest/databases" "$dest/files-sqlite"
+  local pair sub dir files=() file
+  for pair in "databases|databases" "files-sqlite|files-sqlite"; do
+    sub="${pair%%|*}"
+    dir="${pair#*|}"
+    mapfile -t files < <(adbd shell "ls -1 '/data/local/tmp/relay-upgrade-kill-raw/$dir' 2>/dev/null" | tr -d '\r')
+    for file in "${files[@]}"; do
+      [[ -n "$file" ]] || continue
+      adbd exec-out cat "/data/local/tmp/relay-upgrade-kill-raw/$dir/$file" > "$dest/$sub/$file" < /dev/null 2>/dev/null || true
+    done
+  done
+  if adbd shell "test -f /data/local/tmp/relay-upgrade-kill-raw/relay-notification-capture.xml" >/dev/null 2>&1; then
+    adbd exec-out cat "/data/local/tmp/relay-upgrade-kill-raw/relay-notification-capture.xml" > "$dest/relay-notification-capture.xml" < /dev/null
+  fi
+}
+
 restore_raw_dbs() {
   local src="$1" uid_gid="$2"
   adbd shell "am force-stop '$RELAY_APP_PACKAGE' >/dev/null 2>&1 || true; mkdir -p '$APP_DB_DIR' '$APP_LOCAL_DB_DIR'; find '$APP_DB_DIR' -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; find '$APP_LOCAL_DB_DIR' -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true"
@@ -251,6 +303,35 @@ restore_raw_dbs() {
 
 clear_remote() {
   adbd shell "rm -rf /data/local/tmp/relay-upgrade-* /data/local/tmp/relay-kill-watch.sh" >/dev/null 2>&1 || true
+}
+
+wait_for_text() {
+  local text="$1" timeout="${2:-60}"
+  local start=$SECONDS
+  while (( SECONDS - start < timeout )); do
+    local xml
+    xml="$(dump_ui_xml)"
+    if grep -qF "$text" <<< "$xml"; then
+      return 0
+    fi
+    if grep -qF "This is the developer menu" <<< "$xml" ||
+      grep -qF "React Native dev menu" <<< "$xml" ||
+      grep -qF "Open React Native dev menu" <<< "$xml"; then
+      adbd shell input keyevent 4 >/dev/null 2>&1 || true
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+run_maestro_flow() {
+  local dest="$1" flow="$2"
+  mkdir -p "$dest"
+  (
+    cd "$RELAY_EMULATOR_HOME/maestro-work"
+    "$RELAY_MAESTRO_BIN" test --no-ansi --udid "$RELAY_ANDROID_SERIAL" \
+      --test-output-dir "$dest" "$flow"
+  )
 }
 
 wait_for_capture_count() {
@@ -340,6 +421,10 @@ seed_old_install() {
   done
 
   adbd shell am force-stop "$RELAY_APP_PACKAGE" >/dev/null 2>&1 || true
+  # Leave the shade empty so the upgraded listener's connect sweep does not enqueue new captures
+  # (and expire the aged queue row) before the archive copy under test.
+  bash "$here/device.sh" clear-notifications >/dev/null 2>&1 || true
+  sleep 1
 
   local default_ids=() secondary_ids=()
   while IFS=$'\t' read -r tenant kind id title; do
@@ -560,22 +645,31 @@ run_killed() {
     local attempt_dir="$sub/attempt-$attempt"
     mkdir -p "$attempt_dir"
     report "scenario killed: attempt $attempt"
-    seed_old_install "$attempt_dir/prep" "$seed_count" 0
+    seed_old_install "$attempt_dir/prep" "$seed_count" 1
 
     adbd install -r "$new_apk" >/dev/null
     APP_UID_GID="$(app_uid_gid)"
-    # Kill when any SQLite journal/WAL becomes non-empty after launch, falling back to a fixed kill
-    # after the app becomes ready if no write is seen.
+    # Kill when any SQLite journal/WAL becomes non-empty after launch, then copy the raw database
+    # files before Android restarts the listener or SQLite recovers the hot journal.
     cat > "$attempt_dir/kill-watch.sh" <<EOF
 #!/system/bin/sh
 dir="$APP_DB_DIR"
+local_dir="$APP_LOCAL_DB_DIR"
+snap="/data/local/tmp/relay-upgrade-kill-raw"
 while true; do
   for f in "\$dir"/relay-*-journal "\$dir"/relay-*-wal; do
     if [ -s "\$f" ]; then
       pid=\$(pidof $RELAY_APP_PACKAGE)
       if [ -n "\$pid" ]; then
+        kill -STOP \$pid
         echo "\$f" > /data/local/tmp/relay-upgrade-kill-reason
+        rm -rf "\$snap"
+        mkdir -p "\$snap/databases" "\$snap/files-sqlite"
+        cp -a "\$dir"/. "\$snap/databases/" 2>/dev/null
+        cp -a "\$local_dir"/. "\$snap/files-sqlite/" 2>/dev/null
+        [ -f "$APP_PREFS_DIR/relay-notification-capture.xml" ] && cp -a "$APP_PREFS_DIR/relay-notification-capture.xml" "\$snap/"
         kill -9 \$pid
+        touch "\$snap/.done"
       fi
       exit 0
     fi
@@ -584,12 +678,12 @@ while true; do
 done
 EOF
     adbd push "$attempt_dir/kill-watch.sh" /data/local/tmp/relay-kill-watch.sh >/dev/null
-    adbd shell "chmod 755 /data/local/tmp/relay-kill-watch.sh; rm -f /data/local/tmp/relay-upgrade-kill-reason; setsid nohup sh /data/local/tmp/relay-kill-watch.sh >/dev/null 2>&1 &"
+    adbd shell "chmod 755 /data/local/tmp/relay-kill-watch.sh; rm -rf /data/local/tmp/relay-upgrade-kill-reason /data/local/tmp/relay-upgrade-kill-raw; setsid nohup sh /data/local/tmp/relay-kill-watch.sh >/dev/null 2>&1 &"
     launch_app 1
-    # Wait until either the watcher killed the process or the app has been up long enough.
+    # Wait until either the watcher killed and froze the files or the app has been up long enough.
     local waited=0
     while (( waited < 80 )); do
-      if adbd shell "test -f /data/local/tmp/relay-upgrade-kill-reason" >/dev/null 2>&1; then
+      if adbd shell "test -f /data/local/tmp/relay-upgrade-kill-raw/.done" >/dev/null 2>&1; then
         break
       fi
       sleep 0.5
@@ -600,18 +694,17 @@ EOF
     adbd logcat -d -v threadtime > "$attempt_dir/after-kill-logcat.log" 2>&1 || true
     local reason=""
     reason="$(adbd shell "cat /data/local/tmp/relay-upgrade-kill-reason 2>/dev/null || true" | tr -d '\r\n')"
-    save_raw_dbs "$attempt_dir/after-kill-raw"
-    snapshot_dbs "$attempt_dir/after-kill"
+    if adbd shell "test -f /data/local/tmp/relay-upgrade-kill-raw/.done" >/dev/null 2>&1; then
+      pull_kill_raw "$attempt_dir/after-kill-raw"
+    else
+      save_raw_dbs "$attempt_dir/after-kill-raw"
+    fi
+    snapshot_local_raw "$attempt_dir/after-kill-raw" "$attempt_dir/after-kill"
 
     local evidence=0
     if find "$attempt_dir/after-kill-raw" -type f \( -name 'relay-*-journal' -o -name 'relay-*-wal' \) -size +0c | grep -q .; then
       evidence=1
       report "kill landed during a database write (${reason:-journal left non-empty})"
-    fi
-    if [[ "$evidence" == "0" ]] && grep -qiE "upgrade|migrat|archive" "$attempt_dir/after-kill-logcat.log" && \
-       grep -qiE "SQLITE|journal|rollback|archive" "$attempt_dir/after-kill-logcat.log"; then
-      evidence=1
-      report "kill landed during archive migration logging"
     fi
 
     if ! python3 "$here/verify-upgrade.py" --pre "$attempt_dir/prep/pre-dbs" --post "$attempt_dir/after-kill" \
@@ -635,6 +728,10 @@ EOF
     fi
 
     log "relaunching after kill"
+    if [[ -f "$attempt_dir/after-kill-raw/databases/relay-capture.db" ]]; then
+      restore_raw_dbs "$attempt_dir/after-kill-raw" "$APP_UID_GID"
+    fi
+    stop_app
     launch_app 0
     if [[ "$use_metro" == "1" ]]; then
       wait_for_app_ready 120 || report "warning: relaunch did not reach the welcome screen"
@@ -682,11 +779,13 @@ run_full() {
     wait_for_app_ready 30 || report "warning: full-volume launch did not reach a screen"
   fi
   sleep 8
+  capture_snapshot "$sub" "full-attempt"
   stop_app
+  adbd logcat -d -v threadtime > "$sub/full-launch-logcat.log" 2>&1 || true
   save_raw_dbs "$sub/full-failed-raw"
   snapshot_dbs "$sub/full-failed"
-  adbd logcat -d -v threadtime | grep -iE "SQLITE_FULL|ENOSPC|disk is full|No space left|migration|archive" \
-    > "$sub/full-attempt.log" 2>&1 || true
+  grep -iE "SQLITE_FULL|ENOSPC|disk is full|No space left|migration|DEVICE_STORAGE_FULL|storage is full|RelayNotificationCapture|RelayArchive" \
+    "$sub/full-launch-logcat.log" > "$sub/full-attempt.log" 2>&1 || true
   if ! python3 "$here/verify-upgrade.py" --pre "$sub/prep/pre-dbs" --post "$sub/full-failed" \
       --manifest "$sub/prep/manifest.json" --expect intact > "$sub/verify-intact.log" 2>&1; then
     report "old rows were not intact after full-storage attempt"
@@ -720,6 +819,98 @@ run_full() {
   report "full-storage recovery check passed"
 }
 
+run_signout() {
+  local sub="$RUN_DIR/signout"
+  mkdir -p "$sub"
+  local signed_in_tenant="638ce145-a77d-4c32-b798-cb398e881fc9"
+  report "scenario signout: upgrade, sign in, capture one message, sign out"
+  seed_old_install "$sub/prep" 6 0
+  upgrade_and_complete "$sub/prep" "$sub"
+
+  if ss -ltn "sport = :55321" 2>/dev/null | grep -q LISTEN; then
+    emulator_die "port 55321 is already in use; stop the other synthetic Supabase server"
+  fi
+  python3 "$here/fixtures/mock-supabase.py" > "$sub/mock-supabase.log" 2>&1 &
+  MOCK_SUPABASE_PID=$!
+  sleep 1
+  adbd reverse tcp:55321 tcp:55321 >/dev/null
+
+  launch_app 0
+  wait_for_app_ready 120 || report "warning: sign-out run did not reach the welcome screen"
+  run_maestro_flow "$sub/maestro/onboarding" "$here/flows/01-onboarding.yaml"
+  run_maestro_flow "$sub/maestro/signin" "$here/flows/04-signin-request.yaml"
+  adbd shell "am start -W -a android.intent.action.VIEW -d 'com.redsteadz.relay://auth/callback?code=synthetic-code' '$RELAY_APP_PACKAGE'" >/dev/null
+  local tries=0
+  while (( tries < 40 )); do
+    if grep -q "POST /auth/v1/token" "$sub/mock-supabase.log" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+    tries=$((tries + 1))
+  done
+  if ! grep -q "POST /auth/v1/token" "$sub/mock-supabase.log" 2>/dev/null; then
+    report "sign-in callback never reached the synthetic Supabase token endpoint"
+    cat "$sub/mock-supabase.log" >> "$RUN_DIR/run.log"
+    return 1
+  fi
+  sleep 3
+
+  # Capture one new message under the signed-in tenant before signing out.
+  RELAY_SYNTHETIC_TENANT="$signed_in_tenant" bash "$here/device.sh" seed-capture "$RELAY_FIXTURE_PACKAGE" >/dev/null
+  local before_count after_count
+  before_count="$(device_sql relay-capture.db "SELECT COUNT(*) FROM capture_queue WHERE tenant_id='$signed_in_tenant';" | tr -d '\r\n')"
+  before_count="${before_count:-0}"
+  bash "$here/device.sh" notify --id 8101 --title "Post-upgrade signout message" \
+    --text "Synthetic message captured after the upgrade and kept through sign-out." >/dev/null
+  tries=0
+  after_count="$before_count"
+  while (( tries < 60 )); do
+    after_count="$(device_sql relay-capture.db "SELECT COUNT(*) FROM capture_queue WHERE tenant_id='$signed_in_tenant';" | tr -d '\r\n')"
+    after_count="${after_count:-0}"
+    if (( after_count > before_count )); then
+      break
+    fi
+    sleep 0.5
+    tries=$((tries + 1))
+  done
+  if (( after_count <= before_count )); then
+    report "post-upgrade notification was not captured under the signed-in tenant"
+    return 1
+  fi
+  local new_capture_id
+  new_capture_id="$(device_sql relay-capture.db "SELECT envelope_id FROM capture_queue WHERE tenant_id='$signed_in_tenant' ORDER BY rowid DESC LIMIT 1;" | tr -d '\r\n')"
+  printf '%s\n' "$new_capture_id" > "$sub/post-upgrade-capture-id.txt"
+
+  launch_app 0
+  wait_for_text "Today" 60 || report "warning: signed-in launch did not reach Today"
+  sleep "$settle_seconds"
+  stop_app
+  snapshot_dbs "$sub/before-signout"
+
+  ensure_metro
+  launch_app 0
+  if ! wait_for_text "Today" 60; then
+    report "warning: relaunch before sign-out did not reach Today; retrying once"
+    launch_app 0
+    wait_for_text "Today" 60 || report "warning: relaunch before sign-out still did not reach Today"
+  fi
+  adbd shell "am start -W -a android.intent.action.VIEW -d 'com.redsteadz.relay://settings' '$RELAY_APP_PACKAGE'" >/dev/null
+  wait_for_text "Your data" 30 || report "warning: settings route did not open for sign-out"
+  run_maestro_flow "$sub/maestro/signout" "$here/flows/05-signout-settings.yaml"
+  capture_snapshot "$sub" "after-signout"
+  stop_app
+  snapshot_dbs "$sub/after-signout"
+
+  if ! python3 "$here/verify-signout.py" --before "$sub/before-signout" \
+      --after "$sub/after-signout" --manifest "$sub/prep/manifest.json" \
+      --new-capture-id "$new_capture_id" > "$sub/verify-signout.log" 2>&1; then
+    report "sign-out verification failed for $sub; see $sub/verify-signout.log"
+    cat "$sub/verify-signout.log" >> "$RUN_DIR/run.log"
+    return 1
+  fi
+  report "sign-out after upgrade check passed"
+}
+
 ensure_emulator
 clear_remote
 ensure_metro
@@ -729,10 +920,12 @@ case "$scenario" in
   normal) run_normal ;;
   killed) run_killed ;;
   full) run_full ;;
+  signout) run_signout ;;
   all)
     run_normal || status=1
     run_killed || status=1
     run_full || status=1
+    run_signout || status=1
     ;;
 esac
 
