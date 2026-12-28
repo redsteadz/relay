@@ -125,7 +125,7 @@ function ArchiveItemScreen({ id, profileId }: { id: string; profileId: string })
     setStatus(undefined);
     try {
       await removeArchiveInboxItem(item.profileId, item.id);
-      notifyArchiveChanged();
+      notifyArchiveChanged("all");
       router.back();
     } catch (error: unknown) {
       void error;

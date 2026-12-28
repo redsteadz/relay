@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 
 import { subscribeArchiveChanges } from "@/lib/archive-change-signal";
@@ -107,6 +107,7 @@ export function useArchiveVisuals(applicationIds: readonly string[]): VisualStat
 export type ArchiveTotalsState = {
   totals: ArchiveInboxTotals | undefined;
   loading: boolean;
+  error: boolean;
   reload: () => void;
 };
 
@@ -114,16 +115,23 @@ export type ArchiveTotalsState = {
  * Whole-archive category counts and the full app list for the filter sheet and Categories list.
  *
  * Optional app, source and date limits narrow the counts through listArchiveTotals, and `enabled`
- * lets the inbox run a filtered totals read only while Categories needs it. Refreshes on foreground
- * and whenever a capture sync, derivation, quiet resolution or local remove/restore announces a
- * change, so counts never drift from what filtering the archive returns.
+ * lets the inbox run a filtered totals read only while Categories needs it. A background refresh for
+ * the same filter keeps the loaded totals visible so the list does not flash; a filter change clears
+ * them immediately and exposes loading or error instead of leaving old numbers under a new filter.
+ * Foreground and archive signals refresh; capture signals use the same filter and update in place.
  */
 export function useArchiveTotals(
   filter: ArchiveTotalsFilter = {},
   enabled = true,
 ): ArchiveTotalsState {
-  const [totals, setTotals] = useState<ArchiveInboxTotals | undefined>();
-  const [loading, setLoading] = useState(true);
+  const [result, setResult] = useState<{
+    error: boolean;
+    key: string;
+    loading: boolean;
+    totals: ArchiveInboxTotals | undefined;
+  } | null>(null);
+  const resultRef = useRef(result);
+  resultRef.current = result;
   const [reloadToken, setReloadToken] = useState(0);
   const reload = useCallback(() => {
     setReloadToken((token) => token + 1);
@@ -138,17 +146,25 @@ export function useArchiveTotals(
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    setLoading(true);
+    const previous = resultRef.current;
+    const sameLoaded =
+      previous !== null &&
+      previous.key === filterKey &&
+      previous.totals !== undefined &&
+      !previous.loading;
+    if (!sameLoaded) {
+      setResult({ error: false, key: filterKey, loading: true, totals: undefined });
+    }
     void listArchiveTotals(filter)
-      .then((result) => {
-        if (active) {
-          setTotals(result);
-          setLoading(false);
-        }
+      .then((totals) => {
+        if (!active) return;
+        setResult({ error: false, key: filterKey, loading: false, totals });
       })
       .catch(() => {
-        // listArchiveTotals records its own terminal error; keep the last totals on screen.
-        if (active) setLoading(false);
+        if (!active) return;
+        if (!sameLoaded) {
+          setResult({ error: true, key: filterKey, loading: false, totals: undefined });
+        }
       });
     return () => {
       active = false;
@@ -167,5 +183,14 @@ export function useArchiveTotals(
     };
   }, [reload]);
 
-  return { totals, loading, reload };
+  if (!enabled) {
+    return { error: false, loading: false, reload, totals: undefined };
+  }
+  const current = result !== null && result.key === filterKey ? result : undefined;
+  return {
+    error: current?.error === true,
+    loading: current === undefined || current.loading,
+    reload,
+    totals: current?.totals,
+  };
 }

@@ -655,6 +655,27 @@ export function categoryOptionsFor(
   return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
 }
 
+/**
+ * Adds newer rows to the top of the loaded list, dropping any row already present under the same
+ * profile and archive id. Incoming rows are expected newest first from the archive read.
+ */
+export function mergeNewerArchiveRows(
+  current: readonly ArchiveInboxItem[],
+  incoming: readonly ArchiveInboxItem[],
+): ArchiveInboxItem[] {
+  if (incoming.length === 0) return [...current];
+  const seen = new Set(current.map((item) => `${item.profileId}:${item.id}`));
+  const fresh: ArchiveInboxItem[] = [];
+  for (const item of incoming) {
+    const key = `${item.profileId}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fresh.push(item);
+  }
+  if (fresh.length === 0) return [...current];
+  return [...fresh, ...current];
+}
+
 /** Appends a page, dropping any row already present under the same profile and archive id. */
 export function mergeArchiveRows(
   current: readonly ArchiveInboxItem[],

@@ -252,7 +252,9 @@ function DeviceCaptureSync() {
       // a pass that only ran alongside a classification write would leave notifications waiting.
       if (client !== undefined && tenantId !== undefined) {
         runInBackground(
-          resolvePendingSilencesForTenant(client, tenantId).finally(notifyArchiveChanged),
+          resolvePendingSilencesForTenant(client, tenantId).finally(() =>
+            notifyArchiveChanged("all"),
+          ),
           "silence.resolution_pass_failed",
           {
             code: "SILENCE_RESOLUTION_PASS_FAILED",

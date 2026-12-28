@@ -18,6 +18,7 @@ import {
   formatRowTime,
   hasActiveSearchOrFilter,
   mergeArchiveRows,
+  mergeNewerArchiveRows,
   needsYouReason,
   presentArchiveRow,
   removeActiveFilter,
@@ -449,5 +450,14 @@ describe("Bento categories, options and pages", () => {
     const second = item({ id: "b" });
     const merged = mergeArchiveRows([first], [first, second]);
     expect(merged.map((entry) => entry.id)).toEqual(["a", "b"]);
+  });
+
+  it("prepends newer rows once and drops rows already loaded", () => {
+    const current = [item({ id: "old", capturedAt: 1 })];
+    const newer = item({ id: "new", capturedAt: 3 });
+    const sameOld = item({ id: "old", capturedAt: 1 });
+    const merged = mergeNewerArchiveRows(current, [newer, sameOld]);
+    expect(merged.map((entry) => entry.id)).toEqual(["new", "old"]);
+    expect(mergeNewerArchiveRows(merged, [sameOld])).toEqual(merged);
   });
 });

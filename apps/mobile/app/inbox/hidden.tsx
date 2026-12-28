@@ -96,7 +96,7 @@ export default function HiddenInboxScreen() {
     setStatus(undefined);
     try {
       await restoreArchiveInboxItem(item.profileId, item.id);
-      notifyArchiveChanged();
+      notifyArchiveChanged("all");
       setItems((current) => current.filter((candidate) => hiddenKey(candidate) !== key));
       AccessibilityInfo.announceForAccessibility(`${title} is back in your inbox`);
     } catch (error: unknown) {

@@ -141,8 +141,9 @@ export default function InboxScreen() {
       ),
     [items, visuals.labels, visuals.smsPackage],
   );
-  const categoryTotals = list === "categories" ? (filteredTotalsState.totals ?? totals) : totals;
+  const categoryTotals = list === "categories" ? filteredTotalsState.totals : totals;
   const categorySummaries = useMemo<BentoCategorySummary[]>(() => {
+    if (list === "categories" && categoryTotals === undefined) return [];
     const base =
       categoryTotals === undefined
         ? summariseBentoCategories(items, [], visuals.labels, visuals.smsPackage)
@@ -236,7 +237,9 @@ export default function InboxScreen() {
       : inbox.loading ||
         (items.length === 0 && inbox.hasMore && !inbox.error && !inbox.loadMoreError);
   const showError =
-    list !== "categories" && items.length === 0 && (inbox.error || inbox.loadMoreError);
+    list === "categories"
+      ? filteredTotalsState.error
+      : items.length === 0 && (inbox.error || inbox.loadMoreError);
 
   const renderRow = useCallback(
     ({ item }: { item: BentoRowView }) => (
@@ -300,11 +303,22 @@ export default function InboxScreen() {
       return (
         <BentoCenterState
           actions={
-            <BentoButton label="Try again" onPress={inbox.error ? inbox.reload : inbox.loadMore} />
+            <BentoButton
+              label="Try again"
+              onPress={
+                list === "categories"
+                  ? filteredTotalsState.reload
+                  : inbox.error
+                    ? inbox.reload
+                    : inbox.loadMore
+              }
+            />
           }
           detail="Your messages are still on this phone."
           icon="alert-outline"
-          title="Couldn't open your messages."
+          title={
+            list === "categories" ? "Couldn't count your messages." : "Couldn't open your messages."
+          }
           tone="coral"
         />
       );
@@ -357,6 +371,8 @@ export default function InboxScreen() {
         <View style={{ paddingTop: spacing.sm }}>
           <BentoLoadingRows />
         </View>
+      ) : showError ? (
+        <View style={styles.fill}>{listEmpty()}</View>
       ) : categorySummaries.length === 0 ? (
         <View style={styles.fill}>{listEmpty()}</View>
       ) : (
