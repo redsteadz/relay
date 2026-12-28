@@ -1,0 +1,374 @@
+import { describe, expect, it } from "vitest";
+
+import type { ArchiveInboxItem } from "../api/archiveInbox";
+import {
+  activeFilterChips,
+  activeFilterCount,
+  applicationOptionsFor,
+  archiveFilterFor,
+  archiveQueryFor,
+  archiveAppIdentity,
+  categoryOptionsFor,
+  categoryTone,
+  dateRangeFor,
+  formatRowTime,
+  hasActiveSearchOrFilter,
+  mergeArchiveRows,
+  needsYouReason,
+  presentArchiveRow,
+  removeActiveFilter,
+  summariseBentoCategories,
+  type BentoFilterState,
+} from "./archiveInboxPresentation";
+
+const NOW = new Date(2026, 11, 29, 9, 0, 0); // Tuesday 29 Dec 2026, local time
+
+function item(overrides: Partial<ArchiveInboxItem> = {}): ArchiveInboxItem {
+  const base: ArchiveInboxItem = {
+    id: "a1",
+    profileId: "profile-a",
+    sourceKind: "notification",
+    capturedAt: new Date(2026, 11, 29, 11, 5).getTime(),
+    status: "complete",
+    applicationId: "com.example.app",
+    appLabel: "Example",
+    title: "Order update",
+    preview: "Your parcel is out for delivery.",
+    needsYou: false,
+    reason: null,
+    quiet: false,
+    hidden: false,
+    category: { id: "cat-delivery", name: "Deliveries", slug: "delivery" },
+    scheduledAt: null,
+    reviewReasons: [],
+    eventId: "event-a1",
+    threadKey: null,
+    searchText: "order update your parcel is out for delivery",
+    derived: null,
+  };
+  return { ...base, ...overrides };
+}
+
+describe("Bento filters", () => {
+  it("maps each list to the archive read and applies Reason only on Needs you", () => {
+    const filter: BentoFilterState = {
+      applicationId: "com.example.app",
+      categoryId: "cat-travel",
+      reason: "has-date",
+      date: "week",
+    };
+    const needs = archiveFilterFor("needs-you", filter, "  parcel ", NOW);
+    expect(needs).toMatchObject({
+      applicationId: "com.example.app",
+      categoryId: "cat-travel",
+      reason: "has-date",
+      query: "parcel",
+    });
+    const all = archiveFilterFor("all", filter, "", NOW);
+    expect(all?.reason).toBeUndefined();
+    const quiet = archiveFilterFor("quiet", filter, "", NOW);
+    expect(quiet?.reason).toBeUndefined();
+    expect(archiveQueryFor("categories", filter, "", null, NOW).list).toBe("all");
+    expect(archiveQueryFor("needs-you", filter, "", null, NOW).list).toBe("needs-you");
+  });
+
+  it("uses local calendar bounds for Today, This week and This month", () => {
+    const today = dateRangeFor("today", NOW);
+    expect(new Date(today.fromCapturedAt ?? 0).getHours()).toBe(0);
+    expect(new Date(today.fromCapturedAt ?? 0).getDate()).toBe(29);
+    expect(new Date(today.toCapturedAt ?? 0).getDate()).toBe(30);
+
+    const week = dateRangeFor("week", NOW);
+    expect(new Date(week.fromCapturedAt ?? 0).getDay()).toBe(1);
+    expect(new Date(week.fromCapturedAt ?? 0).getDate()).toBe(28);
+    expect(new Date(week.toCapturedAt ?? 0).getDate()).toBe(4);
+
+    const month = dateRangeFor("month", NOW);
+    expect(new Date(month.fromCapturedAt ?? 0).getMonth()).toBe(11);
+    expect(new Date(month.fromCapturedAt ?? 0).getDate()).toBe(1);
+    expect(new Date(month.toCapturedAt ?? 0).getMonth()).toBe(0);
+    expect(dateRangeFor("any", NOW)).toEqual({});
+  });
+
+  it("counts and names active filters and removes one without touching the rest", () => {
+    const filter: BentoFilterState = {
+      sourceKind: "sms",
+      categoryId: "cat-personal",
+      reason: "unsure",
+      date: "today",
+    };
+    expect(activeFilterCount(filter)).toBe(4);
+    expect(activeFilterCount({ date: "any" })).toBe(0);
+    const chips = activeFilterChips(filter, { appName: "Messages", categoryName: "Personal" });
+    expect(chips.map((chip) => chip.label)).toEqual([
+      "Messages",
+      "Personal",
+      "Today",
+      "Relay is unsure",
+    ]);
+    expect(removeActiveFilter(filter, "app")).toEqual({
+      categoryId: "cat-personal",
+      reason: "unsure",
+      date: "today",
+    });
+    expect(removeActiveFilter(filter, "date").date).toBeUndefined();
+    expect(hasActiveSearchOrFilter({}, " ", "all")).toBe(false);
+    expect(hasActiveSearchOrFilter({}, "parcel", "all")).toBe(true);
+  });
+});
+
+describe("Bento row presentation", () => {
+  it("names the reason in a few words with the deadline when it is known", () => {
+    const due = item({
+      needsYou: true,
+      reason: "has-date",
+      scheduledAt: new Date(2026, 11, 29, 20, 0).toISOString(),
+    });
+    expect(needsYouReason(due, NOW)).toBe("Due 8 PM");
+    expect(
+      needsYouReason(
+        item({
+          needsYou: true,
+          reason: "has-date",
+          scheduledAt: new Date(2026, 11, 29, 17, 30).toISOString(),
+        }),
+        NOW,
+      ),
+    ).toBe("Due 5:30 PM");
+    expect(
+      needsYouReason(
+        item({
+          needsYou: true,
+          reason: "has-date",
+          scheduledAt: new Date(2026, 11, 30, 8, 0).toISOString(),
+        }),
+        NOW,
+      ),
+    ).toBe("Due 30 Dec, 8 AM");
+    expect(needsYouReason(item({ needsYou: true, reason: "unsure" }), NOW)).toBe("Date unclear");
+    expect(
+      needsYouReason(item({ needsYou: true, reason: "has-date", scheduledAt: null }), NOW),
+    ).toBe("Has a date");
+    expect(formatRowTime(0, NOW)).toBe("Unknown time");
+  });
+
+  it("prefers the phone label, never shows a package id, and falls back to a first letter", () => {
+    const labels = new Map([
+      ["com.example.app", "Example Bank"],
+      ["com.google.android.apps.messaging", "Messages"],
+    ]);
+    const installed = archiveAppIdentity(
+      item({ appLabel: "com.example.app" }),
+      labels,
+      "com.google.android.apps.messaging",
+    );
+    expect(installed.name).toBe("Example Bank");
+    expect(installed.packageName).toBe("com.example.app");
+    expect(installed.letter).toBe("E");
+
+    const unknown = archiveAppIdentity(
+      item({
+        appLabel: "com.uninstalled.app",
+        applicationId: "com.uninstalled.app",
+        category: null,
+      }),
+      labels,
+      "com.google.android.apps.messaging",
+    );
+    expect(unknown.name).toBe("Unknown app");
+    expect(unknown.letter).toBe("?");
+    expect(unknown.tone).toBe("neutral");
+    expect(unknown.name).not.toContain("com.uninstalled.app");
+
+    const sms = archiveAppIdentity(
+      item({
+        sourceKind: "sms",
+        applicationId: undefined,
+        appLabel: "Messages",
+        sender: "Sam",
+        category: { id: "cat-personal", name: "Personal", slug: "personal" },
+      }),
+      labels,
+      "com.google.android.apps.messaging",
+    );
+    expect(sms.name).toBe("Sam");
+    expect(sms.packageName).toBe("com.google.android.apps.messaging");
+    expect(sms.isSms).toBe(true);
+    expect(sms.tone).toBe("rose");
+
+    const uninstalled = archiveAppIdentity(
+      item({
+        appLabel: "Lufthansa",
+        applicationId: "com.lufthansa.android",
+        category: { id: "cat-travel", name: "Travel", slug: "travel" },
+      }),
+      labels,
+      "com.google.android.apps.messaging",
+    );
+    expect(uninstalled.name).toBe("Lufthansa");
+    expect(uninstalled.letter).toBe("L");
+    expect(uninstalled.tone).toBe("lilac");
+  });
+
+  it("puts state and category tags on a complete row", () => {
+    const filed = presentArchiveRow(item(), { labels: new Map(), now: NOW });
+    expect(filed.tags.map((tag) => tag.label)).toEqual(["Filed", "Deliveries"]);
+    expect(filed.message).toBe("Your parcel is out for delivery.");
+    expect(filed.time).toBe("11:05");
+
+    const needs = presentArchiveRow(
+      item({
+        needsYou: true,
+        reason: "has-date",
+        scheduledAt: new Date(2026, 11, 29, 20, 0).toISOString(),
+        category: { id: "cat-personal", name: "Personal", slug: "personal" },
+      }),
+      { labels: new Map(), now: NOW },
+    );
+    expect(needs.tags.map((tag) => tag.label)).toEqual(["Needs you", "Due 8 PM", "Personal"]);
+
+    const quiet = presentArchiveRow(
+      item({
+        quiet: true,
+        category: { id: "cat-promo", name: "Promotions", slug: "promotion" },
+        appLabel: "Uber Eats",
+      }),
+      { labels: new Map(), now: NOW },
+    );
+    expect(quiet.tags.map((tag) => tag.label)).toEqual(["Quiet", "Promotions"]);
+
+    const both = presentArchiveRow(item({ needsYou: true, reason: "unsure", quiet: true }), {
+      labels: new Map(),
+      now: NOW,
+    });
+    expect(both.tags.map((tag) => tag.label)).toEqual([
+      "Needs you",
+      "Date unclear",
+      "Quiet",
+      "Deliveries",
+    ]);
+  });
+
+  it("draws every archive row status with honest copy", () => {
+    const unreadable = presentArchiveRow(item({ status: "unreadable", category: null }), {
+      labels: new Map(),
+      now: NOW,
+    });
+    expect(unreadable.message).toBe("Couldn't read this message.");
+    expect(unreadable.note).toBe("Saved. Relay tries again.");
+    expect(unreadable.tags.map((tag) => tag.label)).toEqual(["Unreadable"]);
+
+    const incomplete = presentArchiveRow(
+      item({ status: "incomplete", category: null, preview: undefined, title: "Unknown" }),
+      { labels: new Map(), now: NOW },
+    );
+    expect(incomplete.tags.map((tag) => tag.label)).toEqual(["Incomplete"]);
+    expect(incomplete.message).toBe("Unknown");
+
+    const derivedOnly = presentArchiveRow(
+      item({
+        status: "derived-only",
+        category: null,
+        title: "Dinner with Sam",
+        preview: undefined,
+      }),
+      { labels: new Map(), now: NOW },
+    );
+    expect(derivedOnly.message).toBe("Original text wasn't saved");
+    expect(derivedOnly.note).toBe("Facts kept: Dinner with Sam");
+    expect(derivedOnly.tags.map((tag) => tag.label)).toEqual(["Facts only"]);
+
+    const tooLarge = presentArchiveRow(item({ status: "too-large", category: null }), {
+      labels: new Map(),
+      now: NOW,
+    });
+    expect(tooLarge.message).toBe("Saved, too large to display.");
+    expect(tooLarge.tags.map((tag) => tag.label)).toEqual(["Too large"]);
+    expect(tooLarge.unreadable).toBe(false);
+  });
+});
+
+describe("Bento categories, options and pages", () => {
+  it("assigns approved category colours and keeps Personal rose", () => {
+    expect(categoryTone({ name: "Deliveries", slug: "delivery" })).toBe("butter");
+    expect(categoryTone({ name: "Promotions", slug: "promotion" })).toBe("mint");
+    expect(categoryTone({ name: "Transactions", slug: "transaction" })).toBe("sky");
+    expect(categoryTone({ name: "Travel", slug: "travel" })).toBe("lilac");
+    expect(categoryTone({ name: "Personal", slug: "personal" })).toBe("rose");
+  });
+
+  it("summarises categories with counts and the single sending app when there is one", () => {
+    const labels = new Map([["com.example.app", "Amazon"]]);
+    const rows = [
+      item({ id: "1" }),
+      item({ id: "2", applicationId: "com.example.app", appLabel: "Amazon" }),
+      item({
+        id: "3",
+        category: { id: "cat-travel", name: "Travel", slug: "travel" },
+        applicationId: "com.lufthansa.android",
+        appLabel: "Lufthansa",
+      }),
+    ];
+    const summaries = summariseBentoCategories(
+      rows,
+      [{ id: "cat-personal", name: "Personal", slug: "personal" }],
+      labels,
+      "com.google.android.apps.messaging",
+    );
+    expect(summaries.find((entry) => entry.slug === "delivery")).toMatchObject({
+      count: 2,
+      subtitle: "2 messages",
+      tone: "butter",
+    });
+    expect(summaries.find((entry) => entry.slug === "travel")).toMatchObject({
+      count: 1,
+      appNames: ["Lufthansa"],
+      subtitle: "1 message · from Lufthansa",
+      tone: "lilac",
+    });
+    expect(summaries.find((entry) => entry.slug === "personal")).toMatchObject({
+      count: 0,
+      subtitle: "No messages yet",
+    });
+  });
+
+  it("builds filter options from loaded rows and local categories, always offering Texts", () => {
+    const labels = new Map([
+      ["com.amazon.mShop.android.shopping", "Amazon Shopping"],
+      ["com.google.android.apps.messaging", "Messages"],
+    ]);
+    const rows = [
+      item({ appLabel: "Amazon", applicationId: "com.amazon.mShop.android.shopping" }),
+      item({
+        id: "2",
+        sourceKind: "sms",
+        applicationId: undefined,
+        appLabel: "Messages",
+        sender: "Sam",
+      }),
+      item({
+        id: "3",
+        applicationId: "com.unknown.app",
+        appLabel: "com.unknown.app",
+        category: null,
+      }),
+    ];
+    const apps = applicationOptionsFor(rows, labels, "com.google.android.apps.messaging");
+    expect(apps.map((app) => app.label)).toEqual(["Amazon", "Messages"]);
+    expect(apps.find((app) => app.isSms)).toMatchObject({
+      sourceKind: "sms",
+      packageName: "com.google.android.apps.messaging",
+    });
+    const categories = categoryOptionsFor(rows, [
+      { id: "cat-personal", name: "Personal", slug: "personal" },
+    ]);
+    expect(categories.map((category) => category.label)).toEqual(["Deliveries", "Personal"]);
+  });
+
+  it("merges pages by profile and archive id without duplicates", () => {
+    const first = item({ id: "a" });
+    const second = item({ id: "b" });
+    const merged = mergeArchiveRows([first], [first, second]);
+    expect(merged.map((entry) => entry.id)).toEqual(["a", "b"]);
+  });
+});

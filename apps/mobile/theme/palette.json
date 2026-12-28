@@ -67,20 +67,106 @@
   },
   "tints": {
     "light": {
-      "sky": { "surface": "#D9E9F4", "ink": "#1B3F55" },
-      "mint": { "surface": "#D5EEE1", "ink": "#14402C" },
-      "amber": { "surface": "#F6E4BE", "ink": "#4A3505" },
-      "violet": { "surface": "#E5DEF8", "ink": "#342057" },
-      "rose": { "surface": "#F8DDE4", "ink": "#4E1627" },
-      "sand": { "surface": "#EFE4D3", "ink": "#41321C" }
+      "sky": {
+        "surface": "#D9E9F4",
+        "ink": "#1B3F55"
+      },
+      "mint": {
+        "surface": "#D5EEE1",
+        "ink": "#14402C"
+      },
+      "amber": {
+        "surface": "#F6E4BE",
+        "ink": "#4A3505"
+      },
+      "violet": {
+        "surface": "#E5DEF8",
+        "ink": "#342057"
+      },
+      "rose": {
+        "surface": "#F8DDE4",
+        "ink": "#4E1627"
+      },
+      "sand": {
+        "surface": "#EFE4D3",
+        "ink": "#41321C"
+      }
     },
     "dark": {
-      "sky": { "surface": "#0E2636", "ink": "#8ECCF0" },
-      "mint": { "surface": "#0C2A22", "ink": "#86DCB6" },
-      "amber": { "surface": "#32260C", "ink": "#F0C870" },
-      "violet": { "surface": "#251A38", "ink": "#C4AEF5" },
-      "rose": { "surface": "#33161F", "ink": "#F4A7BC" },
-      "sand": { "surface": "#2C241A", "ink": "#DCC39B" }
+      "sky": {
+        "surface": "#0E2636",
+        "ink": "#8ECCF0"
+      },
+      "mint": {
+        "surface": "#0C2A22",
+        "ink": "#86DCB6"
+      },
+      "amber": {
+        "surface": "#32260C",
+        "ink": "#F0C870"
+      },
+      "violet": {
+        "surface": "#251A38",
+        "ink": "#C4AEF5"
+      },
+      "rose": {
+        "surface": "#33161F",
+        "ink": "#F4A7BC"
+      },
+      "sand": {
+        "surface": "#2C241A",
+        "ink": "#DCC39B"
+      }
+    }
+  },
+  "bento": {
+    "light": {
+      "canvas": "#F2F0E9",
+      "surface": "#FFFFFF",
+      "surfaceSoft": "#E8E4DA",
+      "ink": "#131313",
+      "muted": "#62615C",
+      "line": "rgba(19,19,19,0.11)",
+      "onInk": "#FFFFFF",
+      "butter": "#FFD84D",
+      "butterInk": "#1B1500",
+      "coral": "#FF7A59",
+      "coralInk": "#2A0C05",
+      "sky": "#9AD7FF",
+      "skyInk": "#041A2B",
+      "mint": "#9FE8C0",
+      "mintInk": "#062114",
+      "lilac": "#D9C6FF",
+      "lilacInk": "#1C1030",
+      "rose": "#FFB3C7",
+      "roseInk": "#3A0D1C",
+      "blue": "#2563EB",
+      "blueInk": "#FFFFFF",
+      "scrim": "rgba(8,8,10,0.42)"
+    },
+    "dark": {
+      "canvas": "#0D0F14",
+      "surface": "#181B22",
+      "surfaceSoft": "#262A34",
+      "ink": "#F4F2EC",
+      "muted": "#A6A8B3",
+      "line": "rgba(244,242,236,0.14)",
+      "onInk": "#0D0F14",
+      "butter": "#FFD84D",
+      "butterInk": "#1B1500",
+      "coral": "#FF8466",
+      "coralInk": "#2A0C05",
+      "sky": "#8FD4FF",
+      "skyInk": "#041A2B",
+      "mint": "#8CEBC0",
+      "mintInk": "#062114",
+      "lilac": "#D9C2FF",
+      "lilacInk": "#1C1030",
+      "rose": "#FFB8CF",
+      "roseInk": "#3A0D1C",
+      "blue": "#5B9BFF",
+      "blueInk": "#081326",
+      "scrim": "rgba(8,8,10,0.58)"
     }
   }
 }

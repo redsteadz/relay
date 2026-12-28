@@ -62,4 +62,25 @@ describe.each(["light", "dark"] as const)("%s theme contrast", (scheme) => {
     );
     expect(contrastRatio(colors.onInfoSurface, colors.infoSurface)).toBeGreaterThanOrEqual(4.5);
   });
+
+  it("keeps Bento text readable on canvas, cards and every vivid fill", () => {
+    const bento = relayTokens[scheme].bento;
+    expect(contrastRatio(bento.ink, bento.canvas)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.ink, bento.surface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.muted, bento.canvas)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.muted, bento.surface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.muted, bento.surfaceSoft)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.blueInk, bento.blue)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.blue, bento.canvas)).toBeGreaterThanOrEqual(4.5);
+    for (const [fill, ink] of [
+      [bento.butter, bento.butterInk],
+      [bento.coral, bento.coralInk],
+      [bento.sky, bento.skyInk],
+      [bento.mint, bento.mintInk],
+      [bento.lilac, bento.lilacInk],
+      [bento.rose, bento.roseInk],
+    ] as const) {
+      expect(contrastRatio(ink, fill)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
 });

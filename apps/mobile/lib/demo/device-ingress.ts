@@ -37,6 +37,7 @@ import type {
 } from "../../modules/relay-device-ingress/src/RelayDeviceIngressModule";
 import { CAPTURE_QUEUE_MAX_AGE_MS, type QueuedCapture } from "../capture-queue";
 import { normalizeNotificationAppChoices } from "../notification-capture";
+import { demoAppIcons } from "./archiveIcons";
 import { demoUuid } from "./ids";
 import { demoDatabase } from "./store";
 import type { DemoRow } from "./types";
@@ -693,7 +694,7 @@ export const demoDeviceIngress: DemoDeviceIngress = {
   deleteQueuedSms: () => Promise.resolve(),
   enqueueCapture: demoEnqueueCapture,
   failCapture: demoFailCapture,
-  getApplicationIcons: () => Promise.resolve({}),
+  getApplicationIcons: (packageNames) => Promise.resolve(demoAppIcons(packageNames)),
   getCapabilities: demoCapabilities,
   getDefaultSmsPackageName: () => Promise.resolve("com.google.android.apps.messaging"),
   getNotificationCapturePreviews: () => demoNotificationPreviews(),

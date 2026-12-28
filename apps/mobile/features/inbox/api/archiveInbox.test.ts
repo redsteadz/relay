@@ -389,13 +389,14 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
-  it("reads nothing in a demo build without opening the local store", async () => {
+  it("answers from the synthetic demo archive without opening the local store", async () => {
     demo.enabled.mockReturnValue(true);
     store.supported.mockReturnValue(true);
     store.open.mockClear();
     try {
-      const page = await listArchiveInbox({ limit: 10 });
-      expect(page.items).toEqual([]);
+      const page = await listArchiveInbox({ list: "needs-you", limit: 10 });
+      expect(page.items).toHaveLength(3);
+      expect(page.items.every((row) => row.needsYou)).toBe(true);
       expect(store.open).not.toHaveBeenCalled();
       expect(native.getArchivePage).not.toHaveBeenCalled();
     } finally {

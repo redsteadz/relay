@@ -19,7 +19,7 @@ import { AppState, Platform, StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
-import { AppButton, FeedbackState, LoadingState } from "@/components/ui";
+import { ActionRow, AppButton, FeedbackState, LoadingState } from "@/components/ui";
 import { resolvePendingSilencesForTenant } from "@/features/silence/api/silenceResolution";
 import { publishSilenceOnForeground } from "@/features/silence/api/silenceSnapshot";
 import { SubscriptionProvider } from "@/features/subscription/context/subscription-context";
@@ -35,6 +35,7 @@ import {
 import { syncDeviceCaptures } from "@/lib/device-capture-sync";
 import { deriveArchivedCaptures } from "@/lib/device-derivation";
 import { openLocalStoreForLaunch } from "@/lib/local-store";
+import { openStorageSettings } from "@/lib/storage-settings";
 import { OnboardingProvider, useOnboarding } from "@/lib/onboarding-context";
 import { logMobileError, runInBackground } from "@/lib/observability";
 import RelayDeviceIngress, { isStorageFullError } from "@/modules/relay-device-ingress";
@@ -124,11 +125,14 @@ function AuthenticatedStack() {
       return (
         <FeedbackState
           action={
-            <AppButton
-              label="Try again"
-              onPress={() => setPreparationAttempt((attempt) => attempt + 1)}
-              tone="secondary"
-            />
+            <ActionRow>
+              <AppButton
+                label="Try again"
+                onPress={() => setPreparationAttempt((attempt) => attempt + 1)}
+                tone="primary"
+              />
+              <AppButton label="Storage settings" onPress={openStorageSettings} tone="secondary" />
+            </ActionRow>
           }
           detail="Free up space to finish setting up Relay. Messages already saved are safe."
           kind="error"

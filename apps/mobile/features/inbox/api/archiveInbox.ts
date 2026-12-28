@@ -1,5 +1,6 @@
 import { AppError } from "@relay/observability";
 
+import { demoArchiveInboxPage } from "@/lib/demo/archive";
 import { demoModeEnabled } from "@/lib/demo/mode";
 import { localStoreSupported, openLocalStore, type LocalStore } from "@/lib/local-store";
 import { logMobileError } from "@/lib/observability";
@@ -550,7 +551,8 @@ function emptyPage(storage: DeviceStorageStatus): ArchiveInboxPage {
  */
 export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<ArchiveInboxPage> {
   const storage = await readStorageStatus();
-  if (demoModeEnabled() || !localStoreSupported()) return emptyPage(storage);
+  if (demoModeEnabled()) return demoArchiveInboxPage(query, storage);
+  if (!localStoreSupported()) return emptyPage(storage);
 
   try {
     const database = await openLocalStore();

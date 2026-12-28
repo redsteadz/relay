@@ -12,6 +12,7 @@ export {
 } from "./tokens";
 export { tintNameFor, tintNames } from "./tokens";
 export type {
+  RelayBentoColors,
   RelayColorScheme,
   RelaySemanticTokens,
   RelayTint,
