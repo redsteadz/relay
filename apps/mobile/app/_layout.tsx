@@ -33,7 +33,7 @@ import {
   notificationCaptureMode,
 } from "@/lib/development-access";
 import { syncDeviceCaptures } from "@/lib/device-capture-sync";
-import { localStoreSupported, openLocalStore } from "@/lib/local-store";
+import { openLocalStoreForLaunch } from "@/lib/local-store";
 import { OnboardingProvider, useOnboarding } from "@/lib/onboarding-context";
 import { logMobileError, runInBackground } from "@/lib/observability";
 import RelayDeviceIngress from "@/modules/relay-device-ingress";
@@ -88,8 +88,9 @@ function AuthenticatedStack() {
         generation,
       );
       // Runs the local-store v3 migration once at launch, before the app shell appears, so derived
-      // rows are linked to the archive even when no session is present.
-      if (localStoreSupported()) await openLocalStore();
+      // rows are linked to the archive even when no session is present. A failure is logged and the
+      // app still opens because the permanent archive is in its own database.
+      await openLocalStoreForLaunch();
       if (active) setPreparedStateKey(captureMode.stateKey);
     })().catch((error: unknown) => {
       logMobileError("background.capture_state_preparation_failed", error, {
