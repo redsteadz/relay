@@ -66,8 +66,9 @@ after the bundle is loaded, before the fixture notifications are posted.
 Build tooling (`build-app.sh`) works only in an x86_64 ABI. Its Gradle home and pnpm store are
 shared with the other Relay test setups under `~/.bloks/shared-caches` (`gradle`, `pnpm-store`),
 overridable with `GRADLE_USER_HOME` and `RELAY_PNPM_STORE_DIR`. The NDK and Gradle task caches are
-downloaded on the first build; `install.sh` does not need them. The cached APK can be tested after
-those rebuild caches are removed.
+downloaded on the first build; `install.sh` does not need them. Set `RELAY_ANDROID_NDK_DIR` to point
+at the real NDK unpacked outside the SDK (for example under `/tmp` when disk space is tight). The
+cached APK can be tested after those rebuild caches are removed.
 
 The old-install baseline APK is `${RELAY_EMULATOR_HOME:-$HOME/.bloks/relay-emulator}/apks/relay-01d5139-development.apk`, the `upgrade.sh` default for `--old-apk`. It is the development
 build whose native sources are unchanged between the harness commit and `01d5139` (only tests and
@@ -77,8 +78,10 @@ The exhaustive upgrade checks (normal, killed mid-copy, full storage) live in
 `scripts/emulator/upgrade-check.sh`.
 
 The Android unit tests use Robolectric, which ignores Gradle's own `-Dmaven.repo.local`. On this
-workstation `pnpm test:android` and `pnpm test` detect a read-only home and use the shared Gradle,
-m2 and Android SDK paths automatically. When running Gradle by hand with a read-only `~/.m2`, export
+workstation `pnpm test:android` detects a read-only home and uses the shared Gradle, m2 and Android
+SDK paths automatically. It writes a minimal stub NDK (`source.properties` only) because the
+generated app module checks for an NDK version even though the unit tests compile no native code;
+no NDK download is needed. When running Gradle by hand with a read-only `~/.m2`, export
 `JAVA_TOOL_OPTIONS=-Dmaven.repo.local=$HOME/.bloks/shared-caches/m2/repository` first.
 
 ## What a run leaves behind

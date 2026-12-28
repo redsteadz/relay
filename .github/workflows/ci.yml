@@ -18,7 +18,7 @@ jobs:
   quality:
     name: Quality
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -26,15 +26,6 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
-      # `pnpm test` includes the Android module's JUnit/Robolectric tests, which generate the
-      # native project with `expo prebuild` and need JDK 17, SDK platform 36 and the NDK that
-      # Expo's generated app module configures even for the unit-test task.
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006"
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
@@ -51,3 +42,27 @@ jobs:
         env:
           NEXT_PUBLIC_SUPABASE_URL: https://relay-build.invalid
           NEXT_PUBLIC_SUPABASE_ANON_KEY: synthetic-build-only
+
+  android:
+    name: Android unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      # `pnpm test:android` generates the native project with `expo prebuild` and runs the
+      # module's JUnit/Robolectric tests. It needs JDK 17 and SDK platform 36; the runner
+      # points Gradle at a stub NDK because the generated app checks for one even though the
+      # unit tests compile no native code, so the real NDK is not installed.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:android
