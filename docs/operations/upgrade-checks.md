@@ -95,8 +95,12 @@ Expected: every item in the table above survives; a repeat launch changes nothin
    exactly once.
 
 Expected: kill leaves the old rows intact, never removes a row before it is copied, and the next
-launch completes the copy without duplicates. The check retries with a fresh seed if no interrupted
-write was observed or if the kill landed after copying had already finished (inconclusive).
+launch completes the copy without duplicates. Slice 3 derivation may refresh a legacy capture-linked
+`source_items` row's derived fields from its archive envelope before the next launch, so that table
+is checked for every old row id and immutable columns rather than byte-identical derived fields;
+capture queue, content, quiet history, facts, events, classifications and settings stay exact. The
+check retries with a fresh seed if no interrupted write was observed or if the kill landed after
+copying had already finished (inconclusive).
 
 ### 3. Phone full during copying
 

@@ -299,21 +299,38 @@ def require_old_rows_intact(
             if missing_columns:
                 result.fail(f"{db_name}:{table} lost columns {missing_columns}")
                 continue
+            # Slice 3 derivation refreshes a legacy capture-linked source_items row from the
+            # archive envelope (subject, times, source, application, attributes) when its
+            # normalizer version is bumped. The row and every other old column must survive; the
+            # derived copy fields may be refreshed before an interrupted pass ends.
+            refreshed_columns = (
+                {"source", "application_id", "sender", "subject", "occurred_at", "captured_at",
+                 "attributes"}
+                if table == "source_items"
+                else set()
+            )
+            compared_columns = [c for c in pre_columns if c not in refreshed_columns]
+            pre_index = {column: index for index, column in enumerate(pre_columns)}
             pre_rows = table_rows(pre_conn, table)
             post_rows = table_rows(post[db_name], table)
             post_index = {column: index for index, column in enumerate(post_columns)}
             post_projected = defaultdict(int)
             for row in post_rows:
-                post_projected[tuple(row[post_index[column]] for column in pre_columns)] += 1
+                post_projected[tuple(row[post_index[column]] for column in compared_columns)] += 1
             pre_expected = defaultdict(int)
             for row in pre_rows:
-                pre_expected[tuple(row)] += 1
+                pre_expected[tuple(row[pre_index[column]] for column in compared_columns)] += 1
             lost = sum(
                 max(0, count - post_projected[key]) for key, count in pre_expected.items()
             )
             if lost:
                 result.fail(
                     f"{db_name}:{table} changed or lost {lost} old row(s) during migration"
+                )
+            elif table == "source_items":
+                result.ok(
+                    f"{db_name}:{table} old rows intact with refreshed derived fields "
+                    f"({len(pre_rows)} -> {len(post_rows)})"
                 )
             else:
                 result.ok(
