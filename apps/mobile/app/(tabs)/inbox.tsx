@@ -21,6 +21,8 @@ import {
   activeFilterCount,
   applicationOptionsFor,
   applicationOptionsFromTotals,
+  archiveTotalsFilterFor,
+  categoryNameMatchesQuery,
   categoryOptionsFor,
   categoryOptionsFromTotals,
   hasActiveSearchOrFilter,
@@ -69,10 +71,17 @@ export default function InboxScreen() {
     return () => clearTimeout(timer);
   }, [searchValue, query]);
 
-  const inbox = useArchiveInbox({ list, filter, query });
+  const now = new Date();
+  // Categories search looks at category names only, never at message text.
+  const archiveQuery = list === "categories" ? "" : query;
+  const inbox = useArchiveInbox({ list, filter, query: archiveQuery });
   const items = inbox.items;
   const totalsState = useArchiveTotals();
   const totals = totalsState.totals;
+  const filteredTotalsState = useArchiveTotals(
+    archiveTotalsFilterFor(filter, now),
+    list === "categories",
+  );
 
   const applicationIds = useMemo(
     () => [
@@ -121,7 +130,6 @@ export default function InboxScreen() {
   }, [appOptions, categoryOptions, filter]);
   const filterCount = activeFilterCount(filter);
 
-  const now = new Date();
   const rows = useMemo<BentoRowView[]>(
     () =>
       items.map((item) =>
@@ -133,13 +141,23 @@ export default function InboxScreen() {
       ),
     [items, visuals.labels, visuals.smsPackage],
   );
-  const categorySummaries = useMemo<BentoCategorySummary[]>(
-    () =>
-      totals === undefined
+  const categoryTotals = list === "categories" ? (filteredTotalsState.totals ?? totals) : totals;
+  const categorySummaries = useMemo<BentoCategorySummary[]>(() => {
+    const base =
+      categoryTotals === undefined
         ? summariseBentoCategories(items, [], visuals.labels, visuals.smsPackage)
-        : summariseBentoCategoriesFromTotals(totals, items, visuals.labels, visuals.smsPackage),
-    [items, totals, visuals.labels, visuals.smsPackage],
-  );
+        : summariseBentoCategoriesFromTotals(
+            categoryTotals,
+            items,
+            visuals.labels,
+            visuals.smsPackage,
+          );
+    if (list !== "categories") return base;
+    return base.filter((summary) => {
+      if (filter.categoryId !== undefined && summary.id !== filter.categoryId) return false;
+      return categoryNameMatchesQuery(summary.name, query);
+    });
+  }, [categoryTotals, filter.categoryId, items, list, query, visuals.labels, visuals.smsPackage]);
 
   const rowListRef = useRef<FlatList<BentoRowView>>(null);
   const categoryListRef = useRef<FlatList<BentoCategorySummary>>(null);
@@ -195,8 +213,9 @@ export default function InboxScreen() {
   }, []);
 
   const openCategory = useCallback((summary: BentoCategorySummary) => {
-    if (summary.id === undefined) return;
-    setFilter({ categoryId: summary.id });
+    const categoryId = summary.id;
+    if (categoryId === undefined) return;
+    setFilter((current) => ({ ...current, categoryId }));
     setList("all");
   }, []);
 
@@ -212,8 +231,12 @@ export default function InboxScreen() {
 
   const filtered = hasActiveSearchOrFilter(filter, query, list) || searchValue.trim().length > 0;
   const showLoading =
-    inbox.loading || (items.length === 0 && inbox.hasMore && !inbox.error && !inbox.loadMoreError);
-  const showError = items.length === 0 && (inbox.error || inbox.loadMoreError);
+    list === "categories"
+      ? filteredTotalsState.loading
+      : inbox.loading ||
+        (items.length === 0 && inbox.hasMore && !inbox.error && !inbox.loadMoreError);
+  const showError =
+    list !== "categories" && items.length === 0 && (inbox.error || inbox.loadMoreError);
 
   const renderRow = useCallback(
     ({ item }: { item: BentoRowView }) => (

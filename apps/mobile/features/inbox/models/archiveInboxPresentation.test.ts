@@ -7,6 +7,8 @@ import {
   applicationOptionsFor,
   applicationOptionsFromTotals,
   archiveFilterFor,
+  archiveTotalsFilterFor,
+  categoryNameMatchesQuery,
   archiveQueryFor,
   archiveAppIdentity,
   categoryOptionsFor,
@@ -73,6 +75,27 @@ describe("Bento filters", () => {
     expect(quiet?.reason).toBeUndefined();
     expect(archiveQueryFor("categories", filter, "", null, NOW).list).toBe("all");
     expect(archiveQueryFor("needs-you", filter, "", null, NOW).list).toBe("needs-you");
+  });
+
+  it("scopes filtered totals to app, source and date, and searches category names only", () => {
+    const week = dateRangeFor("week", NOW);
+    expect(
+      archiveTotalsFilterFor(
+        {
+          sourceKind: "sms",
+          categoryId: "cat-personal",
+          reason: "unsure",
+          date: "week",
+        },
+        NOW,
+      ),
+    ).toEqual({ sourceKind: "sms", ...week });
+    expect(
+      archiveTotalsFilterFor({ applicationId: "com.monzo.android", date: "any" }, NOW),
+    ).toEqual({ applicationId: "com.monzo.android" });
+    expect(categoryNameMatchesQuery("Deliveries", "deliv")).toBe(true);
+    expect(categoryNameMatchesQuery("Deliveries", "promo")).toBe(false);
+    expect(categoryNameMatchesQuery("Personal", "  per  ")).toBe(true);
   });
 
   it("uses local calendar bounds for Today, This week and This month", () => {

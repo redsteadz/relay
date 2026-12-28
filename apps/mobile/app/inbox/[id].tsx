@@ -211,15 +211,7 @@ function ArchiveItemScreen({ id, profileId }: { id: string; profileId: string })
             <ReceiptField
               label="Raw copy"
               value={
-                derived === undefined
-                  ? item.status === "derived-only"
-                    ? "Original text not saved"
-                    : "Saved on this phone"
-                  : derived.retention.rawExpired
-                    ? "Expired and deleted"
-                    : derived.retention.rawExpiresAt === undefined
-                      ? "Not retained"
-                      : `Expires ${formatCaptureTime(derived.retention.rawExpiresAt)}`
+                item.status === "derived-only" ? "Original text not saved" : "Saved on this phone"
               }
             />
           </ReceiptStage>
@@ -245,7 +237,7 @@ function ArchiveItemScreen({ id, profileId }: { id: string; profileId: string })
             ) : (
               <FactChipRow evidence={derived?.evidence ?? []} />
             )}
-            {derived?.processing === "pending" || item.status === "incomplete" ? (
+            {item.status === "incomplete" ? (
               <ContextualNotice accessibilityLabel="Why this item is incomplete" tone="warning">
                 Relay accepted this capture but has not finished processing it, so its facts may
                 still be incomplete.
@@ -332,9 +324,9 @@ function ArchiveItemScreen({ id, profileId }: { id: string; profileId: string })
             )}
           </ReceiptStage>
 
-          {derived?.retention.rawExpired === true ? (
+          {item.status === "derived-only" ? (
             <ContextualNotice accessibilityLabel="Raw copy retention" tone="info">
-              The encrypted original expired and was deleted. This receipt is what Relay retains.
+              The original text wasn't saved for this message. This receipt is what Relay retains.
             </ContextualNotice>
           ) : null}
 

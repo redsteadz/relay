@@ -695,6 +695,13 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       ).toBe(true);
       expect(totals.apps.some((app) => app.sourceKind === "sms")).toBe(true);
 
+      const monzo = await listArchiveTotals({ applicationId: "com.monzo.android" });
+      expect(monzo.categories.find((category) => category.slug === "delivery")?.count).toBe(0);
+      expect(monzo.categories.find((category) => category.slug === "transaction")?.count).toBe(2);
+      expect(monzo.unfiledCount).toBe(0);
+      const sms = await listArchiveTotals({ sourceKind: "sms" });
+      expect(sms.categories.find((category) => category.slug === "personal")?.count).toBe(2);
+
       const row = await getArchiveInboxItem("demo-profile", "demo-amazon-parcel");
       expect(row?.title).toBe("Your parcel is out for delivery");
       expect(await getArchiveInboxItem("demo-profile", "missing")).toBeNull();

@@ -7,6 +7,7 @@ import type {
   ArchiveInboxQuery,
   ArchiveInboxTotals,
   ArchiveReason,
+  ArchiveTotalsFilter,
 } from "../api/archiveInbox";
 import { formatCaptureTime } from "./inboxPresentation";
 
@@ -165,6 +166,24 @@ export function archiveQueryFor(
     ...(archiveFilter === undefined ? {} : { filter: archiveFilter }),
     ...(limit === undefined ? {} : { limit }),
   };
+}
+
+/** App, source and date limits for whole-archive totals; Category and Reason are not totals scopes. */
+export function archiveTotalsFilterFor(filter: BentoFilterState, now: Date): ArchiveTotalsFilter {
+  const date = dateRangeFor(filter.date, now);
+  return {
+    ...(filter.applicationId === undefined ? {} : { applicationId: filter.applicationId }),
+    ...(filter.sourceKind === undefined ? {} : { sourceKind: filter.sourceKind }),
+    ...date,
+  };
+}
+
+/** Categories search matches category names only, term by term. */
+export function categoryNameMatchesQuery(name: string, query: string): boolean {
+  const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  if (terms.length === 0) return true;
+  const normalized = name.toLowerCase();
+  return terms.every((term) => normalized.includes(term));
 }
 
 export function hasActiveSearchOrFilter(

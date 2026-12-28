@@ -5,7 +5,11 @@ import { subscribeArchiveChanges } from "@/lib/archive-change-signal";
 import { logMobileError } from "@/lib/observability";
 import RelayDeviceIngress from "@/modules/relay-device-ingress";
 
-import { listArchiveTotals, type ArchiveInboxTotals } from "../api/archiveInbox";
+import {
+  listArchiveTotals,
+  type ArchiveInboxTotals,
+  type ArchiveTotalsFilter,
+} from "../api/archiveInbox";
 
 type VisualState = {
   icons: ReadonlyMap<string, string>;
@@ -102,35 +106,55 @@ export function useArchiveVisuals(applicationIds: readonly string[]): VisualStat
 
 export type ArchiveTotalsState = {
   totals: ArchiveInboxTotals | undefined;
+  loading: boolean;
   reload: () => void;
 };
 
 /**
  * Whole-archive category counts and the full app list for the filter sheet and Categories list.
  *
- * Refreshes on foreground and whenever a capture sync, derivation, quiet resolution or local
- * remove/restore announces a change, so counts never drift from what filtering the archive returns.
+ * Optional app, source and date limits narrow the counts through listArchiveTotals, and `enabled`
+ * lets the inbox run a filtered totals read only while Categories needs it. Refreshes on foreground
+ * and whenever a capture sync, derivation, quiet resolution or local remove/restore announces a
+ * change, so counts never drift from what filtering the archive returns.
  */
-export function useArchiveTotals(): ArchiveTotalsState {
+export function useArchiveTotals(
+  filter: ArchiveTotalsFilter = {},
+  enabled = true,
+): ArchiveTotalsState {
   const [totals, setTotals] = useState<ArchiveInboxTotals | undefined>();
+  const [loading, setLoading] = useState(true);
   const [reloadToken, setReloadToken] = useState(0);
   const reload = useCallback(() => {
     setReloadToken((token) => token + 1);
   }, []);
+  const filterKey = [
+    filter.applicationId ?? "",
+    filter.sourceKind ?? "",
+    filter.fromCapturedAt ?? "",
+    filter.toCapturedAt ?? "",
+  ].join("\u001f");
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
-    void listArchiveTotals()
+    setLoading(true);
+    void listArchiveTotals(filter)
       .then((result) => {
-        if (active) setTotals(result);
+        if (active) {
+          setTotals(result);
+          setLoading(false);
+        }
       })
       .catch(() => {
         // listArchiveTotals records its own terminal error; keep the last totals on screen.
+        if (active) setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [reloadToken]);
+    // filterKey captures every filter field; fresh filter objects would refetch on every render.
+  }, [enabled, filterKey, reloadToken]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
@@ -143,5 +167,5 @@ export function useArchiveTotals(): ArchiveTotalsState {
     };
   }, [reload]);
 
-  return { totals, reload };
+  return { totals, loading, reload };
 }

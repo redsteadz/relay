@@ -431,10 +431,13 @@ function buildInboxContext(
     context: {
       category,
       content: { body: item.body, subject: item.subject },
+      // On-device captures never write source_items.processed_at; a complete archive row carries
+      // both the saved envelope and its content, so status is the truthful processing signal.
       processing:
-        sourceRow?.processed_at === null || sourceRow?.processed_at === undefined
-          ? "pending"
-          : "processed",
+        item.status === "complete" ||
+        (sourceRow?.processed_at !== null && sourceRow?.processed_at !== undefined)
+          ? "processed"
+          : "pending",
       retention: inboxRetention(sourceRow?.raw_expires_at ?? null, now),
       source,
     },
