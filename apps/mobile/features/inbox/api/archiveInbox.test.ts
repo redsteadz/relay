@@ -1,5 +1,7 @@
 import type {
   ArchiveCursor,
+  ArchiveEnvelopeItem,
+  ArchiveInboxMetadataItem,
   ArchiveReadItem,
   DerivedArchivePlaceholder,
 } from "@/modules/relay-device-ingress";
@@ -18,6 +20,12 @@ vi.mock("expo-crypto", () => {
 
 const native = vi.hoisted(() => ({
   getArchivePage: vi.fn(),
+  getArchiveInboxMetadataPage: vi.fn(),
+  getArchiveItems: vi.fn(),
+  getArchiveItem: vi.fn(),
+  getArchiveEnvelopes: vi.fn(),
+  getArchiveVisibleCount: vi.fn(),
+  getArchiveHiddenSummaryKeys: vi.fn(),
   getStorageStatus: vi.fn(),
   recordDerivedOnlyArchiveEntries: vi.fn(),
   rows: [] as ArchiveReadItem[],
@@ -36,7 +44,14 @@ vi.mock("@/lib/local-store", () => ({
   openLocalStore: store.open,
 }));
 
-const { ARCHIVE_INBOX_SCAN_LIMIT, listArchiveInbox } = await import("./archiveInbox");
+const {
+  ARCHIVE_INBOX_SCAN_LIMIT,
+  getArchiveInboxItem,
+  listArchiveInbox,
+  listArchiveTotals,
+  removeArchiveInboxItem,
+  restoreArchiveInboxItem,
+} = await import("./archiveInbox");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("@/lib/local-store/node-sqlite");
 const { persistDerivedCapture } = await import("@/lib/local-store/captures");
 const { normalizeSourceFacts, extractSourceEvents } = await import("@relay/domain");
@@ -154,6 +169,37 @@ beforeEach(() => {
       return Promise.resolve();
     },
   );
+  const sortedRows = (
+    cursor: ArchiveCursor | null,
+    options: {
+      fromCapturedAt?: number | undefined;
+      toCapturedAt?: number | undefined;
+      quietOnly?: boolean | undefined;
+      sourceKind?: string | undefined;
+    } = {},
+  ) =>
+    [...native.rows]
+      .filter((row) => options.quietOnly !== true || row.quiet)
+      .filter(
+        (row) => options.fromCapturedAt === undefined || row.capturedAt >= options.fromCapturedAt,
+      )
+      .filter((row) => options.toCapturedAt === undefined || row.capturedAt < options.toCapturedAt)
+      .filter((row) => options.sourceKind === undefined || row.sourceKind === options.sourceKind)
+      .sort(compareDesc)
+      .filter((row) => cursor === null || beforeCursor(row, cursor));
+  const cursorFor = (row: ArchiveReadItem): ArchiveCursor => ({
+    beforeCapturedAt: row.capturedAt,
+    beforeProfileId: row.profileId,
+    beforeId: row.id,
+  });
+  const metadataFor = (row: ArchiveReadItem): ArchiveInboxMetadataItem => ({
+    id: row.id,
+    profileId: row.profileId,
+    sourceKind: row.sourceKind,
+    capturedAt: row.capturedAt,
+    status: row.status,
+    quiet: row.quiet,
+  });
   native.getArchivePage.mockImplementation(
     (
       cursor: ArchiveCursor | null,
@@ -161,21 +207,74 @@ beforeEach(() => {
       dateBounds?: { fromCapturedAt?: number; toCapturedAt?: number },
       quietOnly?: boolean,
     ) => {
-      const sorted = [...native.rows]
-        .filter((row) => quietOnly !== true || row.quiet)
-        .filter(
-          (row) =>
-            dateBounds?.fromCapturedAt === undefined || row.capturedAt >= dateBounds.fromCapturedAt,
-        )
-        .filter(
-          (row) =>
-            dateBounds?.toCapturedAt === undefined || row.capturedAt < dateBounds.toCapturedAt,
-        )
-        .sort(compareDesc);
-      const eligible = cursor === null ? sorted : sorted.filter((row) => beforeCursor(row, cursor));
+      const eligible = sortedRows(cursor, { ...dateBounds, quietOnly });
       return Promise.resolve({ items: eligible.slice(0, limit), hasMore: eligible.length > limit });
     },
   );
+  native.getArchiveInboxMetadataPage.mockImplementation(
+    (
+      cursor: ArchiveCursor | null,
+      limit: number,
+      options?: {
+        fromCapturedAt?: number;
+        toCapturedAt?: number;
+        quietOnly?: boolean;
+        sourceKind?: string;
+      },
+    ) => {
+      const eligible = sortedRows(cursor, options ?? {});
+      const items = eligible.slice(0, limit).map(metadataFor);
+      const last = eligible[limit - 1];
+      return Promise.resolve({
+        items,
+        hasMore: eligible.length > limit,
+        nextCursor: eligible.length > limit && last !== undefined ? cursorFor(last) : null,
+      });
+    },
+  );
+  native.getArchiveItems.mockImplementation((entries: Array<{ id: string; profileId: string }>) =>
+    Promise.resolve(
+      entries.flatMap((entry) => {
+        const row = native.rows.find(
+          (candidate) => candidate.id === entry.id && candidate.profileId === entry.profileId,
+        );
+        return row === undefined ? [] : [row];
+      }),
+    ),
+  );
+  native.getArchiveItem.mockImplementation((profileId: string, id: string) =>
+    Promise.resolve(
+      native.rows.find((row) => row.profileId === profileId && row.id === id) ?? null,
+    ),
+  );
+  native.getArchiveEnvelopes.mockImplementation(
+    (entries: Array<{ id: string; profileId: string }>): Promise<ArchiveEnvelopeItem[]> =>
+      Promise.resolve(
+        entries.flatMap((entry) => {
+          const row = native.rows.find(
+            (candidate) => candidate.profileId === entry.profileId && candidate.id === entry.id,
+          );
+          if (row === undefined) return [];
+          return [
+            {
+              id: row.id,
+              profileId: row.profileId,
+              sourceKind: row.sourceKind,
+              capturedAt: row.capturedAt,
+              status: row.status,
+              envelopeJson: JSON.stringify({
+                source: {
+                  kind: row.sourceKind,
+                  applicationId: row.applicationId ?? null,
+                },
+              }),
+            },
+          ];
+        }),
+      ),
+  );
+  native.getArchiveVisibleCount.mockImplementation(() => Promise.resolve(native.rows.length));
+  native.getArchiveHiddenSummaryKeys.mockImplementation(() => Promise.resolve([]));
   demo.enabled.mockReturnValue(false);
 });
 
@@ -281,7 +380,7 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     const base = Date.parse("2026-09-01T00:00:00Z");
     const oldId = "20000000-0000-4000-8000-000000000201";
     const oldEnvelope = archiveEnvelope(oldId);
-    native.rows = [item(oldId, base, { applicationId: "com.example.match" })];
+    native.rows = [item(oldId, base)];
     for (let index = 1; index < 260; index += 1) {
       native.rows.push(
         item(`newer-${String(index).padStart(3, "0")}`, base + index * 60_000, {
@@ -318,7 +417,7 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
 
       const page = await listArchiveInbox({
         filter: {
-          applicationId: "com.example.match",
+          applicationId: "com.example.syntheticbank",
           categoryId: "cat-match",
           fromCapturedAt: base,
           reason: "has-date",
@@ -397,8 +496,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(first.items).toEqual([]);
       expect(first.hasMore).toBe(true);
       expect(first.nextCursor).not.toBeNull();
-      expect(native.getArchivePage).toHaveBeenCalledTimes(1);
-      expect(native.getArchivePage.mock.calls[0]?.[1]).toBe(ARCHIVE_INBOX_SCAN_LIMIT);
+      expect(native.getArchiveInboxMetadataPage).toHaveBeenCalledTimes(1);
+      expect(native.getArchiveInboxMetadataPage.mock.calls[0]?.[1]).toBe(ARCHIVE_INBOX_SCAN_LIMIT);
 
       let cursor = first.nextCursor;
       let found: string[] = [];
@@ -415,7 +514,7 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       }
       expect(found).toEqual(["old-match"]);
       expect(calls).toBe(1);
-      expect(native.getArchivePage).toHaveBeenCalledTimes(2);
+      expect(native.getArchiveInboxMetadataPage).toHaveBeenCalledTimes(2);
     } finally {
       close();
     }
@@ -569,6 +668,285 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(native.getArchivePage).not.toHaveBeenCalled();
     } finally {
       demo.enabled.mockReturnValue(false);
+    }
+  });
+
+  it("reads one archived message by profile and id and removes or restores it without an account", async () => {
+    const base = Date.parse("2026-09-27T10:00:00Z");
+    const id = "20000000-0000-4000-8000-000000000501";
+    native.rows = [
+      item(id, base, { profileId: TENANT }),
+      item(id, base, { profileId: OTHER_TENANT, applicationId: "com.example.other" }),
+    ];
+    const { close } = localStore();
+    try {
+      const read = await getArchiveInboxItem(OTHER_TENANT, id);
+      expect(read?.profileId).toBe(OTHER_TENANT);
+      expect(read?.id).toBe(id);
+      expect(read?.applicationId).toBe("com.example.other");
+      expect(await getArchiveInboxItem(TENANT, "missing")).toBeNull();
+      expect(native.getArchiveItem).toHaveBeenCalledWith(OTHER_TENANT, id);
+
+      await removeArchiveInboxItem(OTHER_TENANT, id);
+      const visible = await listArchiveInbox({ limit: 10 });
+      expect(visible.items.map((row) => row.profileId)).toEqual([TENANT]);
+      const hidden = await listArchiveInbox({ limit: 10, visibility: "hidden" });
+      expect(hidden.items.map((row) => row.profileId)).toEqual([OTHER_TENANT]);
+      expect(hidden.items[0]?.hidden).toBe(true);
+
+      await restoreArchiveInboxItem(OTHER_TENANT, id);
+      const restored = await listArchiveInbox({ limit: 10 });
+      expect(restored.items).toHaveLength(2);
+      expect((await getArchiveInboxItem(OTHER_TENANT, id))?.hidden).toBe(false);
+    } finally {
+      close();
+    }
+  });
+
+  it("removes an archive row that has no derived record yet and puts it back", async () => {
+    native.rows = [item("unprocessed-row", Date.parse("2026-09-27T10:00:00Z"))];
+    const { close } = localStore();
+    try {
+      await removeArchiveInboxItem(TENANT, "unprocessed-row");
+      expect((await listArchiveInbox({ limit: 10 })).items).toEqual([]);
+      const hidden = await listArchiveInbox({ limit: 10, visibility: "hidden" });
+      expect(hidden.items.map((row) => row.id)).toEqual(["unprocessed-row"]);
+      expect(hidden.items[0]?.hidden).toBe(true);
+      await restoreArchiveInboxItem(TENANT, "unprocessed-row");
+      expect((await listArchiveInbox({ limit: 10 })).items.map((row) => row.id)).toEqual([
+        "unprocessed-row",
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("restores a legacy event-level hidden row along with the local hide record", async () => {
+    const base = Date.parse("2026-09-27T10:00:00Z");
+    const id = "20000000-0000-4000-8000-000000000505";
+    const envelope = archiveEnvelope(id);
+    native.rows = [item(id, base)];
+    const { close, database } = localStore();
+    try {
+      await persistDerivedCapture(
+        database,
+        TENANT,
+        envelope,
+        derivationFor(envelope),
+        new Date(base).toISOString(),
+      );
+      const event = await database.getFirstAsync<{ id: string }>(
+        "SELECT id FROM relay_events WHERE tenant_id = ? AND source_item_id = ?",
+        [TENANT, id],
+      );
+      expect(event?.id).toBeDefined();
+      await database.runAsync(
+        `INSERT INTO hidden_inbox_events (tenant_id, event_id, hidden_at, profile_id)
+         VALUES (?, ?, ?, ?)`,
+        [TENANT, event?.id ?? "", new Date(base).toISOString(), TENANT],
+      );
+      const hidden = await listArchiveInbox({ limit: 10, visibility: "hidden" });
+      expect(hidden.items.map((row) => row.id)).toEqual([id]);
+      expect((await listArchiveInbox({ limit: 10 })).items).toEqual([]);
+
+      await restoreArchiveInboxItem(TENANT, id);
+      expect((await listArchiveInbox({ limit: 10 })).items.map((row) => row.id)).toEqual([id]);
+      expect((await listArchiveInbox({ limit: 10, visibility: "hidden" })).items).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it("sends derived-only placeholders once and skips them on the next launch", async () => {
+    const id = "20000000-0000-4000-8000-000000000601";
+    const envelope = archiveEnvelope(id);
+    const { close, database } = localStore();
+    try {
+      await persistDerivedCapture(
+        database,
+        TENANT,
+        envelope,
+        derivationFor(envelope),
+        "2026-09-27T10:00:01.000Z",
+      );
+      await listArchiveInbox({ limit: 10 });
+      expect(native.recordDerivedOnlyArchiveEntries).toHaveBeenCalledTimes(1);
+      const marker = await database.getFirstAsync<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM archive_placeholder_sync",
+        [],
+      );
+      expect(marker?.count).toBe(1);
+
+      // A new launch hands out a fresh store handle but keeps the same database file.
+      store.open.mockResolvedValue({ ...database });
+      await listArchiveInbox({ limit: 10 });
+      expect(native.recordDerivedOnlyArchiveEntries).toHaveBeenCalledTimes(1);
+    } finally {
+      close();
+    }
+  });
+
+  it("narrows app and category filters from the local store before decrypting, keeping unprocessed rows", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    const matchId = "20000000-0000-4000-8000-000000000701";
+    const otherId = "20000000-0000-4000-8000-000000000702";
+    const unprocessedId = "20000000-0000-4000-8000-000000000703";
+    const unfiledProcessedId = "20000000-0000-4000-8000-000000000704";
+    const matchEnvelope = {
+      ...archiveEnvelope(matchId),
+      source: { ...archiveEnvelope(matchId).source, applicationId: "com.example.match" },
+    };
+    const otherEnvelope = {
+      ...archiveEnvelope(otherId),
+      source: { ...archiveEnvelope(otherId).source, applicationId: "com.example.other" },
+    };
+    const unfiledEnvelope = {
+      ...archiveEnvelope(unfiledProcessedId),
+      source: { ...archiveEnvelope(unfiledProcessedId).source, applicationId: "com.example.other" },
+    };
+    native.rows = [
+      item(otherId, base + 4_000, { applicationId: "com.example.other" }),
+      item(unprocessedId, base + 3_000, { applicationId: "com.example.match" }),
+      item(matchId, base + 2_000, { applicationId: "com.example.match" }),
+      item(unfiledProcessedId, base + 1_000, { applicationId: "com.example.other" }),
+    ];
+    const { close, database } = localStore();
+    try {
+      for (const envelope of [matchEnvelope, otherEnvelope, unfiledEnvelope]) {
+        await persistDerivedCapture(
+          database,
+          TENANT,
+          envelope,
+          derivationFor(envelope),
+          new Date(base).toISOString(),
+        );
+      }
+      await database.runAsync(
+        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
+         VALUES (?, 'cat-match', 'match', 'Matched', 0, 0)`,
+        [TENANT],
+      );
+      await database.runAsync(
+        `INSERT INTO classifications
+           (tenant_id, id, source_item_id, category_id, method, origin, created_at)
+         VALUES (?, 'class-match', ?, 'cat-match', 'deterministic', 'device', ?)`,
+        [TENANT, matchId, new Date(base).toISOString()],
+      );
+
+      const byApp = await listArchiveInbox({
+        filter: { applicationId: "com.example.match" },
+        limit: 10,
+      });
+      expect(byApp.items.map((row) => row.id)).toEqual([unprocessedId, matchId]);
+      const appDecrypted = native.getArchiveItems.mock.calls.flatMap(
+        (call: Array<Array<{ id: string }>>) => call[0] ?? [],
+      );
+      expect(appDecrypted.map((entry: { id: string }) => entry.id).sort()).toEqual(
+        [matchId, unprocessedId].sort(),
+      );
+      expect(appDecrypted.some((entry: { id: string }) => entry.id === otherId)).toBe(false);
+      expect(appDecrypted.some((entry: { id: string }) => entry.id === unfiledProcessedId)).toBe(
+        false,
+      );
+
+      native.getArchiveItems.mockClear();
+      const byCategory = await listArchiveInbox({
+        filter: { categoryId: "cat-match" },
+        limit: 10,
+      });
+      expect(byCategory.items.map((row) => row.id)).toEqual([matchId]);
+      expect(
+        native.getArchiveItems.mock.calls
+          .flatMap((call: Array<Array<{ id: string }>>) => call[0] ?? [])
+          .map((entry: { id: string }) => entry.id),
+      ).toEqual([matchId]);
+
+      native.getArchiveItems.mockClear();
+      const unfiled = await listArchiveInbox({
+        filter: { categoryId: "unfiled" },
+        limit: 10,
+      });
+      expect(unfiled.items.map((row) => row.id)).toEqual([
+        otherId,
+        unprocessedId,
+        unfiledProcessedId,
+      ]);
+      expect(unfiled.items.every((row) => row.category === null)).toBe(true);
+    } finally {
+      close();
+    }
+  });
+
+  it("counts exact category totals and lists every app across the whole archive", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    const bankOne = "20000000-0000-4000-8000-000000000801";
+    const bankTwo = "20000000-0000-4000-8000-000000000802";
+    const chatId = "20000000-0000-4000-8000-000000000803";
+    const newsId = "20000000-0000-4000-8000-000000000804";
+    const hiddenId = "20000000-0000-4000-8000-000000000805";
+    const bankOneEnvelope = archiveEnvelope(bankOne);
+    const bankTwoEnvelope = archiveEnvelope(bankTwo);
+    const chatEnvelope = {
+      ...archiveEnvelope(chatId),
+      source: { ...archiveEnvelope(chatId).source, applicationId: "com.example.chat" },
+    };
+    const hiddenEnvelope = archiveEnvelope(hiddenId);
+    native.rows = [
+      item(hiddenId, base + 5_000),
+      item(newsId, base + 4_000, {
+        profileId: OTHER_TENANT,
+        applicationId: "com.example.news",
+      }),
+      item(chatId, base + 3_000, { applicationId: "com.example.chat" }),
+      item(bankTwo, base + 2_000),
+      item(bankOne, base + 1_000),
+    ];
+    const { close, database } = localStore();
+    try {
+      for (const envelope of [bankOneEnvelope, bankTwoEnvelope, chatEnvelope, hiddenEnvelope]) {
+        await persistDerivedCapture(
+          database,
+          TENANT,
+          envelope,
+          derivationFor(envelope),
+          new Date(base).toISOString(),
+        );
+      }
+      await database.runAsync(
+        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
+         VALUES (?, 'cat-bills', 'bills', 'Bills', 0, 0), (?, 'cat-empty', 'empty', 'Empty', 0, 0)`,
+        [TENANT, TENANT],
+      );
+      for (const [index, sourceId] of [bankOne, bankTwo, hiddenId].entries()) {
+        await database.runAsync(
+          `INSERT INTO classifications
+             (tenant_id, id, source_item_id, category_id, method, origin, created_at)
+           VALUES (?, ?, ?, 'cat-bills', 'deterministic', 'device', ?)`,
+          [TENANT, `class-bills-${String(index)}`, sourceId, new Date(base).toISOString()],
+        );
+      }
+      await removeArchiveInboxItem(TENANT, hiddenId);
+
+      const totals = await listArchiveTotals();
+      const bills = totals.categories.find((category) => category.id === "cat-bills");
+      const empty = totals.categories.find((category) => category.id === "cat-empty");
+      expect(bills?.count).toBe(2);
+      expect(empty?.count).toBe(0);
+      expect(totals.unfiledCount).toBe(2);
+      expect(
+        Object.fromEntries(
+          totals.apps.map((app) => [`${app.sourceKind}:${app.applicationId ?? ""}`, app.count]),
+        ),
+      ).toEqual({
+        "notification:com.example.syntheticbank": 2,
+        "notification:com.example.chat": 1,
+        "notification:com.example.news": 1,
+      });
+      expect(native.getArchiveEnvelopes).toHaveBeenCalledWith([
+        { id: newsId, profileId: OTHER_TENANT },
+      ]);
+    } finally {
+      close();
     }
   });
 });

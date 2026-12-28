@@ -126,6 +126,16 @@ export type ArchiveMetadataPage = {
   hasMore: boolean;
 };
 
+/** One inbox metadata row, read without blobs or decryption, with recorded quiet state. */
+export type ArchiveInboxMetadataItem = {
+  id: string;
+  profileId: string;
+  sourceKind: string;
+  capturedAt: number;
+  status: ArchiveReadStatus;
+  quiet: boolean;
+};
+
 /** One archive row whose envelope should be decrypted for the derivation pass. */
 export type ArchiveEnvelopeRequest = {
   id: string;
@@ -249,6 +259,25 @@ type RelayDeviceIngressNativeModule = {
   getArchiveEnvelopes(entries: ArchiveEnvelopeRequest[]): Promise<ArchiveEnvelopeItem[]>;
   /** Adds archive placeholders for derived-only local rows without overwriting captures. */
   recordDerivedOnlyArchiveEntries(entries: DerivedArchivePlaceholder[]): Promise<void>;
+  /** Reads one archive row by profile and id without an account or prepared tenant. */
+  getArchiveItem(profileId: string, id: string): Promise<ArchiveReadItem | null>;
+  /** Decrypts only the chosen archive rows for a filtered inbox page. */
+  getArchiveItems(entries: ArchiveEnvelopeRequest[]): Promise<ArchiveReadItem[]>;
+  /** One inbox metadata page without decrypting, narrowed by date, quiet and source kind in SQL. */
+  getArchiveInboxMetadataPage(
+    beforeCapturedAt: number | null,
+    beforeProfileId: string | null,
+    beforeId: string | null,
+    limit: number,
+    fromCapturedAt: number | null,
+    toCapturedAt: number | null,
+    quietOnly: boolean,
+    sourceKind: string | null,
+  ): Promise<{ items: ArchiveInboxMetadataItem[]; hasMore: boolean }>;
+  /** Count of listable archive rows across every profile, for exact unfiled totals. */
+  getArchiveVisibleCount(): Promise<number>;
+  /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
+  getArchiveHiddenSummaryKeys(): Promise<ArchiveEnvelopeRequest[]>;
   getStorageStatus(): Promise<DeviceStorageStatus>;
   getApplicationIcons(packageNames: string[]): Promise<Record<string, string>>;
   getDefaultSmsPackageName(): Promise<string | null>;
