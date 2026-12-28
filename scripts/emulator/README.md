@@ -59,10 +59,11 @@ what enables its synthetic local capture tenant without an account. It loads Jav
 on port 8088, so `run.sh` starts Metro and sets up `adb reverse`. `--offline` enables airplane mode
 after the bundle is loaded, before the fixture notifications are posted.
 
-Build tooling (`build-app.sh`) works only in an x86_64 ABI and uses a Gradle home under
-`~/.bloks/relay-emulator/gradle-home`. The NDK and Gradle task caches are downloaded on the first
-build; `install.sh` does not need them. The cached APK can be tested after those rebuild caches are
-removed.
+Build tooling (`build-app.sh`) works only in an x86_64 ABI. Its Gradle home and pnpm store are
+shared with the other Relay test setups under `~/.bloks/shared-caches` (`gradle`, `pnpm-store`),
+overridable with `GRADLE_USER_HOME` and `RELAY_PNPM_STORE_DIR`. The NDK and Gradle task caches are
+downloaded on the first build; `install.sh` does not need them. The cached APK can be tested after
+those rebuild caches are removed.
 
 ## What a run leaves behind
 
