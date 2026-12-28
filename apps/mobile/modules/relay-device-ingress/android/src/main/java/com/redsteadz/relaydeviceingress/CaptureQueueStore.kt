@@ -8,28 +8,35 @@ import android.database.sqlite.SQLiteOpenHelper
 internal const val CAPTURE_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
 
 /**
- * How long the device keeps its own copy of what a capture said.
+ * Legacy capture_content bound constants, kept while old tables are migrated.
  *
- * The server retains derived facts until the tenant deletes them but destroys the encrypted original
- * after seven days, so an item that still exists server-side would otherwise become unreadable. This
- * copy never leaves the device and stays under the same per-tenant Keystore key as the queue, so it
- * is bounded by storage rather than by the server's retention deadline.
+ * The permanent archive in capture_archive is the source of truth for message text. These limits
+ * only describe the old copy and the tests that still check them.
  */
 internal const val CAPTURE_CONTENT_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
 internal const val CAPTURE_CONTENT_MAX_ITEMS = 2000
 internal const val CAPTURE_CONTENT_MAX_BYTES = 4 * 1024 * 1024
 internal const val CAPTURE_MAX_BYTES = 2 * 1024 * 1024
-internal const val CAPTURE_MAX_ITEMS = 500
 
 /**
- * How much of its own silencing history the device keeps.
+ * The permanent archive states a row can be read in.
  *
- * The dry-run review in #38 is done against this, so it has to outlive the observation window with
- * room to spare. It is bounded by count and age like every other device-local store, oldest dropped
- * first, so a long-running tenant degrades by forgetting old decisions rather than by refusing to
- * record new ones.
+ * COMPLETE: both the upload envelope and the retained content decrypted.
+ * INCOMPLETE: one of them is missing (legacy queue-only or content-only row).
+ * DERIVED_ONLY: a derived local row with no original text left to read.
+ * UNREADABLE: the row is present but decryption or parsing failed; it is never deleted.
  */
-internal const val SILENCE_OUTCOME_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
+internal const val ARCHIVE_COMPLETE = "complete"
+internal const val ARCHIVE_INCOMPLETE = "incomplete"
+internal const val ARCHIVE_DERIVED_ONLY = "derived-only"
+internal const val ARCHIVE_UNREADABLE = "unreadable"
+
+/**
+ * How many quiet decisions one review read returns.
+ *
+ * The permanent history in silence_outcome_history is never expired or trimmed; this is only the
+ * page size the review reader bounds itself to.
+ */
 internal const val SILENCE_OUTCOME_MAX_ITEMS = 1000
 
 /**
@@ -47,8 +54,19 @@ internal const val PENDING_SILENCE_DECISION = "awaiting-model"
 internal const val SILENCE_OUTCOME_MAX_PENDING = 96
 
 internal class CaptureQueueStore(context: Context) :
-  SQLiteOpenHelper(context, "relay-capture.db", null, 4) {
+  SQLiteOpenHelper(context, "relay-capture.db", null, 5) {
   private val crypto = CaptureQueueCrypto()
+
+  /**
+   * Opens the database and applies any pending migration, including the permanent archive copy.
+   *
+   * Called explicitly during capture preparation so a launch always finishes the one-time copy
+   * before capture or quieting can run, and an ENOSPC failure is reported instead of surfacing only
+   * on the first capture.
+   */
+  fun ensureMigrated() {
+    writableDatabase
+  }
 
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL("""
@@ -69,6 +87,58 @@ internal class CaptureQueueStore(context: Context) :
     db.execSQL("CREATE INDEX capture_ready ON capture_queue(tenant_id, state, captured_at)")
     createContentTable(db)
     createSilenceOutcomeTable(db)
+    createArchiveTables(db)
+  }
+
+  /**
+   * The permanent archive of every captured message.
+   *
+   * It holds the same encrypted envelope and retained content as the upload queue and legacy
+   * capture_content, but under its own primary key and with no expires_at, no count cap and no
+   * delete path. Encryption stays under the tenant's Keystore key, so the archive is unreadable
+   * without the device. Both blobs are nullable because a legacy row can have lost one of them
+   * (queue-only or content-only) and is kept marked incomplete rather than dropped.
+   */
+  private fun createArchiveTables(db: SQLiteDatabase) {
+    db.execSQL("""
+      CREATE TABLE IF NOT EXISTS capture_archive (
+        tenant_id TEXT NOT NULL,
+        envelope_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('notification','sms','unknown')),
+        captured_at INTEGER NOT NULL,
+        byte_count INTEGER NOT NULL DEFAULT 0,
+        envelope_nonce BLOB,
+        envelope_ciphertext BLOB,
+        content_nonce BLOB,
+        content_ciphertext BLOB,
+        completeness TEXT NOT NULL DEFAULT 'complete'
+          CHECK(completeness IN ('complete','incomplete','derived-only')),
+        PRIMARY KEY (tenant_id, envelope_id)
+      )
+    """.trimIndent())
+    db.execSQL(
+      "CREATE INDEX IF NOT EXISTS capture_archive_recent " +
+        "ON capture_archive(tenant_id, captured_at DESC, envelope_id DESC)"
+    )
+    db.execSQL(
+      "CREATE INDEX IF NOT EXISTS capture_archive_captured " +
+        "ON capture_archive(captured_at DESC, envelope_id DESC)"
+    )
+    db.execSQL("""
+      CREATE TABLE IF NOT EXISTS silence_outcome_history (
+        tenant_id TEXT NOT NULL,
+        envelope_id TEXT NOT NULL,
+        application_id TEXT NOT NULL,
+        filter_rule_id TEXT,
+        decision TEXT NOT NULL,
+        decided_at INTEGER NOT NULL,
+        PRIMARY KEY (tenant_id, envelope_id)
+      )
+    """.trimIndent())
+    db.execSQL(
+      "CREATE INDEX IF NOT EXISTS silence_outcome_history_recent " +
+        "ON silence_outcome_history(tenant_id, decided_at DESC)"
+    )
   }
 
   /**
@@ -124,14 +194,90 @@ internal class CaptureQueueStore(context: Context) :
     }
     if (oldVersion < 3) createContentTable(db)
     if (oldVersion < 4) createSilenceOutcomeTable(db)
+    if (oldVersion < 5) {
+      createArchiveTables(db)
+      migrateLegacyRows(db)
+    }
   }
 
   /**
-   * Records one decision about one notification.
+   * Copies every old queue, content and quiet-outcome row into the permanent tables.
+   *
+   * SQL only and inside SQLiteOpenHelper's upgrade transaction: no Keystore call, because a row
+   * whose key has gone missing must still be copied as ciphertext and marked unreadable on read
+   * rather than deleted. INSERT OR IGNORE and the left joins make a re-run after a failed or
+   * interrupted upgrade idempotent. Old rows are never touched here.
+   */
+  private fun migrateLegacyRows(db: SQLiteDatabase) {
+    db.execSQL("""
+      INSERT OR IGNORE INTO capture_archive
+        (tenant_id, envelope_id, source_kind, captured_at, byte_count,
+         envelope_nonce, envelope_ciphertext, content_nonce, content_ciphertext, completeness)
+      SELECT q.tenant_id, q.envelope_id, q.source_kind, q.captured_at, q.byte_count,
+             q.nonce, q.ciphertext, c.nonce, c.ciphertext,
+             CASE WHEN c.envelope_id IS NULL THEN '$ARCHIVE_INCOMPLETE' ELSE '$ARCHIVE_COMPLETE' END
+      FROM capture_queue q
+      LEFT JOIN capture_content c
+        ON c.tenant_id = q.tenant_id AND c.envelope_id = q.envelope_id
+    """.trimIndent())
+    db.execSQL("""
+      INSERT OR IGNORE INTO capture_archive
+        (tenant_id, envelope_id, source_kind, captured_at, byte_count,
+         envelope_nonce, envelope_ciphertext, content_nonce, content_ciphertext, completeness)
+      SELECT c.tenant_id, c.envelope_id, 'unknown', c.captured_at, c.byte_count,
+             NULL, NULL, c.nonce, c.ciphertext, '$ARCHIVE_INCOMPLETE'
+      FROM capture_content c
+    """.trimIndent())
+    // If a content row arrived after its queue row had already been archived, fill only the empty
+    // content columns and leave every existing blob untouched.
+    db.execSQL("""
+      UPDATE capture_archive
+      SET content_nonce = (
+            SELECT c.nonce FROM capture_content c
+             WHERE c.tenant_id = capture_archive.tenant_id
+               AND c.envelope_id = capture_archive.envelope_id
+          ),
+          content_ciphertext = (
+            SELECT c.ciphertext FROM capture_content c
+             WHERE c.tenant_id = capture_archive.tenant_id
+               AND c.envelope_id = capture_archive.envelope_id
+          ),
+          byte_count = MAX(
+            byte_count,
+            COALESCE((
+              SELECT c.byte_count FROM capture_content c
+               WHERE c.tenant_id = capture_archive.tenant_id
+                 AND c.envelope_id = capture_archive.envelope_id
+            ), 0)
+          ),
+          completeness = CASE
+            WHEN envelope_ciphertext IS NOT NULL THEN '$ARCHIVE_COMPLETE'
+            ELSE '$ARCHIVE_INCOMPLETE'
+          END
+      WHERE content_ciphertext IS NULL
+        AND EXISTS (
+          SELECT 1 FROM capture_content c
+           WHERE c.tenant_id = capture_archive.tenant_id
+             AND c.envelope_id = capture_archive.envelope_id
+        )
+    """.trimIndent())
+    db.execSQL("""
+      INSERT OR IGNORE INTO silence_outcome_history
+        (tenant_id, envelope_id, application_id, filter_rule_id, decision, decided_at)
+      SELECT tenant_id, envelope_id, application_id, filter_rule_id, decision, decided_at
+      FROM silence_outcome
+    """.trimIndent())
+  }
+
+  /**
+   * Records one decision about one notification in the permanent quiet history.
    *
    * Written before the notification is acted on, never after. Once a notification is cancelled this
    * row is the only remaining evidence that anything happened to it, so a crash between the two must
    * leave a record of an act that did not happen rather than an act with no record.
+   *
+   * Nothing trims or expires this table. It is the permanent audit of every quiet decision, whether
+   * or not the capture that produced it still exists in the upload queue.
    */
   fun recordSilenceOutcome(
     tenantId: String,
@@ -143,18 +289,15 @@ internal class CaptureQueueStore(context: Context) :
   ) {
     writableDatabase.beginTransaction()
     try {
-      expireSilenceOutcomes(writableDatabase, decidedAt)
-      trimSilenceOutcomes(writableDatabase, tenantId)
       val values = ContentValues().apply {
         put("tenant_id", tenantId); put("envelope_id", envelopeId)
         put("application_id", applicationId)
         put("filter_rule_id", filterRuleId)
         put("decision", decision)
         put("decided_at", decidedAt)
-        put("expires_at", decidedAt + SILENCE_OUTCOME_MAX_AGE_MS)
       }
       writableDatabase.insertWithOnConflict(
-        "silence_outcome", null, values, SQLiteDatabase.CONFLICT_REPLACE
+        "silence_outcome_history", null, values, SQLiteDatabase.CONFLICT_REPLACE
       )
       writableDatabase.setTransactionSuccessful()
     } finally {
@@ -164,11 +307,10 @@ internal class CaptureQueueStore(context: Context) :
 
   /** The decisions a person reviews, newest first. */
   fun silenceOutcomes(tenantId: String, limit: Int): List<Map<String, Any>> {
-    expireSilenceOutcomes(writableDatabase, System.currentTimeMillis())
     val bounded = limit.coerceIn(1, SILENCE_OUTCOME_MAX_ITEMS)
     val result = mutableListOf<Map<String, Any>>()
     readableDatabase.query(
-      "silence_outcome",
+      "silence_outcome_history",
       arrayOf("envelope_id", "application_id", "filter_rule_id", "decision", "decided_at"),
       "tenant_id=?", arrayOf(tenantId), null, null, "decided_at DESC", bounded.toString()
     ).use { cursor ->
@@ -200,11 +342,10 @@ internal class CaptureQueueStore(context: Context) :
    * final. Every other row is history.
    */
   fun pendingSilenceOutcomes(tenantId: String, limit: Int): List<Map<String, Any>> {
-    expireSilenceOutcomes(writableDatabase, System.currentTimeMillis())
     val bounded = limit.coerceIn(1, SILENCE_OUTCOME_MAX_PENDING)
     val result = mutableListOf<Map<String, Any>>()
     readableDatabase.query(
-      "silence_outcome",
+      "silence_outcome_history",
       arrayOf("envelope_id", "application_id", "filter_rule_id", "decided_at"),
       "tenant_id=? AND decision=?",
       arrayOf(tenantId, PENDING_SILENCE_DECISION),
@@ -237,7 +378,7 @@ internal class CaptureQueueStore(context: Context) :
    */
   fun pendingSilenceOutcome(tenantId: String, envelopeId: String): Map<String, Any>? =
     readableDatabase.query(
-      "silence_outcome",
+      "silence_outcome_history",
       arrayOf("application_id", "filter_rule_id"),
       "tenant_id=? AND envelope_id=? AND decision=?",
       arrayOf(tenantId, envelopeId, PENDING_SILENCE_DECISION),
@@ -259,120 +400,185 @@ internal class CaptureQueueStore(context: Context) :
    */
   fun silenceOutcomeCounts(tenantId: String, filterRuleId: String, since: Long): Map<String, Any> {
     val observed = readableDatabase.rawQuery(
-      "SELECT COUNT(*) FROM silence_outcome WHERE tenant_id=? AND decided_at>=?",
+      "SELECT COUNT(*) FROM silence_outcome_history WHERE tenant_id=? AND decided_at>=?",
       arrayOf(tenantId, since.toString())
     ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
     val matched = readableDatabase.rawQuery(
-      "SELECT COUNT(*) FROM silence_outcome WHERE tenant_id=? AND decided_at>=? AND filter_rule_id=?",
+      "SELECT COUNT(*) FROM silence_outcome_history WHERE tenant_id=? AND decided_at>=? AND filter_rule_id=?",
       arrayOf(tenantId, since.toString(), filterRuleId)
     ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
     return mapOf("observed" to observed, "matched" to matched)
   }
 
-  private fun expireSilenceOutcomes(db: SQLiteDatabase, now: Long) {
-    db.delete("silence_outcome", "expires_at<=?", arrayOf(now.toString()))
-  }
-
-  private fun trimSilenceOutcomes(db: SQLiteDatabase, tenantId: String) {
-    val count = db.rawQuery(
-      "SELECT COUNT(*) FROM silence_outcome WHERE tenant_id=?", arrayOf(tenantId)
-    ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
-    if (count < SILENCE_OUTCOME_MAX_ITEMS) return
-    db.delete(
-      "silence_outcome",
-      "rowid IN (SELECT rowid FROM silence_outcome WHERE tenant_id=? ORDER BY decided_at ASC LIMIT ?)",
-      arrayOf(tenantId, (count - SILENCE_OUTCOME_MAX_ITEMS + 1).toString())
-    )
-  }
-
   /**
-   * Keeps what a capture said, encrypted under the same per-tenant Keystore key as the queue.
+   * Writes one capture into the permanent archive before anything else touches it.
    *
-   * Stored separately from the queue so uploading and forgetting stay independent: acknowledging a
-   * capture removes it from the outbox without removing the tenant's ability to read it. Content is
-   * bounded before storage and oldest rows are dropped first once the cap is reached, so retention
-   * degrades by age rather than by refusing to record anything further.
+   * Both the upload envelope and the retained content are encrypted under the tenant's Keystore
+   * key and stored here with no expiry and no cap. An existing row is never overwritten or
+   * shortened; a later call can only fill a missing half (for example a content row for a migrated
+   * queue-only capture). A failure throws so the caller keeps the notification and never quiets it.
    */
-  fun retainContent(tenantId: String, envelopeId: String, capturedAt: Long, contentJson: String) {
-    val plaintext = contentJson.toByteArray(Charsets.UTF_8)
-    if (plaintext.size > CAPTURE_CONTENT_MAX_BYTES) return
-    val encrypted = crypto.encrypt(tenantId, envelopeId, plaintext)
-    val now = System.currentTimeMillis()
+  fun archiveCapture(
+    tenantId: String,
+    envelopeId: String,
+    sourceKind: String,
+    capturedAt: Long,
+    envelopeJson: String?,
+    contentJson: String?
+  ) {
+    require(sourceKind == "notification" || sourceKind == "sms" || sourceKind == "unknown") {
+      "capture_source_invalid"
+    }
+    require(envelopeJson != null || contentJson != null) { "capture_archive_empty" }
+    val envelopePlaintext = envelopeJson?.toByteArray(Charsets.UTF_8)
+    val contentPlaintext = contentJson?.toByteArray(Charsets.UTF_8)
+    val encryptedEnvelope = envelopePlaintext?.let { crypto.encrypt(tenantId, envelopeId, it) }
+    val encryptedContent = contentPlaintext?.let { crypto.encrypt(tenantId, envelopeId, it) }
+    val totalBytes = (envelopePlaintext?.size ?: 0) + (contentPlaintext?.size ?: 0)
+
     writableDatabase.beginTransaction()
     try {
-      expireContent(writableDatabase, now)
-      trimContent(writableDatabase, tenantId, plaintext.size)
-      val values = ContentValues().apply {
-        put("tenant_id", tenantId); put("envelope_id", envelopeId)
-        put("captured_at", capturedAt)
-        put("expires_at", minOf(capturedAt + CAPTURE_CONTENT_MAX_AGE_MS, now + CAPTURE_CONTENT_MAX_AGE_MS))
-        put("byte_count", plaintext.size)
-        put("nonce", encrypted.nonce); put("ciphertext", encrypted.ciphertext)
+      val existing = writableDatabase.query(
+        "capture_archive",
+        arrayOf("source_kind", "envelope_nonce", "content_nonce", "completeness"),
+        "tenant_id=? AND envelope_id=?",
+        arrayOf(tenantId, envelopeId),
+        null,
+        null,
+        null,
+        "1"
+      ).use { cursor ->
+        if (!cursor.moveToFirst()) null
+        else Triple(cursor.getString(0), !cursor.isNull(1), !cursor.isNull(2)) to cursor.getString(3)
       }
-      writableDatabase.insertWithOnConflict(
-        "capture_content", null, values, SQLiteDatabase.CONFLICT_REPLACE
-      )
+      if (existing == null) {
+        val values = ContentValues().apply {
+          put("tenant_id", tenantId)
+          put("envelope_id", envelopeId)
+          put("source_kind", sourceKind)
+          put("captured_at", capturedAt)
+          put("byte_count", totalBytes)
+          if (encryptedEnvelope != null) {
+            put("envelope_nonce", encryptedEnvelope.nonce)
+            put("envelope_ciphertext", encryptedEnvelope.ciphertext)
+          }
+          if (encryptedContent != null) {
+            put("content_nonce", encryptedContent.nonce)
+            put("content_ciphertext", encryptedContent.ciphertext)
+          }
+          put(
+            "completeness",
+            if (encryptedEnvelope != null && encryptedContent != null) ARCHIVE_COMPLETE
+            else ARCHIVE_INCOMPLETE
+          )
+        }
+        writableDatabase.insertWithOnConflict(
+          "capture_archive", null, values, SQLiteDatabase.CONFLICT_IGNORE
+        )
+      } else {
+        val (identity, _) = existing
+        val (oldKind, hasEnvelope, hasContent) = identity
+        val fillEnvelope = !hasEnvelope && encryptedEnvelope != null
+        val fillContent = !hasContent && encryptedContent != null
+        if (fillEnvelope || fillContent) {
+          val values = ContentValues().apply {
+            if (fillEnvelope) {
+              put("envelope_nonce", encryptedEnvelope!!.nonce)
+              put("envelope_ciphertext", encryptedEnvelope.ciphertext)
+            }
+            if (fillContent) {
+              put("content_nonce", encryptedContent!!.nonce)
+              put("content_ciphertext", encryptedContent.ciphertext)
+            }
+            if (oldKind == "unknown" && sourceKind != "unknown") put("source_kind", sourceKind)
+            if (totalBytes > 0) put("byte_count", totalBytes)
+            put(
+              "completeness",
+              if ((hasEnvelope || fillEnvelope) && (hasContent || fillContent)) ARCHIVE_COMPLETE
+              else ARCHIVE_INCOMPLETE
+            )
+          }
+          writableDatabase.update(
+            "capture_archive", values, "tenant_id=? AND envelope_id=?",
+            arrayOf(tenantId, envelopeId)
+          )
+        } else if (oldKind == "unknown" && sourceKind != "unknown") {
+          val values = ContentValues().apply { put("source_kind", sourceKind) }
+          writableDatabase.update(
+            "capture_archive", values, "tenant_id=? AND envelope_id=?",
+            arrayOf(tenantId, envelopeId)
+          )
+        }
+      }
       writableDatabase.setTransactionSuccessful()
     } finally {
       writableDatabase.endTransaction()
     }
   }
 
-  /** Reads retained content for the given envelopes. Unreadable rows are dropped, never guessed. */
+  /**
+   * Keeps what a capture said in the permanent archive.
+   *
+   * Kept as the content-only entry point for callers and tests that retain content separately from
+   * the queue. It always writes the archive; nothing is expired or trimmed.
+   */
+  fun retainContent(tenantId: String, envelopeId: String, capturedAt: Long, contentJson: String) {
+    archiveCapture(tenantId, envelopeId, "unknown", capturedAt, null, contentJson)
+  }
+
+  /**
+   * Reads archived content for the given envelopes.
+   *
+   * An unreadable row stays exactly where it is: a decrypt or parse failure is a state to report
+   * later, never a reason to delete the only copy of what was saved. The legacy capture_content
+   * table is consulted only when the archive row has no content blob at all.
+   */
   fun readContent(tenantId: String, envelopeIds: List<String>): Map<String, String> {
     if (envelopeIds.isEmpty()) return emptyMap()
-    expireContent(writableDatabase, System.currentTimeMillis())
-    val bounded = envelopeIds.take(CAPTURE_CONTENT_MAX_ITEMS)
+    val bounded = envelopeIds.distinct()
     val placeholders = bounded.joinToString(",") { "?" }
     val result = mutableMapOf<String, String>()
-    writableDatabase.query(
-      "capture_content", arrayOf("envelope_id", "nonce", "ciphertext"),
+    readableDatabase.query(
+      "capture_archive",
+      arrayOf("envelope_id", "content_nonce", "content_ciphertext"),
       "tenant_id=? AND envelope_id IN ($placeholders)",
       (listOf(tenantId) + bounded).toTypedArray(),
       null, null, null
     ).use { cursor ->
       while (cursor.moveToNext()) {
+        if (cursor.isNull(1) || cursor.isNull(2)) continue
         val id = cursor.getString(0)
         try {
-          val plaintext = crypto.decrypt(
+          result[id] = crypto.decrypt(
             tenantId, id, EncryptedCapture(cursor.getBlob(2), cursor.getBlob(1))
-          )
-          result[id] = plaintext.toString(Charsets.UTF_8)
+          ).toString(Charsets.UTF_8)
         } catch (_: Exception) {
-          writableDatabase.delete(
-            "capture_content", "tenant_id=? AND envelope_id=?", arrayOf(tenantId, id)
-          )
+          // Keep the row; readArchivePage reports it unreadable.
+        }
+      }
+    }
+    val missing = bounded.filter { it !in result }
+    if (missing.isEmpty()) return result
+    val legacyPlaceholders = missing.joinToString(",") { "?" }
+    readableDatabase.query(
+      "capture_content", arrayOf("envelope_id", "nonce", "ciphertext"),
+      "tenant_id=? AND envelope_id IN ($legacyPlaceholders)",
+      (listOf(tenantId) + missing).toTypedArray(),
+      null, null, null
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        val id = cursor.getString(0)
+        if (id in result) continue
+        try {
+          result[id] = crypto.decrypt(
+            tenantId, id, EncryptedCapture(cursor.getBlob(2), cursor.getBlob(1))
+          ).toString(Charsets.UTF_8)
+        } catch (_: Exception) {
+          // Keep the legacy row too; never delete on read failure.
         }
       }
     }
     return result
-  }
-
-  private fun expireContent(db: SQLiteDatabase, now: Long) {
-    db.delete("capture_content", "expires_at<=?", arrayOf(now.toString()))
-  }
-
-  private fun trimContent(db: SQLiteDatabase, tenantId: String, incoming: Int) {
-    val counts = db.rawQuery(
-      "SELECT COUNT(*), COALESCE(SUM(byte_count),0) FROM capture_content WHERE tenant_id=?",
-      arrayOf(tenantId)
-    ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) to cursor.getInt(1) }
-    var items = counts.first
-    var bytes = counts.second
-    while (items >= CAPTURE_CONTENT_MAX_ITEMS || bytes + incoming > CAPTURE_CONTENT_MAX_BYTES) {
-      val removed = db.delete(
-        "capture_content",
-        "rowid IN (SELECT rowid FROM capture_content WHERE tenant_id=? ORDER BY captured_at ASC LIMIT 32)",
-        arrayOf(tenantId)
-      )
-      if (removed == 0) return
-      val next = db.rawQuery(
-        "SELECT COUNT(*), COALESCE(SUM(byte_count),0) FROM capture_content WHERE tenant_id=?",
-        arrayOf(tenantId)
-      ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) to cursor.getInt(1) }
-      items = next.first
-      bytes = next.second
-    }
   }
 
   fun enqueue(
@@ -391,13 +597,6 @@ internal class CaptureQueueStore(context: Context) :
     writableDatabase.beginTransaction()
     try {
       expire(writableDatabase, now)
-      val count = writableDatabase.rawQuery(
-        "SELECT COUNT(*), COALESCE(SUM(byte_count),0) FROM capture_queue WHERE tenant_id=?",
-        arrayOf(tenantId)
-      ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) to cursor.getInt(1) }
-      require(count.first < CAPTURE_MAX_ITEMS && count.second + plaintext.size <= CAPTURE_MAX_BYTES) {
-        "capture_queue_limit"
-      }
       val values = ContentValues().apply {
         put("tenant_id", tenantId); put("envelope_id", envelopeId)
         put("source_kind", sourceKind)
@@ -428,11 +627,147 @@ internal class CaptureQueueStore(context: Context) :
   fun hasRecord(tenantId: String, envelopeId: String): Boolean =
     readableDatabase.rawQuery(
       """
-      SELECT EXISTS(SELECT 1 FROM capture_content WHERE tenant_id=? AND envelope_id=?)
+      SELECT EXISTS(SELECT 1 FROM capture_archive WHERE tenant_id=? AND envelope_id=?)
+          OR EXISTS(SELECT 1 FROM capture_content WHERE tenant_id=? AND envelope_id=?)
           OR EXISTS(SELECT 1 FROM capture_queue WHERE tenant_id=? AND envelope_id=?)
       """.trimIndent(),
-      arrayOf(tenantId, envelopeId, tenantId, envelopeId)
+      arrayOf(tenantId, envelopeId, tenantId, envelopeId, tenantId, envelopeId)
     ).use { cursor -> cursor.moveToFirst() && cursor.getInt(0) == 1 }
+
+  /** Whether this tenant's archive already holds a capture, including derived-only placeholders. */
+  fun hasArchived(tenantId: String, envelopeId: String): Boolean =
+    readableDatabase.rawQuery(
+      "SELECT EXISTS(SELECT 1 FROM capture_archive WHERE tenant_id=? AND envelope_id=?)",
+      arrayOf(tenantId, envelopeId)
+    ).use { cursor -> cursor.moveToFirst() && cursor.getInt(0) == 1 }
+
+  /** Number of rows in the permanent archive for one tenant, for tests and health checks. */
+  fun archiveCount(tenantId: String): Int = readableDatabase.rawQuery(
+    "SELECT COUNT(*) FROM capture_archive WHERE tenant_id=?",
+    arrayOf(tenantId)
+  ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+
+  /**
+   * Records a derived-only local row as an archive placeholder marked original text unavailable.
+   *
+   * Used when migration finds derived rows whose original capture never had retained text. The
+   * placeholder is never overwritten with guessed content and is listed as derived-only.
+   */
+  fun recordDerivedOnlyArchiveEntry(
+    tenantId: String,
+    envelopeId: String,
+    sourceKind: String,
+    capturedAt: Long
+  ) {
+    val values = ContentValues().apply {
+      put("tenant_id", tenantId)
+      put("envelope_id", envelopeId)
+      put("source_kind", if (sourceKind == "sms") "sms" else "notification")
+      put("captured_at", capturedAt)
+      put("byte_count", 0)
+      put("completeness", ARCHIVE_DERIVED_ONLY)
+    }
+    writableDatabase.insertWithOnConflict(
+      "capture_archive", null, values, SQLiteDatabase.CONFLICT_IGNORE
+    )
+  }
+
+  /**
+   * One page of the permanent archive, newest first, for the inbox.
+   *
+   * Keyset pagination by (captured_at, envelope_id) means no offset drift as new captures arrive and
+   * no 200-row ceiling. Every row is returned, including incomplete and unreadable ones: a row whose
+   * ciphertext cannot be decrypted is reported as unreadable and left in place, never skipped or
+   * deleted. Decrypted fields are read-only values returned to the app; nothing is logged.
+   */
+  fun archivePage(
+    tenantId: String,
+    beforeCapturedAt: Long?,
+    beforeId: String?,
+    limit: Int
+  ): Map<String, Any> {
+    val bounded = limit.coerceIn(1, 200)
+    val selection: String
+    val args: Array<String>
+    if (beforeCapturedAt == null || beforeId == null) {
+      selection = "tenant_id=?"
+      args = arrayOf(tenantId)
+    } else {
+      selection = "tenant_id=? AND (captured_at < ? OR (captured_at = ? AND envelope_id < ?))"
+      args = arrayOf(tenantId, beforeCapturedAt.toString(), beforeCapturedAt.toString(), beforeId)
+    }
+    val rows = mutableListOf<Map<String, Any>>()
+    var hasMore = false
+    readableDatabase.query(
+      "capture_archive",
+      arrayOf(
+        "envelope_id", "source_kind", "captured_at", "envelope_nonce", "envelope_ciphertext",
+        "content_nonce", "content_ciphertext", "completeness"
+      ),
+      selection,
+      args,
+      null,
+      null,
+      "captured_at DESC, envelope_id DESC",
+      (bounded + 1).toString()
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        if (rows.size >= bounded) {
+          hasMore = true
+          break
+        }
+        val id = cursor.getString(0)
+        val row = mutableMapOf<String, Any>(
+          "id" to id,
+          "sourceKind" to cursor.getString(1).orEmpty(),
+          "capturedAt" to cursor.getLong(2),
+        )
+        val storedCompleteness = cursor.getString(7) ?: ARCHIVE_INCOMPLETE
+        var unreadable = false
+        if (!cursor.isNull(3) && !cursor.isNull(4)) {
+          try {
+            val envelopeJson = crypto.decrypt(
+              tenantId, id, EncryptedCapture(cursor.getBlob(4), cursor.getBlob(3))
+            ).toString(Charsets.UTF_8)
+            val envelope = org.json.JSONObject(envelopeJson)
+            val source = envelope.optJSONObject("source")
+            source?.optString("applicationId")?.takeIf { it.isNotBlank() }?.let {
+              row["applicationId"] = it
+            }
+            envelope.optString("occurredAt").takeIf { it.isNotBlank() }?.let {
+              row["occurredAt"] = it
+            }
+            envelope.optString("sender").takeIf { it.isNotBlank() }?.let { row["sender"] = it }
+            envelope.optString("subject").takeIf { it.isNotBlank() }?.let { row["subject"] = it }
+            envelope.optString("body").takeIf { it.isNotBlank() }?.let { row["body"] = it }
+          } catch (_: Exception) {
+            unreadable = true
+          }
+        }
+        if (!cursor.isNull(5) && !cursor.isNull(6)) {
+          try {
+            val contentJson = crypto.decrypt(
+              tenantId, id, EncryptedCapture(cursor.getBlob(6), cursor.getBlob(5))
+            ).toString(Charsets.UTF_8)
+            val content = org.json.JSONObject(contentJson)
+            content.optString("sender").takeIf { it.isNotBlank() }?.let { row["sender"] = it }
+            content.optString("subject").takeIf { it.isNotBlank() }?.let { row["subject"] = it }
+            content.optString("body").takeIf { it.isNotBlank() }?.let { row["body"] = it }
+          } catch (_: Exception) {
+            unreadable = true
+          }
+        }
+        row["status"] = when {
+          storedCompleteness == ARCHIVE_DERIVED_ONLY -> ARCHIVE_DERIVED_ONLY
+          unreadable -> ARCHIVE_UNREADABLE
+          storedCompleteness == ARCHIVE_COMPLETE -> ARCHIVE_COMPLETE
+          else -> ARCHIVE_INCOMPLETE
+        }
+        rows += row
+      }
+    }
+    return mapOf("items" to rows, "hasMore" to hasMore)
+  }
 
   fun ready(tenantId: String, now: Long, includeSms: Boolean): List<Map<String, Any>> {
     expire(writableDatabase, now)
@@ -522,11 +857,21 @@ internal class CaptureQueueStore(context: Context) :
     )
   }
 
+  /**
+   * Explicit destructive wipe for one tenant.
+   *
+   * Only used by an explicit account deletion path and by test setup. Signing out and switching
+   * accounts never call this: the archive and local history survive both.
+   */
   fun clearTenant(tenantId: String) {
+    // Open the database first so a pending migration copies rows before the key is removed.
+    writableDatabase
     // Delete key first: a crash between operations leaves ciphertext permanently undecryptable.
     crypto.deleteKey(tenantId)
+    writableDatabase.delete("capture_archive", "tenant_id=?", arrayOf(tenantId))
     writableDatabase.delete("capture_queue", "tenant_id=?", arrayOf(tenantId))
     writableDatabase.delete("capture_content", "tenant_id=?", arrayOf(tenantId))
     writableDatabase.delete("silence_outcome", "tenant_id=?", arrayOf(tenantId))
+    writableDatabase.delete("silence_outcome_history", "tenant_id=?", arrayOf(tenantId))
   }
 }

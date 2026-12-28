@@ -44,31 +44,26 @@ class CaptureQueueLossesTest {
   private fun envelopeJson(index: Int): String = """{"id":"${envelopeId(index)}"}"""
 
   @Test
-  fun `capture continues past 500 queued notifications with no network`() =
-    expectKnownLoss(
-      "ADR-0024: capture stops at 500 queued items",
-      IllegalArgumentException::class.java
-    ) {
-      val now = System.currentTimeMillis()
-      for (index in 0 until 500) {
-        store.enqueue(tenant, envelopeId(index), "notification", now, envelopeJson(index))
-      }
-
-      store.enqueue(tenant, envelopeId(500), "notification", now, envelopeJson(500))
-
-      assertEquals(501, store.count(tenant, "notification", now))
+  fun `capture continues past 500 queued notifications with no network`() {
+    val now = System.currentTimeMillis()
+    for (index in 0 until 500) {
+      store.enqueue(tenant, envelopeId(index), "notification", now, envelopeJson(index))
     }
+
+    store.enqueue(tenant, envelopeId(500), "notification", now, envelopeJson(500))
+
+    assertEquals(501, store.count(tenant, "notification", now))
+  }
 
   @Test
-  fun `keeps a notification text after 31 days`() =
-    expectKnownLoss("ADR-0024: message text is deleted after 30 days") {
-      val now = System.currentTimeMillis()
-      val capturedAt = now - (31L * 24 * 60 * 60 * 1000)
-      val id = envelopeId(1)
-      store.retainContent(tenant, id, capturedAt, """{"body":"kept"}""")
+  fun `keeps a notification text after 31 days`() {
+    val now = System.currentTimeMillis()
+    val capturedAt = now - (31L * 24 * 60 * 60 * 1000)
+    val id = envelopeId(1)
+    store.retainContent(tenant, id, capturedAt, """{"body":"kept"}""")
 
-      assertEquals("""{"body":"kept"}""", store.readContent(tenant, listOf(id))[id])
-    }
+    assertEquals("""{"body":"kept"}""", store.readContent(tenant, listOf(id))[id])
+  }
 
   @Test
   fun `keeps a notification text after the store restarts`() {
@@ -83,37 +78,35 @@ class CaptureQueueLossesTest {
   }
 
   @Test
-  fun `keeps the first notification text after 2001 newer captures`() =
-    expectKnownLoss("ADR-0024: message text is deleted after 2000 items") {
-      val now = System.currentTimeMillis()
-      val first = envelopeId(0)
-      store.retainContent(tenant, first, now - 10_000, """{"body":"first"}""")
-      for (index in 1..2000) {
-        store.retainContent(tenant, envelopeId(index), now, """{"body":"newer-$index"}""")
-      }
-
-      assertEquals("""{"body":"first"}""", store.readContent(tenant, listOf(first))[first])
+  fun `keeps the first notification text after 2001 newer captures`() {
+    val now = System.currentTimeMillis()
+    val first = envelopeId(0)
+    store.retainContent(tenant, first, now - 10_000, """{"body":"first"}""")
+    for (index in 1..2000) {
+      store.retainContent(tenant, envelopeId(index), now, """{"body":"newer-$index"}""")
     }
+
+    assertEquals("""{"body":"first"}""", store.readContent(tenant, listOf(first))[first])
+  }
 
   @Test
-  fun `keeps a notification text that fails to decrypt`() =
-    expectKnownLoss("ADR-0024: a read failure is a deletion") {
-      val now = System.currentTimeMillis()
-      val id = envelopeId(7)
-      store.retainContent(tenant, id, now, """{"body":"unreadable"}""")
-      store.writableDatabase.execSQL(
-        "UPDATE capture_content SET ciphertext = ? WHERE tenant_id = ? AND envelope_id = ?",
-        arrayOf(byteArrayOf(0, 1, 2, 3), tenant, id)
-      )
+  fun `keeps a notification text that fails to decrypt`() {
+    val now = System.currentTimeMillis()
+    val id = envelopeId(7)
+    store.retainContent(tenant, id, now, """{"body":"unreadable"}""")
+    store.writableDatabase.execSQL(
+      "UPDATE capture_archive SET content_ciphertext = ? WHERE tenant_id = ? AND envelope_id = ?",
+      arrayOf(byteArrayOf(0, 1, 2, 3), tenant, id)
+    )
 
-      store.readContent(tenant, listOf(id))
+    assertEquals(emptyMap<String, String>(), store.readContent(tenant, listOf(id)))
 
-      store.readableDatabase.rawQuery(
-        "SELECT COUNT(*) FROM capture_content WHERE tenant_id = ? AND envelope_id = ?",
-        arrayOf(tenant, id)
-      ).use { cursor ->
-        assertTrue(cursor.moveToFirst())
-        assertEquals("The unreadable row was deleted", 1, cursor.getInt(0))
-      }
+    store.readableDatabase.rawQuery(
+      "SELECT COUNT(*) FROM capture_archive WHERE tenant_id = ? AND envelope_id = ?",
+      arrayOf(tenant, id)
+    ).use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals("The unreadable archive row was deleted", 1, cursor.getInt(0))
     }
+  }
 }

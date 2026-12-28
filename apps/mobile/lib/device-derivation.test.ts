@@ -56,7 +56,7 @@ beforeEach(() => {
 });
 
 describe("deriveQueuedCaptures", () => {
-  it("derives every queued capture and prunes once afterwards", async () => {
+  it("derives every queued capture without pruning anything automatically", async () => {
     getReadyCaptures.mockResolvedValue([queued("0001"), queued("0002")]);
 
     await expect(deriveQueuedCaptures("tenant-a", 1_000)).resolves.toEqual({
@@ -65,8 +65,8 @@ describe("deriveQueuedCaptures", () => {
       skipped: 0,
     });
     expect(persistDerivedCapture).toHaveBeenCalledTimes(2);
-    // One sweep per pass, not one per capture.
-    expect(pruneLocalStore).toHaveBeenCalledTimes(1);
+    // Step 1 removed automatic retention: only the person deletes rows.
+    expect(pruneLocalStore).not.toHaveBeenCalled();
   });
 
   it("skips a capture already derived at the current versions", async () => {

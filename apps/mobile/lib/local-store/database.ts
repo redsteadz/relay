@@ -17,14 +17,9 @@ import { Platform } from "react-native";
 
 import { logMobileError } from "../observability";
 
-import {
-  CAPTURE_SCOPED_TABLES,
-  LOCAL_STORE_DATABASE_NAME,
-  LOCAL_STORE_MIGRATIONS,
-  LOCAL_STORE_TABLES,
-} from "./schema";
+import { LOCAL_STORE_DATABASE_NAME, LOCAL_STORE_MIGRATIONS, LOCAL_STORE_TABLES } from "./schema";
 import { openSqliteDatabase } from "./driver";
-import { capturesToPrune, type PrunableCapture, type PruneBounds } from "./retention";
+import type { PruneBounds } from "./retention";
 
 /**
  * The slice of `expo-sqlite` this store uses.
@@ -129,53 +124,30 @@ export function openLocalStore(): Promise<LocalStore> {
   return opening;
 }
 
-/** SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` is 999; this leaves room for the tenant binding. */
-const DELETE_CHUNK = 500;
-
-/** Drops this tenant's captures that retention no longer covers, and everything derived from them. */
-export async function pruneLocalStore(
+/**
+ * Retention is disabled in step 1: only an explicit action by the person deletes local rows.
+ *
+ * Kept as a no-op so callers and the durability tests can assert that age and count no longer
+ * remove anything while the reading slices move to the permanent archive.
+ */
+export function pruneLocalStore(
   database: LocalStore,
   tenantId: string,
   now = Date.now(),
   bounds: PruneBounds = {},
 ): Promise<number> {
-  try {
-    const rows = await database.getAllAsync<{ captured_at: string; id: string }>(
-      "SELECT id, captured_at FROM source_items WHERE tenant_id = ?",
-      [tenantId],
-    );
-    const doomed = capturesToPrune(
-      rows.map((row): PrunableCapture => ({ capturedAt: row.captured_at, sourceItemId: row.id })),
-      now,
-      bounds,
-    );
-    if (doomed.length === 0) return 0;
-
-    await database.withExclusiveTransactionAsync(async (transaction) => {
-      // Chunked so one sweep of a full store cannot exceed SQLite's bound-parameter limit.
-      for (let index = 0; index < doomed.length; index += DELETE_CHUNK) {
-        const chunk = doomed.slice(index, index + DELETE_CHUNK);
-        const placeholders = chunk.map(() => "?").join(",");
-        for (const table of CAPTURE_SCOPED_TABLES) {
-          const column = table === "source_items" ? "id" : "source_item_id";
-          await transaction.runAsync(
-            `DELETE FROM ${table} WHERE tenant_id = ? AND ${column} IN (${placeholders})`,
-            [tenantId, ...chunk],
-          );
-        }
-      }
-    });
-    return doomed.length;
-  } catch (error: unknown) {
-    throw localStoreError(error, "pruneLocalStore", "LOCAL_STORE_PRUNE_FAILED");
-  }
+  void database;
+  void tenantId;
+  void now;
+  void bounds;
+  return Promise.resolve(0);
 }
 
 /**
  * Removes everything this store holds for one tenant.
  *
- * Called where `clearCaptureQueue` is called, so signing out or deleting an account leaves the
- * derived rows no more behind than it leaves the capture queue.
+ * Only called by an explicit account deletion. Signing out and switching accounts never call this:
+ * derived rows stay on the phone alongside the permanent archive.
  *
  * Rows are deleted per tenant rather than the file being dropped, because one file serves every
  * tenant that has signed in on this device, exactly as `relay-capture.db` does.
@@ -192,7 +164,7 @@ export async function clearLocalStoreTenant(database: LocalStore, tenantId: stri
   }
 }
 
-/** Opens the store if this platform has one and clears the tenant. Used by the sign-out path. */
+/** Opens the store if this platform has one and clears the tenant. Used only by explicit deletion. */
 export async function clearLocalStoreForTenant(tenantId: string): Promise<void> {
   if (!localStoreSupported()) return;
   const database = await openLocalStore();

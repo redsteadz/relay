@@ -16,6 +16,10 @@ import { demoDeviceIngress } from "../../lib/demo/device-ingress";
 import { demoModeEnabled } from "../../lib/demo/mode";
 import { normalizeNotificationAppChoices } from "../../lib/notification-capture";
 import NativeRelayDeviceIngress, {
+  type ArchiveCursor,
+  type ArchivePage,
+  type ArchiveReadItem,
+  type ArchiveReadStatus,
   type CaptureEnqueuedEvent,
   type NativeDeviceCapabilities,
   type NativePendingSilence,
@@ -29,6 +33,10 @@ import NativeRelayDeviceIngress, {
 export type RelayBuildVariant = keyof typeof buildConstants.buildVariants;
 export type DeviceCapabilities = NativeDeviceCapabilities & { buildVariant: RelayBuildVariant };
 export type {
+  ArchiveCursor,
+  ArchivePage,
+  ArchiveReadItem,
+  ArchiveReadStatus,
   CaptureEnqueuedEvent,
   NativePendingSilence,
   NotificationCapturePreview,
@@ -218,6 +226,41 @@ const RelayDeviceIngress = {
       if (parsed !== undefined) content[envelopeId] = parsed;
     }
     return content;
+  },
+  /**
+   * One page of permanent archived messages, newest first.
+   *
+   * The inbox read API for slice 3: pass `cursor = null` for the newest page, then the previous
+   * page's `nextCursor` to load older messages. Every archived row is returned, including
+   * incomplete and unreadable ones; rows are never skipped or deleted on read failure. Returns an
+   * empty page on platforms or demo builds with no archive.
+   */
+  async getArchivePage(
+    tenantId: string,
+    cursor: ArchiveCursor | null = null,
+    limit = 50,
+  ): Promise<ArchivePage> {
+    if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { hasMore: false, items: [], nextCursor: null };
+    }
+    const page = await NativeRelayDeviceIngress.getArchivePage(
+      tenantId,
+      cursor?.beforeCapturedAt ?? null,
+      cursor?.beforeId ?? null,
+      limit,
+      currentCaptureGeneration(),
+    );
+    const items = page.items;
+    const last = items.at(-1);
+    return {
+      hasMore: page.hasMore,
+      items,
+      nextCursor:
+        page.hasMore && last !== undefined
+          ? { beforeCapturedAt: last.capturedAt, beforeId: last.id }
+          : null,
+    };
   },
   /**
    * Opens Android's own notification settings for one application.
