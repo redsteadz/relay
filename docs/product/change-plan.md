@@ -1,13 +1,14 @@
 ---
-status: proposed
+status: accepted
 owner: product
 last_verified: 2026-12-28
 ---
 
 # Local-First Change Plan
 
-How the app gets to the [Product direction](direction.md). Nothing here starts until the product
-owner approves it. Each step is its own set of small PRs, and each is releasable alone.
+How the app gets to the [Product direction](direction.md). The product owner approved step 1 on
+2026-12-28. Steps 2 to 4 each wait for their own approval. Each step is its own set of small PRs, and
+each is releasable alone.
 
 ## Order
 
@@ -32,9 +33,28 @@ Storage comes first because uploading is what empties today's queue. Without it,
   A listener reconnect that sees the same posting again is not a repeat.
 - Group summaries are stored but not listed when their children were captured. Today they are
   always skipped, which loses the message when an app posts only a summary.
+- Ongoing and progress notifications (`FLAG_ONGOING_EVENT`, or a progress bar) are the exception to the
+  repeat rule. A download or media player reposts itself constantly, so these are stored again only
+  when their text changes. No text is lost, and the archive does not fill with progress ticks.
+- Nothing new leaves the phone during step 1. Uploads carry the same fields and length limits as
+  today, and group summaries are archived without being queued for upload.
+- Signing out or switching accounts never deletes or hides archived messages.
 - Migration leaves the old rows in place until every one is accounted for in the archive.
 
 ADR-0011 is amended in the change that implements these rules.
+
+## Step 1 Slices
+
+1. **Archive and migration.** The archive table, the one-time copy of existing rows, today's captures
+   written to it first, and quieting that waits for the save. No expiry, limit, upload result or
+   sign-out can remove an archived row.
+2. **Full capture.** Every text field without shortening, the new identity, repeats, group summaries,
+   and the text message cursor that waits for a save. Amends ADR-0011.
+3. **Reading.** The inbox and derivation read the archive in pages, signed in or not, with incomplete
+   and unreadable messages shown and a warning when space is low.
+
+Slices are reviewed separately and reach a real phone together, after the upgrade check passes on the
+emulator.
 
 ## Done When
 
