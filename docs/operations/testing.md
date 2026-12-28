@@ -39,14 +39,18 @@ issue numbers to be attached.
      expanded `EXTRA_BIG_TEXT` is kept, not only `EXTRA_TEXT`; a title over 4,096 characters is kept
      whole; a body over 4,096 characters is kept whole. Three expected failures, one per loss.
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../CaptureQueueLossesTest.kt`: text
-     survives a store restart (guard), 31 days (expected failure), 2,001 newer captures (expected
-     failure), and a failed decrypt keeps the row instead of deleting it (expected failure).
+     survives a store restart, 31 days, 2,001 newer captures, and a failed decrypt keeps the archived
+     row instead of deleting it. All are normal guards now that the permanent archive exists.
+   - `apps/mobile/modules/relay-device-ingress/android/src/test/.../CaptureArchiveMigrationTest.kt`:
+     upgrading a v4 store copies every queue, content and quiet row into the archive and history;
+     reopening adds no duplicates; archived pages include incomplete, unreadable and derived-only
+     rows; acknowledging or deleting a queue row leaves the archive untouched.
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../QueueReachabilityLossesTest.kt`:
-     a waiting capture survives eight days without upload (expected failure); a capture that fails
-     eight uploads remains readable (expected failure); a capture whose decrypt fails once is read
-     again on the next pass (expected failure).
+     the old upload queue still reproduces the waiting-capture 7-day expiry, the 50-row pass limit
+     and the failed-upload/decrypt reachability losses; those fix slices 2 and 3.
    - `apps/mobile/lib/local-store/durability.test.ts`: derived rows survive 31 days and 2,001 newer
-     captures on real SQLite. Both are expected failures.
+     captures on real SQLite, and a v2 store upgrades to v3 with archive/profile link columns filled.
+     All are normal guards.
    - `NotificationIdentityLossesTest.kt`: two messages differing only in expanded text are separate
      captures (expected failure); a repeat of the same notification is stored as a new arrival
      (expected failure).
@@ -57,19 +61,24 @@ issue numbers to be attached.
      device clock 31 days and reopening the queue left it empty. The queue screen polled and showed
      "Queue is empty"; all three pending captures were gone.
 2. **Capture continues past 500 notifications with no network.**
-   - `CaptureQueueLossesTest.kt`: 500 queued notifications then a 501st is queued and counted. Expected
-     failure today, because `CaptureQueueStore.enqueue` throws `capture_queue_limit`.
+   - `CaptureQueueLossesTest.kt`: 500 queued notifications then a 501st is queued and counted. Normal
+     guard now that the legacy queue no longer stops at 500.
+   - `QuietLossesTest.kt`: with the legacy upload queue full, a notification is still archived and
+     quieting may proceed. Normal guard.
    - `QueueReachabilityLossesTest.kt`: 51 waiting captures are all reachable across passes; today only
-     the oldest 50 ever are, so the 51st never reaches the inbox. Expected failure.
+     the oldest 50 ever are, so the 51st never reaches the inbox. Expected failure for slices 2 and 3.
 3. **A notification that could not be saved is never cleared.**
-   - `QuietLossesTest.kt`: with the queue full so capture fails, an enforcing dismiss rule for the same
-     application records nothing and clears nothing. Expected failure today.
+   - `QuietLossesTest.kt`: with an archive write failure (a SQLite trigger raising ABORT), an
+     enforcing dismiss rule records no outcome and clears nothing. Normal guard.
 4. **An app update keeps every row.**
    - `apps/mobile/lib/local-store/durability.test.ts`: a version 1 store with a capture, its fact,
      event, classification, category, rule and hidden row upgrades to the current schema with every
-     row intact, and a repeated migration changes nothing.
-   - `CaptureQueueUpgradeTest.kt`: a version 1 encrypted queue upgrades to version 4 with its queued
+     row intact, a version 2 store gains archive/profile links, and a repeated migration changes
+     nothing.
+   - `CaptureQueueUpgradeTest.kt`: a version 1 encrypted queue upgrades to version 5 with its queued
      row still decryptable and readable.
+   - `CaptureArchiveMigrationTest.kt`: a version 4 store copies every queue, content and quiet row
+     into the permanent archive and quiet history once, and a reopen adds nothing.
    - Emulator runs 2026-12-28 (current app before fixes,
      `~/.bloks/relay-emulator/runs/orion-check-sign-out` and `orion-check-prepare-switch`): signing
      out after capturing under a signed-in account cleared all 4 queue rows, 4 retained content rows

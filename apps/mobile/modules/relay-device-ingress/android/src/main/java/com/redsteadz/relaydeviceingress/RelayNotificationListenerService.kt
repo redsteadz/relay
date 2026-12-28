@@ -80,23 +80,27 @@ class RelayNotificationListenerService : NotificationListenerService() {
       NotificationDebugDiagnostics.event("notification posted package=${notification.packageName}")
       val configuration = enabledConfiguration() ?: return
       if (!capturable(notification, configuration)) return
+      var saved = false
       try {
         CaptureQueueStore(applicationContext).use { queue ->
-          capture(queue, configuration.tenantId, notification)
+          saved = capture(queue, configuration.tenantId, notification)
         }
-        NotificationDebugDiagnostics.event("capture enqueued")
-        // Tells a running app to sync now instead of waiting for a resume or the fifteen-minute
-        // task. No-ops when nothing is listening, which is every time the app is closed.
-        CaptureEventBridge.captureEnqueued("notification")
-        // And for every time it is closed: run the delivery worker now rather than on the periodic
-        // task's delay. Coalesced by WorkManager, so a burst costs one pass.
-        ImmediateDelivery.request(applicationContext)
+        if (saved) {
+          NotificationDebugDiagnostics.event("capture archived")
+          // Tells a running app to sync now instead of waiting for a resume or the fifteen-minute
+          // task. No-ops when nothing is listening, which is every time the app is closed.
+          CaptureEventBridge.captureEnqueued("notification")
+          // And for every time it is closed: run the delivery worker now rather than on the periodic
+          // task's delay. Coalesced by WorkManager, so a burst costs one pass.
+          ImmediateDelivery.request(applicationContext)
+        }
       } catch (error: RuntimeException) {
-        NotificationDebugDiagnostics.failure("capture enqueue threw an exception", error)
+        saved = false
+        NotificationDebugDiagnostics.failure("capture archive write threw an exception", error)
       }
-      // After the capture, always. Clearing a notification Relay failed to record would destroy the
-      // only copy of something the reader asked it to keep.
-      actIfAuthorized(configuration, notification)
+      // Only after the archive commit. Clearing a notification Relay failed to save would destroy
+      // the only copy of something the reader asked it to keep.
+      if (saved) actIfAuthorized(configuration, notification)
     }
   }
 
@@ -349,13 +353,15 @@ class RelayNotificationListenerService : NotificationListenerService() {
   }
 
   /**
-   * Enqueues one capture and keeps the tenant's own copy of what it said.
+   * Archives one capture first, then adds it to the legacy upload queue.
    *
    * `skipRecorded` belongs to the sweep alone. A sweep re-reads notifications this device may
-   * already have captured and uploaded, and spending an upload to tell the server something it has
-   * already been told is waste the live path never incurs. The live path must not skip: a queue row
-   * that expired unsent leaves the retained content behind, and treating that as "already captured"
-   * would turn an unsent capture into one that is never sent.
+   * already have captured, and the archive now answers that question even after upload or queue
+   * expiry removed the old rows.
+   *
+   * The archive write is the save: it must succeed before this returns true, and a failure throws
+   * so the caller does not quiet the notification. Queue enqueue comes after and cannot undo the
+   * archive if it fails; uploads keep working during step 1 for what fits.
    */
   private fun capture(
     queue: CaptureQueueStore,
@@ -365,10 +371,21 @@ class RelayNotificationListenerService : NotificationListenerService() {
   ): Boolean {
     val capture = NotificationEnvelopeFactory.create(notification, System.currentTimeMillis())
     if (skipRecorded && queue.hasRecord(tenantId, capture.envelopeId)) return false
-    queue.enqueue(tenantId, capture.envelopeId, "notification", capture.capturedAt, capture.json)
-    // Kept separately from the outbox so acknowledging an upload does not also remove the
-    // tenant's own ability to read what was captured.
-    queue.retainContent(tenantId, capture.envelopeId, capture.capturedAt, capture.content)
+    queue.archiveCapture(
+      tenantId,
+      capture.envelopeId,
+      "notification",
+      capture.capturedAt,
+      capture.json,
+      capture.content
+    )
+    try {
+      queue.enqueue(tenantId, capture.envelopeId, "notification", capture.capturedAt, capture.json)
+    } catch (error: RuntimeException) {
+      // The archive is already committed. A full or failing upload queue must not turn a saved
+      // message into a failed capture or block quieting.
+      NotificationDebugDiagnostics.failure("capture queue enqueue failed after archive commit", error)
+    }
     return true
   }
 }

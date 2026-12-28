@@ -104,11 +104,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
   async function signOut() {
     if (client === undefined) throw new Error("Auth configuration is unavailable");
-    const tenantId = session?.user.id;
-    if (tenantId !== undefined) {
-      await RelayDeviceIngress.clearCaptureQueue(tenantId);
-      await clearLocalStoreForTenant(tenantId);
-    }
+    // Signing out ends the session only. Archived captures, retained content and derived rows stay
+    // on the phone, so signing back in -- or reading without an account later -- finds them.
     await clearRelaySession(client);
     startTransition(() => setSession(null));
   }

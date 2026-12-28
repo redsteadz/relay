@@ -70,6 +70,37 @@ export type NativePendingSilence = {
   filterRuleId: string;
 };
 
+/**
+ * One message read from the permanent archive, as the inbox pages through it.
+ *
+ * `capturedAt` is epoch milliseconds so the cursor never loses precision to ISO formatting.
+ * `status` is the only state the UI must render: complete has both the saved envelope and content;
+ * incomplete is a migrated queue-only or content-only row and keeps whatever fields exist;
+ * unreadable means the row is present but could not decrypt or parse and is never deleted;
+ * derived-only is a migrated derived row whose original text is unavailable.
+ */
+export type ArchiveReadStatus = "complete" | "incomplete" | "unreadable" | "derived-only";
+
+export type ArchiveReadItem = {
+  id: string;
+  sourceKind: string;
+  capturedAt: number;
+  applicationId?: string;
+  sender?: string;
+  subject?: string;
+  body?: string;
+  occurredAt?: string;
+  status: ArchiveReadStatus;
+};
+
+export type ArchiveCursor = { beforeCapturedAt: number; beforeId: string };
+
+export type ArchivePage = {
+  items: ArchiveReadItem[];
+  nextCursor: ArchiveCursor | null;
+  hasMore: boolean;
+};
+
 /** What the listener reports the moment a capture lands in the queue. Never capture content. */
 export type CaptureEnqueuedEvent = { sourceKind: string };
 
@@ -138,6 +169,17 @@ type RelayDeviceIngressNativeModule = {
     envelopeIds: string[],
     generation: number,
   ): Promise<Record<string, string>>;
+  /**
+   * One keyset page of the permanent archive, newest first. Pass null for the first page, then
+   * the returned nextCursor's fields. Returns every row including incomplete and unreadable ones.
+   */
+  getArchivePage(
+    tenantId: string,
+    beforeCapturedAt: number | null,
+    beforeId: string | null,
+    limit: number,
+    generation: number,
+  ): Promise<{ items: ArchiveReadItem[]; hasMore: boolean }>;
   openApplicationNotificationSettings(packageName: string): Promise<void>;
   configureNotificationSilence(
     tenantId: string,
