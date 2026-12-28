@@ -384,6 +384,8 @@ class ArchiveReadTest {
       listOf("summary-hidden"),
       store.archiveHiddenSummaryKeys().map { it["id"] as String }
     )
+    assertEquals(1, store.archiveVisibleCount(now + 2, now + 4))
+    assertEquals(1, store.archiveVisibleCount(sourceKind = "notification", fromCapturedAt = now + 4))
   }
 
   @Test

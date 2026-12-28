@@ -401,10 +401,20 @@ const RelayDeviceIngress = {
     };
   },
   /** Count of listable archive rows across every profile, for exact unfiled totals. */
-  async getArchiveVisibleCount(): Promise<number> {
+  async getArchiveVisibleCount(
+    options: {
+      fromCapturedAt?: number | undefined;
+      toCapturedAt?: number | undefined;
+      sourceKind?: string | undefined;
+    } = {},
+  ): Promise<number> {
     if (demoModeEnabled()) return 0;
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return 0;
-    return NativeRelayDeviceIngress.getArchiveVisibleCount();
+    return NativeRelayDeviceIngress.getArchiveVisibleCount(
+      options.fromCapturedAt ?? null,
+      options.toCapturedAt ?? null,
+      options.sourceKind ?? null,
+    );
   },
   /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
   async getArchiveHiddenSummaryKeys(): Promise<ArchiveEnvelopeRequest[]> {

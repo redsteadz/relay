@@ -99,10 +99,14 @@ Each call checks at most 200 messages and returns results so far with a cursor, 
 filter with no matches does not scan the whole archive in one call; a page can be empty while
 `hasMore` is true. An unfiltered All or Quiet page asks the archive for only the messages that page
 needs, so opening it decrypts the rows shown instead of a whole scan batch. Quiet is filtered in the
-archive query itself, before any row is decrypted. `listArchiveTotals` returns exact visible
-category counts, unfiled count and the full app list: counts come from the local derived store and
-the archive's visible count, and unprocessed rows are counted as unfiled with only their envelopes
-decrypted to name their app. `getStorageStatus`
+archive query itself, before any row is decrypted. `listArchiveTotals(filter)` returns exact
+visible category counts, unfiled count and the full app list, optionally narrowed by app, source
+kind and date: counts come from the local derived store and the archive's visible count,
+unprocessed rows are counted as unfiled with only their envelopes decrypted to name their app, and
+hidden group summaries are subtracted once without binding their ids into SQL. Removed messages are
+read by their saved hidden ids through `getArchiveItems`, so the Removed list never scans or
+decrypts the whole archive. `source_items` has indexes on `archive_id` and `id` in the local schema
+for those lookups. `getStorageStatus`
 reports free space and the low-space warning below 500 MB free with a 64 MB write reserve. A
 storage-full upgrade failure is reported as `DEVICE_STORAGE_FULL` so the app says to free up space;
 existing rows stay untouched for a retry. `getApplicationIcons` returns small PNG data URIs read

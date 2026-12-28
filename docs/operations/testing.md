@@ -117,8 +117,8 @@ issue numbers to be attached.
      upper limits; metadata pages read no blobs and envelope decryption only runs for chosen rows;
      a single item reads by profile and id with no prepared tenant; inbox metadata applies date,
      quiet and source-kind conditions without reading content and hides group summaries with a
-     captured child, and the visible count matches; archive reads do not synchronize on the capture
-     lock.
+     captured child, and the visible count matches and honours date/source filters; archive reads
+     do not synchronize on the capture lock.
    - `ApplicationIconsTest.kt`: a package's real icon comes back as a PNG data URI and an uninstalled
      package is omitted for the letter fallback; the default SMS package is read from the phone.
    - `DeviceStorageTest.kt`: the low-space threshold warns below 500 MB and a wrapped full-storage
@@ -146,8 +146,12 @@ issue numbers to be attached.
      asks the archive for quiet rows only; app and category filters narrow from local metadata
      before decrypting and keep unprocessed rows; a single item reads by profile and id and can be
      removed or restored without an account, including before derivation; derived-only placeholders
-     are recorded once and skipped on the next launch; exact category counts, unfiled count and the
-     full app list include unprocessed rows and exclude hidden ones; `too-large` stays separate from
+     are recorded once and skipped on the next launch, rows skipped for a bad date are not marked
+     sent, and a row written while placeholders are sent is offered on the next launch; exact
+     category counts, unfiled count and the full app list include unprocessed rows, exclude hidden
+     rows and hidden group summaries without subtracting one twice, and survive 33,000 hidden
+     summaries; filtered totals narrow counts and apps by app, source and date; the Removed list
+     looks up hidden ids directly instead of scanning the archive; `too-large` stays separate from
      `unreadable`; low storage is reported; demo reads nothing.
    - `apps/mobile/lib/device-derivation.test.ts`: derivation pages archive metadata across profiles
      with no session, skips already-derived rows before asking for envelopes, decrypts only the

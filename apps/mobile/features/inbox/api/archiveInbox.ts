@@ -1,7 +1,12 @@
 import { AppError } from "@relay/observability";
 
 import { demoModeEnabled } from "@/lib/demo/mode";
-import { localStoreSupported, openLocalStore, type LocalStore } from "@/lib/local-store";
+import {
+  localStoreSupported,
+  openLocalStore,
+  type LocalStore,
+  type SqlParameter,
+} from "@/lib/local-store";
 import { logMobileError } from "@/lib/observability";
 import RelayDeviceIngress, {
   type ArchiveCursor,
@@ -138,6 +143,12 @@ export type ArchiveInboxTotals = {
   unfiledCount: number;
   apps: ArchiveAppTotal[];
 };
+
+/** App, source kind and date limits for whole-archive totals. */
+export type ArchiveTotalsFilter = Pick<
+  ArchiveInboxFilter,
+  "applicationId" | "sourceKind" | "fromCapturedAt" | "toCapturedAt"
+>;
 
 type LocalSourceRow = {
   tenant_id: string;
@@ -708,12 +719,21 @@ async function ensureDerivedOnlyArchivePlaceholders(database: LocalStore): Promi
           entries.slice(index, index + PLACEHOLDER_BATCH_SIZE),
         );
       }
-      await database.runAsync(
-        `INSERT OR IGNORE INTO archive_placeholder_sync (tenant_id, archive_id, recorded_at)
-         SELECT DISTINCT COALESCE(profile_id, tenant_id), COALESCE(archive_id, id), ?
-           FROM source_items`,
-        [new Date().toISOString()],
-      );
+      if (entries.length === 0) return;
+      const recordedAt = new Date().toISOString();
+      await database.withExclusiveTransactionAsync(async (transaction) => {
+        for (let index = 0; index < entries.length; index += PLACEHOLDER_BATCH_SIZE) {
+          const batch = entries.slice(index, index + PLACEHOLDER_BATCH_SIZE);
+          const values = batch.map(() => "(?, ?, ?)").join(",");
+          const params: SqlParameter[] = [];
+          for (const entry of batch) params.push(entry.profileId, entry.id, recordedAt);
+          await transaction.runAsync(
+            `INSERT OR IGNORE INTO archive_placeholder_sync (tenant_id, archive_id, recorded_at)
+             VALUES ${values}`,
+            params,
+          );
+        }
+      });
     })().catch((error: unknown) => {
       placeholderSyncs.delete(database);
       logMobileError("database.archive_placeholder_sync_failed", error, {
@@ -752,6 +772,10 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
       Math.max(Math.trunc(query.limit ?? ARCHIVE_INBOX_PAGE_SIZE), 1),
       ARCHIVE_INBOX_MAX_PAGE_SIZE,
     );
+    if ((query.visibility ?? "visible") === "hidden") {
+      const hiddenPage = await listHiddenArchivePage(database, query, list, limit, now);
+      return { ...hiddenPage, storage };
+    }
     const items: ArchiveInboxItem[] = [];
     let scanCursor: ArchiveCursor | null = query.cursor ?? null;
     let nextCursor: ArchiveCursor | null = null;
@@ -1077,20 +1101,9 @@ const LOCAL_VISIBLE_SOURCE_SQL = `
 `;
 
 /** Local visibility clause, also excluding archive keys native hides from listings. */
-function localVisibleSourceSql(excludedArchiveKeys: readonly string[]): {
-  sql: string;
-  args: string[];
-} {
-  const key = "COALESCE(si.profile_id, si.tenant_id) || char(31) || COALESCE(si.archive_id, si.id)";
-  if (excludedArchiveKeys.length === 0) return { sql: LOCAL_VISIBLE_SOURCE_SQL, args: [] };
-  return {
-    sql: `${LOCAL_VISIBLE_SOURCE_SQL}
-      AND ${key} NOT IN (${placeholders(excludedArchiveKeys.length)})`,
-    args: [...excludedArchiveKeys],
-  };
-}
+type ArchiveKeyEntry = { profileId: string; id: string };
 
-async function readHiddenArchiveKeys(database: LocalStore): Promise<Set<string>> {
+async function readHiddenArchiveEntries(database: LocalStore): Promise<ArchiveKeyEntry[]> {
   const [direct, throughEvents] = await Promise.all([
     database.getAllAsync<{ tenant_id: string; archive_id: string }>(
       "SELECT tenant_id, archive_id FROM hidden_archive_items",
@@ -1107,10 +1120,81 @@ async function readHiddenArchiveKeys(database: LocalStore): Promise<Set<string>>
       [],
     ),
   ]);
-  const keys = new Set<string>();
-  for (const row of direct) keys.add(compositeKey(row.tenant_id, row.archive_id));
-  for (const row of throughEvents) keys.add(compositeKey(row.tenant_id, row.archive_id));
-  return keys;
+  const seen = new Set<string>();
+  const entries: ArchiveKeyEntry[] = [];
+  for (const row of [...direct, ...throughEvents]) {
+    if (row.tenant_id.length === 0 || row.archive_id.length === 0) continue;
+    const key = compositeKey(row.tenant_id, row.archive_id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ profileId: row.tenant_id, id: row.archive_id });
+  }
+  return entries;
+}
+
+function compareArchiveItemsDesc(
+  left: { capturedAt: number; profileId: string; id: string },
+  right: { capturedAt: number; profileId: string; id: string },
+): number {
+  if (left.capturedAt !== right.capturedAt) return right.capturedAt - left.capturedAt;
+  if (left.profileId !== right.profileId) return left.profileId < right.profileId ? 1 : -1;
+  if (left.id !== right.id) return left.id < right.id ? 1 : -1;
+  return 0;
+}
+
+function afterArchiveCursor(
+  item: { capturedAt: number; profileId: string; id: string },
+  cursor: ArchiveCursor,
+): boolean {
+  if (item.capturedAt !== cursor.beforeCapturedAt) {
+    return item.capturedAt < cursor.beforeCapturedAt;
+  }
+  if (item.profileId !== cursor.beforeProfileId) {
+    return item.profileId < cursor.beforeProfileId;
+  }
+  return item.id < cursor.beforeId;
+}
+
+/**
+ * Reads removed messages by their saved hidden keys instead of scanning the archive.
+ *
+ * Removed rows are few compared with the archive, and the list has to keep working after the
+ * archive grows past a page walk. Only the saved profile and archive ids are fetched and
+ * decrypted, then the usual list and filter rules apply.
+ */
+async function listHiddenArchivePage(
+  database: LocalStore,
+  query: ArchiveInboxQuery,
+  list: ArchiveInboxList,
+  limit: number,
+  now: string,
+): Promise<{ items: ArchiveInboxItem[]; nextCursor: ArchiveCursor | null; hasMore: boolean }> {
+  const entries = await readHiddenArchiveEntries(database);
+  if (entries.length === 0) return { items: [], nextCursor: null, hasMore: false };
+  const rows: ArchiveReadItem[] = [];
+  for (let index = 0; index < entries.length; index += ARCHIVE_SCAN_BATCH) {
+    const batch = entries.slice(index, index + ARCHIVE_SCAN_BATCH);
+    const decoded = await RelayDeviceIngress.getArchiveItems(batch);
+    rows.push(...decoded);
+  }
+  const enriched = await enrichArchiveItems(database, rows, now);
+  const cursor = query.cursor ?? null;
+  const filtered = enriched
+    .filter(
+      (item) =>
+        item.hidden &&
+        matchesQuery(item, query, list) &&
+        (cursor === null || afterArchiveCursor(item, cursor)),
+    )
+    .sort(compareArchiveItemsDesc);
+  const items = filtered.slice(0, limit);
+  const hasMore = filtered.length > items.length;
+  const last = items.at(-1);
+  return {
+    items,
+    nextCursor: hasMore && last !== undefined ? cursorAfter(last) : null,
+    hasMore,
+  };
 }
 
 function addAppTotal(
@@ -1132,30 +1216,255 @@ function emptyTotals(): ArchiveInboxTotals {
   return { categories: [], unfiledCount: 0, apps: [] };
 }
 
+type LocalKeyRow = {
+  profileId: string;
+  id: string;
+  capturedAt: number;
+  sourceKind: string;
+  applicationId: string | null;
+  categoryId: string | null;
+};
+
+type LocalKeyQueryRow = {
+  profile_id: string;
+  archive_id: string;
+  captured_at: string;
+  source: string;
+  application_id: string | null;
+  resolved_category_id: string | null;
+};
+
+const LOCAL_KEY_QUERY_CHUNK = 400;
+const LOCAL_KEY_ALL_THRESHOLD = 2000;
+const LOCAL_KEY_ROW_SELECT = `
+  SELECT COALESCE(si.profile_id, si.tenant_id) AS profile_id,
+         COALESCE(si.archive_id, si.id) AS archive_id,
+         si.captured_at AS captured_at,
+         si.source AS source,
+         si.application_id AS application_id,
+         cat.id AS resolved_category_id
+    FROM source_items si
+    LEFT JOIN classifications c
+      ON c.tenant_id = si.tenant_id
+     AND c.source_item_id = si.id
+     AND c.superseded_at IS NULL
+    LEFT JOIN categories cat
+      ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id
+`;
+
+function localKeyRowFromQuery(row: LocalKeyQueryRow): LocalKeyRow {
+  return {
+    profileId: row.profile_id,
+    id: row.archive_id,
+    capturedAt: Date.parse(row.captured_at),
+    sourceKind: row.source,
+    applicationId: row.application_id,
+    categoryId: row.resolved_category_id ?? null,
+  };
+}
+
+/**
+ * Local derived rows for chosen archive keys, using chunked key lookups on the indexed columns.
+ *
+ * A very large key list reads the local table once and intersects in memory, so the SQL variable
+ * limit is never approached even with tens of thousands of hidden group summary ids.
+ */
+async function readLocalKeyRows(
+  database: LocalStore,
+  entries: readonly ArchiveKeyEntry[],
+): Promise<Map<string, LocalKeyRow>> {
+  const result = new Map<string, LocalKeyRow>();
+  if (entries.length === 0) return result;
+  const unique = new Map<string, ArchiveKeyEntry>();
+  for (const entry of entries) unique.set(compositeKey(entry.profileId, entry.id), entry);
+  if (unique.size > LOCAL_KEY_ALL_THRESHOLD) {
+    const rows = await database.getAllAsync<LocalKeyQueryRow>(LOCAL_KEY_ROW_SELECT, []);
+    for (const row of rows) {
+      const item = localKeyRowFromQuery(row);
+      const key = compositeKey(item.profileId, item.id);
+      if (unique.has(key)) result.set(key, item);
+    }
+    return result;
+  }
+  const all = [...unique.values()];
+  for (let index = 0; index < all.length; index += LOCAL_KEY_QUERY_CHUNK) {
+    const batch = all.slice(index, index + LOCAL_KEY_QUERY_CHUNK);
+    const ids = [...new Set(batch.map((entry) => entry.id))];
+    const keyPlaceholders = placeholders(ids.length);
+    const rows = await database.getAllAsync<LocalKeyQueryRow>(
+      `${LOCAL_KEY_ROW_SELECT}
+       WHERE si.archive_id IN (${keyPlaceholders}) OR si.id IN (${keyPlaceholders})`,
+      [...ids, ...ids],
+    );
+    const requested = new Set(batch.map((entry) => compositeKey(entry.profileId, entry.id)));
+    for (const row of rows) {
+      const item = localKeyRowFromQuery(row);
+      const key = compositeKey(item.profileId, item.id);
+      if (requested.has(key)) result.set(key, item);
+    }
+  }
+  return result;
+}
+
+async function readArchiveRowsByKeys(
+  entries: readonly ArchiveKeyEntry[],
+): Promise<Map<string, ArchiveReadItem>> {
+  const result = new Map<string, ArchiveReadItem>();
+  for (let index = 0; index < entries.length; index += ARCHIVE_SCAN_BATCH) {
+    const batch = entries.slice(index, index + ARCHIVE_SCAN_BATCH);
+    const rows = await RelayDeviceIngress.getArchiveItems(batch);
+    for (const row of rows) result.set(compositeKey(row.profileId, row.id), row);
+  }
+  return result;
+}
+
+function localSourceFilterSql(
+  filter: ArchiveTotalsFilter,
+  includeApplication: boolean,
+): { clauses: string[]; args: SqlParameter[] } {
+  const clauses: string[] = [];
+  const args: SqlParameter[] = [];
+  if (includeApplication && filter.applicationId !== undefined) {
+    clauses.push("si.application_id = ?");
+    args.push(filter.applicationId);
+  }
+  if (filter.sourceKind !== undefined) {
+    clauses.push("si.source = ?");
+    args.push(filter.sourceKind);
+  }
+  if (filter.fromCapturedAt !== undefined) {
+    clauses.push("julianday(si.captured_at) >= julianday(?)");
+    args.push(new Date(filter.fromCapturedAt).toISOString());
+  }
+  if (filter.toCapturedAt !== undefined) {
+    clauses.push("julianday(si.captured_at) < julianday(?)");
+    args.push(new Date(filter.toCapturedAt).toISOString());
+  }
+  return { clauses, args };
+}
+
+function withLocalFilterClauses(sql: string, clauses: readonly string[]): string {
+  if (clauses.length === 0) return sql;
+  return `${sql} AND ${clauses.join(" AND ")}`;
+}
+
+function keyRowMatchesTotalsFilter(
+  row: { capturedAt: number; sourceKind: string; applicationId: string | null },
+  filter: ArchiveTotalsFilter,
+  includeApplication: boolean,
+): boolean {
+  if (filter.sourceKind !== undefined && row.sourceKind !== filter.sourceKind) return false;
+  if (includeApplication && filter.applicationId !== undefined) {
+    if (row.applicationId !== filter.applicationId) return false;
+  }
+  if (filter.fromCapturedAt !== undefined || filter.toCapturedAt !== undefined) {
+    if (!Number.isFinite(row.capturedAt)) return false;
+    if (filter.fromCapturedAt !== undefined && row.capturedAt < filter.fromCapturedAt) return false;
+    if (filter.toCapturedAt !== undefined && row.capturedAt >= filter.toCapturedAt) return false;
+  }
+  return true;
+}
+
 /**
  * Whole-archive totals for category and app choices, across every profile on the phone.
  *
- * Category counts and the full app list come from relay-local.db joined to the archive's visible
- * count, so a category or app whose messages are all older still shows the same count as filtering
- * the archive for it. Rows with no derived record yet are not dropped: they count as unfiled, and
- * only their envelopes are decrypted to name their application.
+ * Counts and the full app list come from relay-local.db joined to the archive's visible count, so
+ * a category or app whose messages are all older still shows the exact count. Optional app, source
+ * kind and date filters narrow every aggregate through the same rules as the inbox lists. Rows with
+ * no derived record yet are not dropped: they count as unfiled, and only their envelopes are
+ * decrypted to name their application.
  */
-export async function listArchiveTotals(): Promise<ArchiveInboxTotals> {
+export async function listArchiveTotals(
+  filter: ArchiveTotalsFilter = {},
+): Promise<ArchiveInboxTotals> {
   if (demoModeEnabled() || !localStoreSupported()) return emptyTotals();
   try {
     const database = await openLocalStore();
     await ensureDerivedOnlyArchivePlaceholders(database);
-    const [hiddenKeys, archiveVisibleCount, hiddenSummaryEntries] = await Promise.all([
-      readHiddenArchiveKeys(database),
-      RelayDeviceIngress.getArchiveVisibleCount(),
+    const scopeSql = localSourceFilterSql(filter, false);
+    const appSql = localSourceFilterSql(filter, true);
+    const scopeWhere = withLocalFilterClauses(LOCAL_VISIBLE_SOURCE_SQL, scopeSql.clauses);
+    const appWhere = withLocalFilterClauses(LOCAL_VISIBLE_SOURCE_SQL, appSql.clauses);
+
+    const [hiddenEntries, archiveVisibleCount, summaryEntries] = await Promise.all([
+      readHiddenArchiveEntries(database),
+      RelayDeviceIngress.getArchiveVisibleCount({
+        ...(filter.fromCapturedAt === undefined ? {} : { fromCapturedAt: filter.fromCapturedAt }),
+        ...(filter.toCapturedAt === undefined ? {} : { toCapturedAt: filter.toCapturedAt }),
+        ...(filter.sourceKind === undefined ? {} : { sourceKind: filter.sourceKind }),
+      }),
       RelayDeviceIngress.getArchiveHiddenSummaryKeys(),
     ]);
-    const hiddenSummaryKeys = hiddenSummaryEntries.map((entry) =>
-      compositeKey(entry.profileId, entry.id),
+    const hiddenKeys = new Set(
+      hiddenEntries.map((entry) => compositeKey(entry.profileId, entry.id)),
     );
-    const excludedForLocalCounts = [...new Set([...hiddenKeys, ...hiddenSummaryKeys])];
-    const visibleSql = localVisibleSourceSql(excludedForLocalCounts);
-    const [categoryRows, appRows, processedRow] = await Promise.all([
+    const summaryEntriesTyped: ArchiveKeyEntry[] = summaryEntries.flatMap((entry) => {
+      const profileId = typeof entry.profileId === "string" ? entry.profileId : "";
+      const id = typeof entry.id === "string" ? entry.id : "";
+      return profileId.length > 0 && id.length > 0 ? [{ profileId, id }] : [];
+    });
+    const summaryKeys = new Set(
+      summaryEntriesTyped.map((entry) => compositeKey(entry.profileId, entry.id)),
+    );
+
+    const hiddenNotSummary = hiddenEntries.filter(
+      (entry) => !summaryKeys.has(compositeKey(entry.profileId, entry.id)),
+    );
+    const hiddenLocalRows = await readLocalKeyRows(database, hiddenNotSummary);
+    const missingHidden = hiddenNotSummary.filter(
+      (entry) => !hiddenLocalRows.has(compositeKey(entry.profileId, entry.id)),
+    );
+    const missingHiddenRows =
+      missingHidden.length === 0
+        ? new Map<string, ArchiveReadItem>()
+        : await readArchiveRowsByKeys(missingHidden);
+    let hiddenLocalInScope = 0;
+    for (const entry of hiddenNotSummary) {
+      const key = compositeKey(entry.profileId, entry.id);
+      const localRow = hiddenLocalRows.get(key);
+      const archiveRow = missingHiddenRows.get(key);
+      const candidate =
+        localRow ??
+        (archiveRow === undefined
+          ? undefined
+          : {
+              capturedAt: archiveRow.capturedAt,
+              sourceKind: archiveRow.sourceKind,
+              applicationId: archiveRow.applicationId ?? null,
+            });
+      if (candidate === undefined) continue;
+      if (keyRowMatchesTotalsFilter(candidate, filter, false)) hiddenLocalInScope += 1;
+    }
+    const scopeVisibleTotal = Math.max(0, archiveVisibleCount - hiddenLocalInScope);
+
+    const summaryNotHidden = summaryEntriesTyped.filter(
+      (entry) => !hiddenKeys.has(compositeKey(entry.profileId, entry.id)),
+    );
+    const summaryLocalMap = await readLocalKeyRows(database, summaryNotHidden);
+    const summaryRows = [...summaryLocalMap.values()];
+    const summaryScopeRows = summaryRows.filter((row) =>
+      keyRowMatchesTotalsFilter(row, filter, false),
+    );
+    const summaryScopeCount = summaryScopeRows.length;
+    const summaryAppRows =
+      filter.applicationId === undefined
+        ? summaryScopeRows
+        : summaryScopeRows.filter((row) => row.applicationId === filter.applicationId);
+    const summaryAppCount = summaryAppRows.length;
+    const summaryCategoryAdjustments = new Map<string, number>();
+    const summaryAppAdjustments = new Map<string, number>();
+    for (const row of summaryAppRows) {
+      if (row.categoryId !== null) {
+        summaryCategoryAdjustments.set(
+          row.categoryId,
+          (summaryCategoryAdjustments.get(row.categoryId) ?? 0) + 1,
+        );
+      }
+      const key = `${row.sourceKind}\u0000${row.applicationId ?? ""}`;
+      summaryAppAdjustments.set(key, (summaryAppAdjustments.get(key) ?? 0) + 1);
+    }
+
+    const [categoryRows, appRows, processedScopeRow, processedAppRow] = await Promise.all([
       database.getAllAsync<{
         tenant_id: string;
         id: string;
@@ -1175,12 +1484,12 @@ export async function listArchiveTotals(): Promise<ArchiveInboxTotals> {
                  ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id
               WHERE c.superseded_at IS NULL
                 AND c.category_id IS NOT NULL
-                AND ${visibleSql.sql}
+                AND ${appWhere}
            ) classified
              ON classified.tenant_id = cat.tenant_id AND classified.category_id = cat.id
           GROUP BY cat.tenant_id, cat.id, cat.name, cat.slug
           ORDER BY cat.name COLLATE NOCASE, cat.id`,
-        visibleSql.args,
+        appSql.args,
       ),
       database.getAllAsync<{
         application_id: string | null;
@@ -1194,11 +1503,11 @@ export async function listArchiveTotals(): Promise<ArchiveInboxTotals> {
                     si.application_id AS application_id,
                     si.source AS source
                FROM source_items si
-              WHERE ${visibleSql.sql}
+              WHERE ${appWhere}
            )
           GROUP BY application_id, source
           ORDER BY source, application_id`,
-        visibleSql.args,
+        appSql.args,
       ),
       database.getFirstAsync<{ item_count: number }>(
         `SELECT COUNT(*) AS item_count
@@ -1206,9 +1515,19 @@ export async function listArchiveTotals(): Promise<ArchiveInboxTotals> {
              SELECT DISTINCT COALESCE(si.profile_id, si.tenant_id) AS profile_id,
                     COALESCE(si.archive_id, si.id) AS archive_id
                FROM source_items si
-              WHERE ${visibleSql.sql}
+              WHERE ${scopeWhere}
            )`,
-        visibleSql.args,
+        scopeSql.args,
+      ),
+      database.getFirstAsync<{ item_count: number }>(
+        `SELECT COUNT(*) AS item_count
+           FROM (
+             SELECT DISTINCT COALESCE(si.profile_id, si.tenant_id) AS profile_id,
+                    COALESCE(si.archive_id, si.id) AS archive_id
+               FROM source_items si
+              WHERE ${appWhere}
+           )`,
+        appSql.args,
       ),
     ]);
 
@@ -1222,84 +1541,124 @@ export async function listArchiveTotals(): Promise<ArchiveInboxTotals> {
         existing.count += count;
       }
     }
+    for (const [categoryId, adjustment] of summaryCategoryAdjustments) {
+      const category = categoriesById.get(categoryId);
+      if (category !== undefined) category.count = Math.max(0, category.count - adjustment);
+    }
     const categories = [...categoriesById.values()];
     const categorized = categories.reduce((sum, category) => sum + category.count, 0);
-    const visibleTotal = Math.max(0, archiveVisibleCount - hiddenKeys.size);
-    const unfiledCount = Math.max(0, visibleTotal - categorized);
 
-    const appsByKey = new Map<string, ArchiveAppTotal>();
-    for (const row of appRows) {
-      const key = `${row.source}\u0000${row.application_id ?? ""}`;
-      const existing = appsByKey.get(key);
-      if (existing === undefined) {
-        appsByKey.set(key, {
-          applicationId: row.application_id,
-          sourceKind: row.source,
-          count: Number(row.item_count),
-        });
-      } else {
-        existing.count += Number(row.item_count);
-      }
-    }
+    const processedScopeVisible = Math.max(
+      0,
+      Number(processedScopeRow?.item_count ?? 0) - summaryScopeCount,
+    );
+    const processedAppVisible = Math.max(
+      0,
+      Number(processedAppRow?.item_count ?? 0) - summaryAppCount,
+    );
+    const unprocessedScopeCount = Math.max(0, scopeVisibleTotal - processedScopeVisible);
 
-    const processedVisible = Number(processedRow?.item_count ?? 0);
-    const missingVisible = Math.max(0, visibleTotal - processedVisible);
-    if (missingVisible > 0) {
-      const localKeys = await database.getAllAsync<{ tenant_id: string; archive_id: string }>(
+    const unprocessedRows: Array<{
+      capturedAt: number;
+      sourceKind: string;
+      applicationId: string | null;
+    }> = [];
+    if (unprocessedScopeCount > 0) {
+      const knownRows = await database.getAllAsync<{ tenant_id: string; archive_id: string }>(
         `SELECT DISTINCT COALESCE(profile_id, tenant_id) AS tenant_id,
                 COALESCE(archive_id, id) AS archive_id
            FROM source_items`,
         [],
       );
       const knownKeys = new Set(
-        localKeys.map((row) => compositeKey(row.tenant_id, row.archive_id)),
+        knownRows.map((row) => compositeKey(row.tenant_id, row.archive_id)),
       );
-      let found = 0;
+      const unprocessedEntries = new Map<string, ArchiveInboxMetadataItem>();
       let cursor: ArchiveCursor | null = null;
-      while (found < missingVisible) {
+      let guard = 0;
+      while (unprocessedEntries.size < unprocessedScopeCount && guard < 10_000) {
+        guard += 1;
         const page = await RelayDeviceIngress.getArchiveInboxMetadataPage(
           cursor,
           ARCHIVE_SCAN_BATCH,
-          {},
+          {
+            ...(filter.fromCapturedAt === undefined
+              ? {}
+              : { fromCapturedAt: filter.fromCapturedAt }),
+            ...(filter.toCapturedAt === undefined ? {} : { toCapturedAt: filter.toCapturedAt }),
+            ...(filter.sourceKind === undefined ? {} : { sourceKind: filter.sourceKind }),
+          },
         );
         if (page.items.length === 0) break;
-        const missing: ArchiveInboxMetadataItem[] = [];
         for (const row of page.items) {
           const key = compositeKey(row.profileId, row.id);
           if (knownKeys.has(key) || hiddenKeys.has(key)) continue;
-          missing.push(row);
-        }
-        const resolve = missing.slice(0, Math.max(0, missingVisible - found));
-        if (resolve.length > 0) {
-          const envelopes = await RelayDeviceIngress.getArchiveEnvelopes(
-            resolve.map((row) => ({ id: row.id, profileId: row.profileId })),
-          );
-          const envelopeByKey = new Map(
-            envelopes.map((entry) => [compositeKey(entry.profileId, entry.id), entry]),
-          );
-          for (const row of resolve) {
-            let applicationId: string | null = null;
-            const envelopeJson = envelopeByKey.get(
-              compositeKey(row.profileId, row.id),
-            )?.envelopeJson;
-            if (envelopeJson !== undefined) {
-              try {
-                const parsed = JSON.parse(envelopeJson) as {
-                  source?: { applicationId?: unknown };
-                };
-                const appId = parsed.source?.applicationId;
-                if (typeof appId === "string" && appId.trim().length > 0) applicationId = appId;
-              } catch {
-                // A malformed envelope is still counted under its source kind with no app id.
-              }
-            }
-            addAppTotal(appsByKey, applicationId, row.sourceKind);
-            found += 1;
-          }
+          unprocessedEntries.set(key, row);
         }
         if (!page.hasMore || page.nextCursor === null) break;
         cursor = page.nextCursor;
       }
+      const list = [...unprocessedEntries.values()];
+      const envelopeByKey = new Map<string, string>();
+      for (let index = 0; index < list.length; index += ARCHIVE_SCAN_BATCH) {
+        const batch = list.slice(index, index + ARCHIVE_SCAN_BATCH);
+        const envelopes = await RelayDeviceIngress.getArchiveEnvelopes(
+          batch.map((entry) => ({ id: entry.id, profileId: entry.profileId })),
+        );
+        for (const entry of envelopes) {
+          if (entry.envelopeJson !== undefined) {
+            envelopeByKey.set(compositeKey(entry.profileId, entry.id), entry.envelopeJson);
+          }
+        }
+      }
+      for (const row of list) {
+        let applicationId: string | null = null;
+        const envelopeJson = envelopeByKey.get(compositeKey(row.profileId, row.id));
+        if (envelopeJson !== undefined) {
+          try {
+            const parsed = JSON.parse(envelopeJson) as { source?: { applicationId?: unknown } };
+            const appId = parsed.source?.applicationId;
+            if (typeof appId === "string" && appId.trim().length > 0) applicationId = appId;
+          } catch {
+            // A malformed envelope is still counted under its source kind with no app id.
+          }
+        }
+        unprocessedRows.push({
+          capturedAt: row.capturedAt,
+          sourceKind: row.sourceKind,
+          applicationId,
+        });
+      }
+    }
+
+    const matchingUnprocessed =
+      filter.applicationId === undefined
+        ? unprocessedRows
+        : unprocessedRows.filter((row) => row.applicationId === filter.applicationId);
+    const visibleTotal =
+      filter.applicationId === undefined
+        ? scopeVisibleTotal
+        : Math.max(0, processedAppVisible + matchingUnprocessed.length);
+    const unfiledCount = Math.max(0, visibleTotal - categorized);
+
+    const appsByKey = new Map<string, ArchiveAppTotal>();
+    for (const row of appRows) {
+      const key = `${row.source}\u0000${row.application_id ?? ""}`;
+      const count = Math.max(0, Number(row.item_count) - (summaryAppAdjustments.get(key) ?? 0));
+      if (count === 0) continue;
+      const existing = appsByKey.get(key);
+      if (existing === undefined) {
+        appsByKey.set(key, {
+          applicationId: row.application_id,
+          sourceKind: row.source,
+          count,
+        });
+      } else {
+        existing.count += count;
+      }
+    }
+    for (const row of matchingUnprocessed) {
+      addAppTotal(appsByKey, row.applicationId, row.sourceKind);
     }
 
     const apps = [...appsByKey.values()].sort((left, right) => {

@@ -287,6 +287,8 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
       recorded_at TEXT NOT NULL,
       PRIMARY KEY (tenant_id, archive_id)
     )`,
+    `CREATE INDEX source_items_archive ON source_items (archive_id)`,
+    `CREATE INDEX source_items_id ON source_items (id)`,
   ],
 ];
 
