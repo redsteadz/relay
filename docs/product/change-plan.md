@@ -66,8 +66,9 @@ Requirements added in the slice 1 review:
   reconnect the listener.
 - **Slice 3.** The archive is read across every account that has used the phone, and with no account.
   Messages that have only derived rows get their archive placeholder, so they are listed. One oversized
-  row must not stop its page from loading. If the upgrade cannot finish because storage is full, the
-  app says to free up space.
+  row must not stop its page from loading, and the read reports it as `too-large`, separate from
+  `unreadable`: its text is intact, so the inbox must not suggest it is damaged. If the upgrade
+  cannot finish because storage is full, the app says to free up space.
 
 ## Done When
 
