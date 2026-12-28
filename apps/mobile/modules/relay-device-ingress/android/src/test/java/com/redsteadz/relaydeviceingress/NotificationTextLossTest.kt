@@ -33,38 +33,35 @@ class NotificationTextLossTest {
   }
 
   @Test
-  fun `keeps expanded text instead of only the short line`() =
-    expectKnownLoss("ADR-0024: expanded text is never read") {
-      val expanded = "The complete message Android shows when the notification is expanded."
-      val view = NotificationEnvelopeFactory.view(
-        notification("Synthetic title", "Short preview", expanded)
-      )
+  fun `keeps expanded text instead of only the short line`() {
+    val expanded = "The complete message Android shows when the notification is expanded."
+    val view = NotificationEnvelopeFactory.view(
+      notification("Synthetic title", "Short preview", expanded)
+    )
 
-      assertTrue(
-        "Expanded text was dropped; the view kept only the short line",
-        view.body?.contains(expanded) == true
-      )
-    }
-
-  @Test
-  fun `keeps a title longer than 4096 characters`() =
-    expectKnownLoss("ADR-0024: title over 4096 characters is cut") {
-      val longTitle = "t".repeat(5_000)
-      val view = NotificationEnvelopeFactory.view(
-        notification(longTitle, "Short body")
-      )
-
-      assertEquals("Title was shortened", 5_000, view.subject?.length)
-    }
+    assertTrue(
+      "Expanded text was dropped; the view kept only the short line",
+      view.body?.contains(expanded) == true
+    )
+  }
 
   @Test
-  fun `keeps a body longer than 4096 characters`() =
-    expectKnownLoss("ADR-0024: body over 4096 characters is cut") {
-      val longBody = "b".repeat(5_000)
-      val view = NotificationEnvelopeFactory.view(
-        notification("Synthetic title", longBody)
-      )
+  fun `keeps a title longer than 4096 characters`() {
+    val longTitle = "t".repeat(5_000)
+    val view = NotificationEnvelopeFactory.view(
+      notification(longTitle, "Short body")
+    )
 
-      assertEquals("Body was shortened", 5_000, view.body?.length)
-    }
+    assertEquals("Title was shortened", 5_000, view.subject?.length)
+  }
+
+  @Test
+  fun `keeps a body longer than 4096 characters`() {
+    val longBody = "b".repeat(5_000)
+    val view = NotificationEnvelopeFactory.view(
+      notification("Synthetic title", longBody)
+    )
+
+    assertEquals("Body was shortened", 5_000, view.body?.length)
+  }
 }

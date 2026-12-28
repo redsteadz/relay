@@ -14,8 +14,9 @@ sources:
 
 # Android Notifications And SMS
 
-> [Product direction](../product/direction.md) overrides this page. The upload queue, its limits and
-> the thirty-day content limit described below are current code, and are due to be removed under
+> [Product direction](../product/direction.md) overrides this page. Step 1 keeps the temporary
+> upload queue while the permanent encrypted archive is the source of truth; uploads, sign-in and
+> the queue are removed in later steps under
 > [ADR-0024](../decisions/0024-local-only-keep-everything.md).
 
 Expo local modules provide Kotlin access unavailable in Expo Go. Relay uses a custom development or
@@ -29,19 +30,19 @@ view and follows the stronger gates in [action model](../architecture/action-mod
 Relay cannot stop a notification ringing; it can only clear one that has already rung. See
 [Acting On A Notification](#acting-on-a-notification).
 
-Relay skips a notification carrying `FLAG_GROUP_SUMMARY`. A grouped app must post a summary beside
-its children; that summary only aggregates content the children already carry and is rewritten
-whenever a child arrives, so capturing it duplicates observations without adding signal.
+Relay captures a notification carrying `FLAG_GROUP_SUMMARY` and archives it without queueing it for
+upload. Listing hides a summary while a child from the same group was captured, and shows it when no
+child was captured, so an application that posts only a summary is not lost.
 
-The notification envelope UUID is deterministic over the posting package, Android's notification key,
-and a SHA-256 fingerprint of the visible title and text. Package name namespaces the key so equal
-keys from different apps cannot collide. Unlike an SMS provider row, a notification key names a
-mutable slot rather than a fixed record: Android reuses one key while rewriting the notification in
-place. Identity over the key alone therefore returned an edited notification to the pipeline under an
-existing envelope ID carrying different facts, which deduplication rejects as
-`fact_integrity_conflict`. Including content keeps an unchanged redelivery idempotent and makes an
-edit its own observation. Post time is excluded so retrying one unchanged notification cannot mint a
-second identity, and two notifications sharing a key and visible content deduplicate to one capture.
+The notification envelope UUID is deterministic over the posting package, Android's notification
+key, every stored text field, group metadata, and post time (except for ongoing and progress
+notifications). Package name namespaces the key so equal keys from different apps cannot collide.
+Unlike an SMS provider row, a notification key names a mutable slot rather than a fixed record:
+Android reuses one key while rewriting the notification in place. Folding all stored text into the
+identity keeps an unchanged reconnect idempotent and lets an edit become its own observation. Post
+time makes a new posting a new arrival even when its text repeats; ongoing and progress
+notifications are the exception and are stored again only when their text changes. See
+[ADR-0011](../decisions/0011-notification-capture-identity.md).
 
 A notification is captured by two routes, deciding by one policy. `onNotificationPosted` delivers
 only what is posted while the listener is bound, so anything that arrived while it was unbound -- an
@@ -62,30 +63,32 @@ structurally identified one through `MessagingStyle`, and reports nothing when a
 nothing structured. The notification title is never reported as a sender; it is the headline every
 notification has, not a party the posting application named.
 
-What a capture said therefore stays on the device that captured it. Beside the upload queue, and
-under the same per-tenant Keystore key, the adapter keeps a minimized copy of the visible title and
-text. It is stored separately from the queue so acknowledging an upload does not also remove the
-tenant's ability to read what was captured, and it is bounded by storage rather than by the server's
-raw-payload deadline: thirty days, 2000 items, and 4 MiB per tenant, oldest dropped first. The
-inbox reads it through `getRetainedCaptureContent` for a prepared tenant, decrypting on demand, and
-never writes it to logs, JavaScript storage, or the network. A row that fails to decrypt is deleted
-rather than guessed at.
+What a capture said therefore stays on the device that captured it. The permanent encrypted archive
+keeps every text field Android supplies whole: title, short and expanded text, conversation and
+historic messages, text lines, subtext, summary, senders, package id, notification key, group key,
+summary flag, post and capture times. Uploads still carry the older envelope fields and length
+limits. The inbox reads the record through `getRetainedCaptureContent` (and, from slice 3,
+`getArchivePage`) for a prepared tenant, decrypting on demand, and never writes it to logs,
+JavaScript storage, or the network. A row that fails to decrypt stays in the archive marked
+unreadable rather than being deleted, and a failed archive or read-back never lets a quiet rule clear
+the notification.
 
-The native capture queue stores only AES-256-GCM ciphertext in SQLite. Its per-tenant key is
-non-exportable Android Keystore material, and tenant/envelope identity is authenticated as associated
-data. Capture adapters assign the envelope UUID once before enqueueing. The queue retains that UUID
-across process restarts and retries, expires items seven days after capture, and enters an explicit
-failed state for terminal responses or exhausted retries. It is bounded to 500 items and 2 MiB per
-tenant. A device item is deleted only when `/api/ingest` returns `202` with a validated
-`{ accepted: true, durable: true, id }` acknowledgement for the same envelope. Sign-out and device
-revocation delete the Keystore key before deleting tenant rows, so an interrupted clear cannot leave
-decryptable source data.
+The native stores use AES-256-GCM ciphertext in SQLite under a per-tenant key that is
+non-exportable Android Keystore material; tenant/envelope identity is authenticated as associated
+data. Capture adapters assign the envelope UUID once before archiving and enqueueing. The permanent
+`capture_archive` keeps the encrypted envelope and the full device record with no expiry, count cap
+or delete path, and a capture is saved only after the archive write can be read back. The legacy
+upload queue holds temporary pointer rows for the upload path: it retains the UUID across restarts
+and retries, expires rows seven days after capture, enters an explicit failed state for terminal
+responses or exhausted retries, and deletes a row only when `/api/ingest` returns `202` with a
+validated `{ accepted: true, durable: true, id }` acknowledgement for the same envelope. None of
+those queue operations removes an archived capture. Only an explicit account deletion removes the
+Keystore key and tenant rows; sign-out, switching accounts and device revocation never do.
 
 Capture survives a closed app; delivery used to not. The listener is bound by the system, so the
-encrypted queue fills whether or not Relay is running, but `syncDeviceCaptures` ran only on mount and
-on `AppState` becoming `active`. A capture therefore waited for the reader to open Relay, and the
-queue expires items seven days after capture, so a reader who did not open the app for a week lost
-them silently. Delivery now also runs from a WorkManager-backed headless JavaScript task
+encrypted archive fills whether or not Relay is running, but `syncDeviceCaptures` ran only on mount
+and on `AppState` becoming `active`. Delivery now also runs from a WorkManager-backed headless
+JavaScript task
 (`expo-background-task`) calling the same `syncDeviceCaptures`, so there is one upload path with two
 triggers. It is opt-in, described on the Sources screen, and unregistered rather than short-circuited
 when switched off. WorkManager's floor is a fifteen-minute inexact interval and Doze stretches it
@@ -265,9 +268,12 @@ duplicate captures.
 Provider `_ID` is the source `externalId`. The envelope UUID is deterministic over `sms`, a random
 installation-local source account UUID, and that provider ID. This prevents retries or a broadcast
 follow-up from changing identity and prevents equal row numbers on two phones from colliding. The
-`SMS_RECEIVED` receiver never treats broadcast PDU content as a durable record; it schedules a short
-provider follow-up, which creates envelopes only after the message has a provider ID. Foreground and
-app-resume sync uses the same reader and identity path.
+encrypted device record keeps the whole SMS body, sender, date and provider row ID without
+shortening; the upload envelope keeps the earlier 32,768-character bound. The inbox cursor advances
+only after the archive write and read-back succeed, so a full disk or failed save leaves the row to
+retry. The `SMS_RECEIVED` receiver never treats broadcast PDU content as a durable record; it
+schedules a short provider follow-up, which creates envelopes only after the message has a provider
+ID. Foreground and app-resume sync uses the same reader and identity path.
 
 Every provider query and cursor iteration rechecks both permissions. A missing or revoked permission
 persistently pauses capture before returning, so restoring permission does not silently resume reads.

@@ -13,7 +13,8 @@ internal data class SmsProviderMessage(
 )
 
 internal object SmsEnvelopeFactory {
-  private const val MAX_BODY_LENGTH = 32_768
+  private const val MAX_UPLOAD_BODY_LENGTH = 32_768
+  private const val MAX_UPLOAD_SENDER_LENGTH = 1024
 
   fun create(
     message: SmsProviderMessage,
@@ -35,12 +36,21 @@ internal object SmsEnvelopeFactory {
       .put("capturedAt", Instant.ofEpochMilli(capturedAt).toString())
       .put("source", source)
       .put("attributes", JSONObject())
-    if (message.sender.isNotBlank()) envelope.put("sender", message.sender.take(1024))
-    if (message.body.isNotBlank()) envelope.put("body", message.body.take(MAX_BODY_LENGTH))
-    // SMS already names its sender structurally, so the device copy keeps the message text only.
+    // The upload envelope keeps today's bounds; the encrypted device record below keeps it whole.
+    if (message.sender.isNotBlank()) {
+      envelope.put("sender", message.sender.take(MAX_UPLOAD_SENDER_LENGTH))
+    }
+    if (message.body.isNotBlank()) {
+      envelope.put("body", message.body.take(MAX_UPLOAD_BODY_LENGTH))
+    }
     val content = JSONObject()
-    if (message.body.isNotBlank()) content.put("body", message.body.take(MAX_BODY_LENGTH))
+    if (message.sender.isNotBlank()) content.put("sender", message.sender)
+    if (message.body.isNotBlank()) content.put("body", message.body)
+    content.put("providerId", message.providerId)
+    content.put("occurredAt", Instant.ofEpochMilli(message.occurredAt.coerceAtLeast(0)).toString())
+    content.put("capturedAt", Instant.ofEpochMilli(capturedAt).toString())
+    content.put("accountId", sourceAccountId)
+    content.put("sourceKind", "sms")
     return CapturedNotification(id, capturedAt, envelope.toString(), content.toString())
   }
 }
-

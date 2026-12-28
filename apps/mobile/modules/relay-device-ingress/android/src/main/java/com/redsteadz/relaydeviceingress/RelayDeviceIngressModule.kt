@@ -352,7 +352,7 @@ class RelayDeviceIngressModule : Module() {
           // Quieting waits for the save: a deferred act is authorized only while the capture is in
           // the permanent archive. The archive was committed before the pending outcome was
           // recorded, so a missing row means this is not something Relay saved and may act on.
-          val archived = !acting || queue.hasArchived(tenantId, envelopeId)
+          val archived = !acting || queue.archivedCopyReadable(tenantId, envelopeId)
           // The key is looked up before the verdict is written, because a notification that is gone
           // gets a different verdict. Recorded before acting either way, so a crash in between
           // leaves a record of an act that did not happen rather than an act with no record.
@@ -421,6 +421,7 @@ class RelayDeviceIngressModule : Module() {
         // stay in place in the archive, local store and per-tenant settings; nothing is cleared.
         NotificationCaptureStateLock.preparedTenantId = tenantId
       }
+      RelayNotificationListenerService.retryPendingCaptures()
     }
 
     AsyncFunction("configureSmsCapture") {
@@ -470,6 +471,7 @@ class RelayDeviceIngressModule : Module() {
     AsyncFunction("getReadyCaptures") { tenantId: String, now: Double, generation: Double ->
       synchronized(NotificationCaptureStateLock) {
         requirePreparedCaptureTenant(tenantId, generation)
+        RelayNotificationListenerService.retryPendingCaptures()
         val context = requireNotNull(appContext.reactContext).applicationContext
         queue.ready(tenantId, now.toLong(), SmsPermissions.areDeclared(context))
       }

@@ -1,6 +1,8 @@
 package com.redsteadz.relaydeviceingress
 
 import android.app.Notification
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
@@ -13,6 +15,10 @@ import android.service.notification.StatusBarNotification
  * in principle.
  */
 private const val SNOOZE_DURATION_MS = 2L * 60 * 60 * 1000
+
+/** How soon a failed save is tried again, and the longest wait between tries. */
+private const val CAPTURE_RETRY_INITIAL_DELAY_MS = 1_000L
+private const val CAPTURE_RETRY_MAX_DELAY_MS = 60_000L
 
 class RelayNotificationListenerService : NotificationListenerService() {
   /**
@@ -55,7 +61,22 @@ class RelayNotificationListenerService : NotificationListenerService() {
      * close a candidate that may still be sitting there.
      */
     fun postedEnvelopeIds(): Set<String>? = bound?.shadeIdentities()
+
+    /**
+     * Retries captures whose archive save failed once space or the database is available again.
+     *
+     * Called by the app on launch and sync so a bound listener does not wait for Android to rebind
+     * before recapturing what is still on screen.
+     */
+    fun retryPendingCaptures() {
+      bound?.retryPendingCapturesInternal()
+    }
   }
+
+  private val retryHandler by lazy { Handler(Looper.getMainLooper()) }
+  private val retryRunnable = Runnable { retryPendingCapturesInternal() }
+  private val failedCaptures = LinkedHashMap<String, StatusBarNotification>()
+  private var retryDelayMs = CAPTURE_RETRY_INITIAL_DELAY_MS
 
   override fun onListenerConnected() {
     NotificationDebugDiagnostics.event("listener connected")
@@ -71,11 +92,14 @@ class RelayNotificationListenerService : NotificationListenerService() {
   override fun onDestroy() {
     // `onListenerDisconnected` is not guaranteed on every teardown, and a reference to a destroyed
     // service would act on a shade it can no longer read.
+    retryHandler.removeCallbacks(retryRunnable)
+    failedCaptures.clear()
     bound = null
     super.onDestroy()
   }
 
   override fun onNotificationPosted(notification: StatusBarNotification) {
+    bound = this
     synchronized(NotificationCaptureStateLock) {
       NotificationDebugDiagnostics.event("notification posted package=${notification.packageName}")
       val configuration = enabledConfiguration() ?: return
@@ -98,9 +122,16 @@ class RelayNotificationListenerService : NotificationListenerService() {
         saved = false
         NotificationDebugDiagnostics.failure("capture archive write threw an exception", error)
       }
-      // Only after the archive commit. Clearing a notification Relay failed to save would destroy
-      // the only copy of something the reader asked it to keep.
-      if (saved) actIfAuthorized(configuration, notification)
+      if (!saved) {
+        rememberFailedCapture(notification)
+        scheduleRetry()
+      }
+      // Only after the archive commit and read-back. Clearing a notification Relay failed to save
+      // would destroy the only copy of something the reader asked it to keep.
+      if (saved) {
+        actIfAuthorized(configuration, notification)
+        if (failedCaptures.isNotEmpty()) retryPendingCapturesInternal()
+      }
     }
   }
 
@@ -137,7 +168,8 @@ class RelayNotificationListenerService : NotificationListenerService() {
       // notification's text, not its actions or its session, so the inbox copy of a call cannot
       // answer it and the copy of a route cannot resume it. Everywhere else, clearing a
       // notification costs the row and not the information -- which is what ADR-0021 rests on --
-      // and this is the one place that is untrue, so it is the one place still refused.
+      // and this is the one place that is untrue, so it is the one place still refused. Only
+      // FLAG_ONGOING_EVENT is checked here, matching what quiet rules cleared before step 1.
       if (notification.notification.flags and Notification.FLAG_ONGOING_EVENT != 0) return
 
       val visible = NotificationEnvelopeFactory.view(notification.notification)
@@ -149,13 +181,7 @@ class RelayNotificationListenerService : NotificationListenerService() {
       )
       if (outcome.decision == SilenceDecision.IGNORED) return
 
-      val envelopeId = NotificationEnvelopeFactory.envelopeId(
-        notification.packageName,
-        notification.key,
-        visible.subject,
-        visible.body,
-        visible.sender
-      )
+      val envelopeId = NotificationEnvelopeFactory.envelopeId(notification)
       CaptureQueueStore(applicationContext).use { queue ->
         queue.recordSilenceOutcome(
           configuration.tenantId,
@@ -184,10 +210,11 @@ class RelayNotificationListenerService : NotificationListenerService() {
   /**
    * Re-derives capture identity across the shade to find one notification again.
    *
-   * The same function that built the identity, over the same three visible values, so an unchanged
-   * notification yields the identity it was recorded under. An edited one does not, and that is
-   * correct: the reader's rule was judged against what the notification said at the time, and the
-   * replacement is a different observation that the live path decides about on its own.
+   * The same function that built the identity, over the same posting slot and stored text fields, so
+   * an unchanged notification yields the identity it was recorded under. An edited or reposted one
+   * yields a new identity, which is correct: the reader's rule was judged against what the
+   * notification said at the time, and the replacement is a different observation that the live
+   * path decides about on its own.
    */
   private fun keyFor(envelopeId: String): String? =
     shade()?.firstOrNull { notification -> identify(notification) == envelopeId }?.key
@@ -196,16 +223,8 @@ class RelayNotificationListenerService : NotificationListenerService() {
   private fun shadeIdentities(): Set<String>? =
     shade()?.map { notification -> identify(notification) }?.toSet()
 
-  private fun identify(notification: StatusBarNotification): String {
-    val visible = NotificationEnvelopeFactory.view(notification.notification)
-    return NotificationEnvelopeFactory.envelopeId(
-      notification.packageName,
-      notification.key,
-      visible.subject,
-      visible.body,
-      visible.sender
-    )
-  }
+  private fun identify(notification: StatusBarNotification): String =
+    NotificationEnvelopeFactory.envelopeId(notification)
 
   /** Android refuses this until the binding it announced is fully established. */
   private fun shade(): List<StatusBarNotification>? =
@@ -277,23 +296,107 @@ class RelayNotificationListenerService : NotificationListenerService() {
         } ?: return
 
       var captured = 0
+      var failed = false
       try {
         CaptureQueueStore(applicationContext).use { queue ->
           // Oldest first, so a sweep enqueues in the order the notifications arrived rather than in
           // whatever order Android happens to return them.
           for (notification in active.sortedBy { it.postTime }) {
             if (!capturable(notification, configuration)) continue
-            if (capture(queue, configuration.tenantId, notification, skipRecorded = true)) {
-              captured += 1
+            try {
+              if (capture(queue, configuration.tenantId, notification, skipRecorded = true)) {
+                captured += 1
+              }
+              val id = NotificationEnvelopeFactory.envelopeId(notification)
+              failedCaptures.remove(id)
+            } catch (error: RuntimeException) {
+              failed = true
+              NotificationDebugDiagnostics.failure("capture of posted notification failed", error)
+              rememberFailedCapture(notification)
             }
           }
         }
       } catch (error: RuntimeException) {
+        failed = true
         NotificationDebugDiagnostics.failure("active notification sweep threw an exception", error)
       }
+      if (failed) scheduleRetry() else if (failedCaptures.isEmpty()) resetRetry()
       NotificationDebugDiagnostics.event(
         "swept already-posted notifications found=${active.size} captured=$captured"
       )
+    }
+  }
+
+  private fun rememberFailedCapture(notification: StatusBarNotification) {
+    try {
+      failedCaptures[NotificationEnvelopeFactory.envelopeId(notification)] = notification
+    } catch (error: RuntimeException) {
+      NotificationDebugDiagnostics.failure("failed capture could not be identified", error)
+    }
+  }
+
+  private fun scheduleRetry() {
+    retryHandler.removeCallbacks(retryRunnable)
+    retryHandler.postDelayed(retryRunnable, retryDelayMs)
+    retryDelayMs = minOf(retryDelayMs * 2, CAPTURE_RETRY_MAX_DELAY_MS)
+  }
+
+  private fun resetRetry() {
+    retryHandler.removeCallbacks(retryRunnable)
+    retryDelayMs = CAPTURE_RETRY_INITIAL_DELAY_MS
+  }
+
+  /**
+   * Tries the notifications whose save failed again, and clears each as soon as it is archived.
+   *
+   * Kept separate from `onListenerConnected` so a failure caused by a full disk recovers as soon as
+   * saving works again, through the retry timer or the app foregrounding, without waiting for
+   * Android to drop and reconnect the listener.
+   */
+  internal fun retryPendingCapturesInternal() {
+    synchronized(NotificationCaptureStateLock) {
+      if (failedCaptures.isEmpty()) {
+        resetRetry()
+        return
+      }
+      val configuration = captureConfiguration() ?: return
+      var captured = 0
+      var failed = false
+      val savedForQuiet = mutableListOf<StatusBarNotification>()
+      try {
+        CaptureQueueStore(applicationContext).use { queue ->
+          val iterator = failedCaptures.entries.iterator()
+          while (iterator.hasNext()) {
+            val notification = iterator.next().value
+            if (!capturable(notification, configuration)) {
+              iterator.remove()
+              continue
+            }
+            try {
+              if (capture(queue, configuration.tenantId, notification)) {
+                iterator.remove()
+                captured += 1
+                savedForQuiet += notification
+              }
+            } catch (error: RuntimeException) {
+              failed = true
+              NotificationDebugDiagnostics.failure("capture retry failed", error)
+            }
+          }
+        }
+      } catch (error: RuntimeException) {
+        failed = true
+        NotificationDebugDiagnostics.failure("capture retry store failed", error)
+      }
+      if (captured > 0) {
+        NotificationDebugDiagnostics.event("recaptured notifications count=$captured")
+        CaptureEventBridge.captureEnqueued("notification")
+        ImmediateDelivery.request(applicationContext)
+        // The live post could not be quieted because the save failed. Now that the archive is
+        // readable, the rule that was authorized for it can finish.
+        for (notification in savedForQuiet) actIfAuthorized(configuration, notification)
+      }
+      if (failed || failedCaptures.isNotEmpty()) scheduleRetry() else resetRetry()
     }
   }
 
@@ -340,8 +443,6 @@ class RelayNotificationListenerService : NotificationListenerService() {
     when (decision) {
       NotificationCaptureDecision.OWN_NOTIFICATION ->
         NotificationDebugDiagnostics.event("skipped relay's own notification")
-      NotificationCaptureDecision.GROUP_SUMMARY ->
-        NotificationDebugDiagnostics.event("skipped group summary")
       NotificationCaptureDecision.PACKAGE_NOT_ALLOWED,
       NotificationCaptureDecision.CAPTURE ->
         NotificationDebugDiagnostics.event(
@@ -377,14 +478,29 @@ class RelayNotificationListenerService : NotificationListenerService() {
       "notification",
       capture.capturedAt,
       capture.json,
-      capture.content
+      capture.content,
+      groupKey = capture.groupKey,
+      groupSummary = capture.groupSummary
     )
-    try {
-      queue.enqueue(tenantId, capture.envelopeId, "notification", capture.capturedAt, capture.json)
-    } catch (error: RuntimeException) {
-      // The archive is already committed. A full or failing upload queue must not turn a saved
-      // message into a failed capture or block quieting.
-      NotificationDebugDiagnostics.failure("capture queue enqueue failed after archive commit", error)
+    // A notification counts as saved only when the archived copy can be read back. Otherwise the
+    // caller keeps the notification and retries, and a quiet rule never treats existence as proof.
+    if (!queue.archivedCopyReadable(tenantId, capture.envelopeId)) {
+      throw IllegalStateException("capture_archive_readback_failed")
+    }
+    if (capture.groupSummary) {
+      // Group summaries are archived like any other capture but not queued for upload; listing
+      // hides one when a child from its group was captured.
+      NotificationDebugDiagnostics.event("group summary archived without upload")
+    } else {
+      try {
+        queue.enqueue(tenantId, capture.envelopeId, "notification", capture.capturedAt, capture.json)
+      } catch (error: RuntimeException) {
+        // The archive is already committed. A full or failing upload queue must not turn a saved
+        // message into a failed capture or block quieting.
+        NotificationDebugDiagnostics.failure(
+          "capture queue enqueue failed after archive commit", error
+        )
+      }
     }
     return true
   }

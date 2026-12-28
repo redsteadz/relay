@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import org.json.JSONObject
 
 internal const val CAPTURE_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
 
@@ -54,7 +55,7 @@ internal const val PENDING_SILENCE_DECISION = "awaiting-model"
 internal const val SILENCE_OUTCOME_MAX_PENDING = 96
 
 internal class CaptureQueueStore(context: Context) :
-  SQLiteOpenHelper(context, "relay-capture.db", null, 5) {
+  SQLiteOpenHelper(context, "relay-capture.db", null, 6) {
   private val crypto = CaptureQueueCrypto()
 
   /**
@@ -113,6 +114,8 @@ internal class CaptureQueueStore(context: Context) :
         content_ciphertext BLOB,
         completeness TEXT NOT NULL DEFAULT 'complete'
           CHECK(completeness IN ('complete','incomplete','derived-only')),
+        group_key TEXT,
+        group_summary INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (tenant_id, envelope_id)
       )
     """.trimIndent())
@@ -123,6 +126,10 @@ internal class CaptureQueueStore(context: Context) :
     db.execSQL(
       "CREATE INDEX IF NOT EXISTS capture_archive_captured " +
         "ON capture_archive(captured_at DESC, envelope_id DESC)"
+    )
+    db.execSQL(
+      "CREATE INDEX IF NOT EXISTS capture_archive_group " +
+        "ON capture_archive(tenant_id, group_key, group_summary)"
     )
     db.execSQL("""
       CREATE TABLE IF NOT EXISTS silence_outcome_history (
@@ -197,6 +204,14 @@ internal class CaptureQueueStore(context: Context) :
     if (oldVersion < 5) {
       createArchiveTables(db)
       migrateLegacyRows(db)
+    }
+    if (oldVersion >= 5 && oldVersion < 6) {
+      db.execSQL("ALTER TABLE capture_archive ADD COLUMN group_key TEXT")
+      db.execSQL("ALTER TABLE capture_archive ADD COLUMN group_summary INTEGER NOT NULL DEFAULT 0")
+      db.execSQL(
+        "CREATE INDEX IF NOT EXISTS capture_archive_group " +
+          "ON capture_archive(tenant_id, group_key, group_summary)"
+      )
     }
   }
 
@@ -410,13 +425,24 @@ internal class CaptureQueueStore(context: Context) :
     return mapOf("observed" to observed, "matched" to matched)
   }
 
+  private data class ExistingArchiveRow(
+    val sourceKind: String,
+    val envelopeNonce: ByteArray?,
+    val envelopeCiphertext: ByteArray?,
+    val contentNonce: ByteArray?,
+    val contentCiphertext: ByteArray?,
+    val completeness: String,
+    val groupKey: String?,
+    val groupSummary: Boolean,
+  )
+
   /**
    * Writes one capture into the permanent archive before anything else touches it.
    *
-   * Both the upload envelope and the retained content are encrypted under the tenant's Keystore
-   * key and stored here with no expiry and no cap. An existing row is never overwritten or
-   * shortened; a later call can only fill a missing half (for example a content row for a migrated
-   * queue-only capture). A failure throws so the caller keeps the notification and never quiets it.
+   * Both the upload envelope and the device record are encrypted under the tenant's Keystore key
+   * and stored here with no expiry and no cap. An existing row is never overwritten or shortened; a
+   * later call can only fill a missing half (for example a content row for a migrated queue-only
+   * capture). A failure throws so the caller keeps the notification and never quiets it.
    */
   fun archiveCapture(
     tenantId: String,
@@ -424,7 +450,9 @@ internal class CaptureQueueStore(context: Context) :
     sourceKind: String,
     capturedAt: Long,
     envelopeJson: String?,
-    contentJson: String?
+    contentJson: String?,
+    groupKey: String? = null,
+    groupSummary: Boolean = false,
   ) {
     require(sourceKind == "notification" || sourceKind == "sms" || sourceKind == "unknown") {
       "capture_source_invalid"
@@ -440,7 +468,11 @@ internal class CaptureQueueStore(context: Context) :
     try {
       val existing = writableDatabase.query(
         "capture_archive",
-        arrayOf("source_kind", "envelope_nonce", "content_nonce", "completeness"),
+        arrayOf(
+          "source_kind", "envelope_nonce", "envelope_ciphertext",
+          "content_nonce", "content_ciphertext", "completeness",
+          "group_key", "group_summary"
+        ),
         "tenant_id=? AND envelope_id=?",
         arrayOf(tenantId, envelopeId),
         null,
@@ -449,7 +481,16 @@ internal class CaptureQueueStore(context: Context) :
         "1"
       ).use { cursor ->
         if (!cursor.moveToFirst()) null
-        else Triple(cursor.getString(0), !cursor.isNull(1), !cursor.isNull(2)) to cursor.getString(3)
+        else ExistingArchiveRow(
+          sourceKind = cursor.getString(0),
+          envelopeNonce = if (cursor.isNull(1)) null else cursor.getBlob(1),
+          envelopeCiphertext = if (cursor.isNull(2)) null else cursor.getBlob(2),
+          contentNonce = if (cursor.isNull(3)) null else cursor.getBlob(3),
+          contentCiphertext = if (cursor.isNull(4)) null else cursor.getBlob(4),
+          completeness = cursor.getString(5),
+          groupKey = if (cursor.isNull(6)) null else cursor.getString(6),
+          groupSummary = cursor.getInt(7) != 0,
+        )
       }
       if (existing == null) {
         val values = ContentValues().apply {
@@ -471,16 +512,22 @@ internal class CaptureQueueStore(context: Context) :
             if (encryptedEnvelope != null && encryptedContent != null) ARCHIVE_COMPLETE
             else ARCHIVE_INCOMPLETE
           )
+          if (groupKey != null) put("group_key", groupKey)
+          put("group_summary", if (groupSummary) 1 else 0)
         }
         writableDatabase.insertWithOnConflict(
           "capture_archive", null, values, SQLiteDatabase.CONFLICT_IGNORE
         )
       } else {
-        val (identity, _) = existing
-        val (oldKind, hasEnvelope, hasContent) = identity
+        val hasEnvelope = existing.envelopeNonce != null && existing.envelopeCiphertext != null
+        val hasContent = existing.contentNonce != null && existing.contentCiphertext != null
         val fillEnvelope = !hasEnvelope && encryptedEnvelope != null
         val fillContent = !hasContent && encryptedContent != null
-        if (fillEnvelope || fillContent) {
+        val updateKind = existing.sourceKind == "unknown" && sourceKind != "unknown"
+        val updateGroup =
+          (groupKey != null && existing.groupKey == null) ||
+            (groupSummary && !existing.groupSummary)
+        if (fillEnvelope || fillContent || updateKind || updateGroup) {
           val values = ContentValues().apply {
             if (fillEnvelope) {
               put("envelope_nonce", encryptedEnvelope!!.nonce)
@@ -490,20 +537,20 @@ internal class CaptureQueueStore(context: Context) :
               put("content_nonce", encryptedContent!!.nonce)
               put("content_ciphertext", encryptedContent.ciphertext)
             }
-            if (oldKind == "unknown" && sourceKind != "unknown") put("source_kind", sourceKind)
+            if (updateKind) put("source_kind", sourceKind)
+            if (groupKey != null && existing.groupKey == null) put("group_key", groupKey)
+            if (groupSummary) put("group_summary", 1)
             if (totalBytes > 0) put("byte_count", totalBytes)
-            put(
-              "completeness",
-              if ((hasEnvelope || fillEnvelope) && (hasContent || fillContent)) ARCHIVE_COMPLETE
-              else ARCHIVE_INCOMPLETE
-            )
+            if (fillEnvelope || fillContent) {
+              val completeness = when {
+                (hasEnvelope || fillEnvelope) && (hasContent || fillContent) -> ARCHIVE_COMPLETE
+                existing.completeness == ARCHIVE_DERIVED_ONLY && !hasEnvelope && !hasContent ->
+                  ARCHIVE_DERIVED_ONLY
+                else -> ARCHIVE_INCOMPLETE
+              }
+              put("completeness", completeness)
+            }
           }
-          writableDatabase.update(
-            "capture_archive", values, "tenant_id=? AND envelope_id=?",
-            arrayOf(tenantId, envelopeId)
-          )
-        } else if (oldKind == "unknown" && sourceKind != "unknown") {
-          val values = ContentValues().apply { put("source_kind", sourceKind) }
           writableDatabase.update(
             "capture_archive", values, "tenant_id=? AND envelope_id=?",
             arrayOf(tenantId, envelopeId)
@@ -515,6 +562,47 @@ internal class CaptureQueueStore(context: Context) :
       writableDatabase.endTransaction()
     }
   }
+
+  /**
+   * Whether an archived capture can be decrypted and parsed back right now.
+   *
+   * The archive write is the save only when this is true. A row that cannot be read back is never
+   * deleted; it stays for a later retry and prevents a quiet rule from treating existence as proof
+   * that a good copy exists.
+   */
+  fun archivedCopyReadable(tenantId: String, envelopeId: String): Boolean =
+    readableDatabase.query(
+      "capture_archive",
+      arrayOf(
+        "envelope_nonce", "envelope_ciphertext", "content_nonce", "content_ciphertext"
+      ),
+      "tenant_id=? AND envelope_id=?",
+      arrayOf(tenantId, envelopeId),
+      null,
+      null,
+      null,
+      "1"
+    ).use { cursor ->
+      if (!cursor.moveToFirst()) return@use false
+      if (cursor.isNull(0) || cursor.isNull(1) || cursor.isNull(2) || cursor.isNull(3)) {
+        return@use false
+      }
+      try {
+        val envelope = JSONObject(
+          crypto.decrypt(
+            tenantId, envelopeId, EncryptedCapture(cursor.getBlob(1), cursor.getBlob(0))
+          ).toString(Charsets.UTF_8)
+        )
+        JSONObject(
+          crypto.decrypt(
+            tenantId, envelopeId, EncryptedCapture(cursor.getBlob(3), cursor.getBlob(2))
+          ).toString(Charsets.UTF_8)
+        )
+        envelope.optString("id", envelopeId) == envelopeId
+      } catch (_: Exception) {
+        false
+      }
+    }
 
   /**
    * Keeps what a capture said in the permanent archive.
@@ -687,13 +775,27 @@ internal class CaptureQueueStore(context: Context) :
     limit: Int
   ): Map<String, Any> {
     val bounded = limit.coerceIn(1, 200)
+    val summaryFilter = """
+      NOT (
+        group_summary = 1
+        AND group_key IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM capture_archive child
+          WHERE child.tenant_id = capture_archive.tenant_id
+            AND child.group_key = capture_archive.group_key
+            AND child.group_summary = 0
+        )
+      )
+    """.trimIndent()
     val selection: String
     val args: Array<String>
     if (beforeCapturedAt == null || beforeId == null) {
-      selection = "tenant_id=?"
+      selection = "tenant_id=? AND $summaryFilter"
       args = arrayOf(tenantId)
     } else {
-      selection = "tenant_id=? AND (captured_at < ? OR (captured_at = ? AND envelope_id < ?))"
+      selection =
+        "tenant_id=? AND (captured_at < ? OR (captured_at = ? AND envelope_id < ?)) AND " +
+          summaryFilter
       args = arrayOf(tenantId, beforeCapturedAt.toString(), beforeCapturedAt.toString(), beforeId)
     }
     val rows = mutableListOf<Map<String, Any>>()

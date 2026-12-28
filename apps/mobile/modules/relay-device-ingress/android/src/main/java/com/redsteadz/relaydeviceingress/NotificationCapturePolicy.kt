@@ -1,7 +1,5 @@
 package com.redsteadz.relaydeviceingress
 
-import android.app.Notification
-
 /**
  * Why a notification was or was not captured.
  *
@@ -11,7 +9,6 @@ import android.app.Notification
 internal enum class NotificationCaptureDecision {
   CAPTURE,
   OWN_NOTIFICATION,
-  GROUP_SUMMARY,
   PACKAGE_NOT_ALLOWED
 }
 
@@ -23,6 +20,10 @@ internal enum class NotificationCaptureDecision {
  * both must apply exactly one policy; a sweep that decided for itself what to capture would be a
  * second set of rules to keep in step with the first. And the decision is the part worth testing,
  * which it cannot be while it needs a `StatusBarNotification` and a running service.
+ *
+ * Group summaries are captured like any other notification. They are archived without being queued
+ * for upload, and listing hides a summary only when a child from the same group was captured, so an
+ * application that posts only a summary still has its message kept.
  */
 internal object NotificationCapturePolicy {
   fun decide(
@@ -32,12 +33,6 @@ internal object NotificationCapturePolicy {
     allowedPackages: Set<String>
   ): NotificationCaptureDecision {
     if (postingPackage == relayPackage) return NotificationCaptureDecision.OWN_NOTIFICATION
-    // A grouped app must post a summary alongside its children. The summary only aggregates content
-    // the children already carry, and it is rewritten on every new child, so capturing it duplicates
-    // observations and churns identity for no added signal.
-    if (notificationFlags and Notification.FLAG_GROUP_SUMMARY != 0) {
-      return NotificationCaptureDecision.GROUP_SUMMARY
-    }
     if (postingPackage !in allowedPackages) return NotificationCaptureDecision.PACKAGE_NOT_ALLOWED
     return NotificationCaptureDecision.CAPTURE
   }

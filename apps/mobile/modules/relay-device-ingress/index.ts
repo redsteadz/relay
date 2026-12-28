@@ -53,12 +53,8 @@ const buildVariant: RelayBuildVariant =
 
 export type RetainedCaptureContent = { body?: string; subject?: string };
 
-const RETAINED_TEXT_MAX_LENGTH = 4096;
-
-function boundedText(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 && value.length <= RETAINED_TEXT_MAX_LENGTH
-    ? value
-    : undefined;
+function storedText(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 /** Content the device kept for itself. Parsed defensively; a malformed row is dropped, not shown. */
@@ -71,8 +67,8 @@ function parseRetainedContent(raw: string): RetainedCaptureContent | undefined {
   }
   if (typeof value !== "object" || value === null) return undefined;
   const record = value as Record<string, unknown>;
-  const body = boundedText(record.body);
-  const subject = boundedText(record.subject);
+  const body = storedText(record.body);
+  const subject = storedText(record.subject);
   if (body === undefined && subject === undefined) return undefined;
   return { ...(body === undefined ? {} : { body }), ...(subject === undefined ? {} : { subject }) };
 }

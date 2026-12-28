@@ -50,21 +50,21 @@ class NotificationCapturePolicyTest {
     )
   }
 
-  // The summary only aggregates content its children already carry and is rewritten whenever a
-  // child arrives, so capturing it duplicates observations without adding signal.
+  // Summaries are stored too, so an application that posts only a summary is not lost. Listing
+  // hides a summary when a child from its group was captured.
   @Test
-  fun `a group summary is refused even from an allowlisted application`() {
+  fun `a group summary is captured from an allowlisted application`() {
     assertEquals(
-      NotificationCaptureDecision.GROUP_SUMMARY,
+      NotificationCaptureDecision.CAPTURE,
       NotificationCapturePolicy.decide(gmail, relay, Notification.FLAG_GROUP_SUMMARY, allowed)
     )
   }
 
   @Test
-  fun `a summary flag set alongside other flags is still a summary`() {
+  fun `a summary flag set alongside other flags is captured too`() {
     val flags = Notification.FLAG_GROUP_SUMMARY or Notification.FLAG_AUTO_CANCEL
     assertEquals(
-      NotificationCaptureDecision.GROUP_SUMMARY,
+      NotificationCaptureDecision.CAPTURE,
       NotificationCapturePolicy.decide(gmail, relay, flags, allowed)
     )
   }
