@@ -34,8 +34,17 @@ The product owner picked **Bento** on 2026-12-28, from three directions: a light
 tiles of different sizes, solid blocks of color, large icons and the least text. Before a screen is
 built in it, the design settles these points:
 
-- **One meaning per color.** The sketch used the same colors for inbox filters and for categories.
-  State and category must be told apart without reading.
+- **Vivid color stays.** The product owner reviewed a version where color marked state only and
+  rejected it as too muted (2026-12-28). Summary tiles, app tiles and categories keep the bright
+  palette of the picked sketch, in light and dark. A color may repeat, so state is always also told
+  by its icon and word.
+- **Real app icons.** A notification shows the icon of the application that sent it, read from the
+  phone. Relay does not pick a symbol to stand for an application. An application whose icon can no
+  longer be read shows its first letter on a colored tile.
+- **One "Needs you".** It replaces the separate Needs you and Review lists. It holds what has a date
+  or deadline and what Relay could not resolve, and each row says which in a few words.
+- **A Filter button** in every inbox list narrows that list further. Active filters stay visible and
+  can be removed one at a time.
 - **A dark version,** since the sketch was light only.
 - **No Approve or Skip.** Provider actions are paused ([Product direction](../product/direction.md)).
 - **Readable sizes.** Text follows the phone's font size setting, and tiles grow with it.
