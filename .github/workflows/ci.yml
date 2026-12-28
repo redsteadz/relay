@@ -62,7 +62,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      # ubuntu-latest already ships the Android SDK at $ANDROID_HOME, with sdkmanager in
+      # cmdline-tools/latest. setup-android@v3 fails on current SDK repositories because its
+      # legacy `tools` package was removed.
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"'
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:android
