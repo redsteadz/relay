@@ -299,8 +299,10 @@ Its limits are deliberate and stated where they apply:
 - #176 needs two mounted inbox hooks and #175 needs more than 200 current classifications; neither is
   reachable here yet (#198).
 
-The device half is opt-in and does not run in CI (#199). Like the server half, it resets local
-Supabase.
+The server half runs in the Database workflow on PRs and main pushes that touch server paths (and
+manual dispatch). The device half is opt-in and does not run in CI (#199): it needs the mobile
+workspace and a longer run, so run it by hand before releases or mobile changes that touch the
+boundary. Like the server half, it resets local Supabase.
 
 Provider delivery uses Relay action UUID as idempotency identity. Nextcloud Budget accepts it
 directly. Webhooks transmit it for receiver dedupe. Google Tasks needs a reconciliation marker

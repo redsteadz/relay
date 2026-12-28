@@ -73,6 +73,8 @@ are sent base64 so long expanded text is not mangled by `adb shell`. See
 
 The current app still reads its inbox from the server and needs Metro in development builds. A
 fresh-install airplane-mode journey is ready for a release/local-first APK via `run.sh --offline`
-once the app no longer needs Metro or an account. The harness is local only and not wired into CI.
-The harness's build uses an x86_64-only development APK; the cached APK is
-`$RELAY_EMULATOR_HOME/apks/relay-development.apk` and rebuilds come from `scripts/emulator/build-app.sh`.
+once the app no longer needs Metro or an account. The harness is local only and not wired into CI;
+the Android module's JUnit/Robolectric tests do run in CI and via `pnpm test:android` (using
+`expo prebuild`, not this emulator). The harness's build uses an x86_64-only development APK; the
+cached APK is `$RELAY_EMULATOR_HOME/apks/relay-development.apk` and rebuilds come from
+`scripts/emulator/build-app.sh`.

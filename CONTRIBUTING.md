@@ -18,11 +18,19 @@ Direct pushes to `dev` and `main` are prohibited after repository bootstrap.
 
 Run `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build`. Never weaken
 a gate to make a change pass. Add a narrowly documented exception only when a platform tool cannot
-participate in the shared gate.
+participate in the shared gate. `pnpm test` includes the Android module's JUnit/Robolectric tests,
+so it needs JDK 17, Android SDK platform 36 and NDK 27.1.12297006 (about 2 GB installed; CI
+installs them); `pnpm test:js` runs only the JavaScript and Node tests, and `pnpm test:android` runs
+only the Android tests.
 
-Pull-request CI runs formatting, lint, type checks, and unit tests. Database CI runs only for API,
-Pipeline, contract, crypto, script, or Supabase changes and skips redundant reset and full E2E steps.
-Use manual workflow dispatch for full builds and local E2E before releases or high-risk changes.
+Pull-request CI runs formatting, lint, type checks, and unit tests, including the Android tests in
+the Quality job. Database CI runs for API, Pipeline, contract, crypto, domain, observability,
+fixture, script, or Supabase changes. It runs the server local E2E (`pnpm e2e:local`) on those PRs
+and main pushes, plus manual dispatch, instead of limiting it to dispatch: the path filter keeps it
+off unrelated PRs, the workflow already starts Supabase, and the 20-minute job timeout covers the
+reset and local API/Wrangler stages. The device-boundary E2E (`pnpm e2e:local --device`) stays
+manual and off CI because it needs the mobile workspace and adds a long device stage; run it by hand
+before releases or high-risk mobile changes, together with full builds through workflow dispatch.
 
 ## Sensitive Data
 

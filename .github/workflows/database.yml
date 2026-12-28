@@ -7,8 +7,11 @@ on:
       - ".github/workflows/database.yml"
       - "apps/api/**"
       - "apps/pipeline/**"
+      - "fixtures/**"
       - "packages/contracts/**"
       - "packages/crypto/**"
+      - "packages/domain/**"
+      - "packages/observability/**"
       - "scripts/local-e2e.mjs"
       - "scripts/test-gmail-migration-upgrade.mjs"
       - "supabase/**"
@@ -20,8 +23,11 @@ on:
       - ".github/workflows/database.yml"
       - "apps/api/**"
       - "apps/pipeline/**"
+      - "fixtures/**"
       - "packages/contracts/**"
       - "packages/crypto/**"
+      - "packages/domain/**"
+      - "packages/observability/**"
       - "scripts/local-e2e.mjs"
       - "scripts/test-gmail-migration-upgrade.mjs"
       - "supabase/**"
@@ -40,7 +46,7 @@ jobs:
   database:
     name: Database
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       RELAY_AUTH_SITE_URL: http://localhost:3000
       RELAY_AUTH_WEB_REDIRECT_URL: http://localhost:8081/auth/callback
@@ -56,5 +62,6 @@ jobs:
       - run: pnpm supabase:gmail-upgrade:test
       - run: pnpm exec supabase test db
       - run: pnpm supabase:types:check
-      - if: github.event_name == 'workflow_dispatch'
-        run: pnpm e2e:local
+      # Runs on every database-workflow trigger (server-path PRs, main, and manual dispatch). The
+      # path filter above is the scheduler; see CONTRIBUTING.md for why the device half stays opt-in.
+      - run: pnpm e2e:local

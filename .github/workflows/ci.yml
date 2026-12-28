@@ -18,7 +18,7 @@ jobs:
   quality:
     name: Quality
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -26,6 +26,15 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
+      # `pnpm test` includes the Android module's JUnit/Robolectric tests, which generate the
+      # native project with `expo prebuild` and need JDK 17, SDK platform 36 and the NDK that
+      # Expo's generated app module configures even for the unit-test task.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006"
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint

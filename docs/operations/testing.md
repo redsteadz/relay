@@ -9,13 +9,26 @@ last_verified: 2026-12-28
 The aim is to see the real app misbehave before a person does. Use the lowest layer that can show the
 problem.
 
-| Layer            | Proves                                                            | Status                                                                                      |
-| ---------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Unit (Vitest)    | Pure rules, presentation, the local store on real SQLite          | Runs in CI                                                                                  |
-| Web preview      | Layout, copy and overflow, with demo data                         | Works, run by hand (`.claude/skills/web-preview`)                                           |
-| Android unit     | Capture policy, identity, text extraction, native storage         | Tests exist, run by hand, not in CI ([#199](https://github.com/redsteadz/relay/issues/199)) |
-| Emulator journey | Real notifications through the real listener, storage and screens | Local: `scripts/emulator/run.sh` ([runbook](android-emulator.md)), not in CI                |
-| Physical phone   | Manufacturer behavior, battery limits, real apps                  | By hand ([wireless ADB](mobile-wireless-adb.md))                                            |
+| Layer            | Proves                                                            | Status                                                                          |
+| ---------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Unit (Vitest)    | Pure rules, presentation, the local store on real SQLite          | Runs in CI                                                                      |
+| Web preview      | Layout, copy and overflow, with demo data                         | Works, run by hand (`.claude/skills/web-preview`)                               |
+| Android unit     | Capture policy, identity, text extraction, native storage         | Runs in CI and in `pnpm test`; alone as `pnpm test:android` ([#199][issue-199]) |
+| Server E2E       | Ingress, persistence, facts, dedupe, DLQ and retention end to end | Runs in the Database workflow on server-path PRs and main; manual dispatch too  |
+| Device E2E       | Mobile code across the listener, store and inbox boundary         | Opt-in by hand (`pnpm e2e:local --device`), not in CI                           |
+| Emulator journey | Real notifications through the real listener, storage and screens | Local: `scripts/emulator/run.sh` ([runbook](android-emulator.md)), not in CI    |
+| Physical phone   | Manufacturer behavior, battery limits, real apps                  | By hand ([wireless ADB](mobile-wireless-adb.md))                                |
+
+[issue-199]: https://github.com/redsteadz/relay/issues/199
+
+`pnpm test` runs the Android module's JUnit/Robolectric tests after the Vitest and Node tests. The
+Android runner generates the native project with `expo prebuild --platform android --clean` (about
+one second and under 1 MB) and runs `:relay-device-ingress:testDebugUnitTest` with JDK 17, Android
+SDK platform 36 and NDK 27.1.12297006. Expo's generated app module configures the React Native NDK
+even when only the library test task runs, so the NDK (about 2 GB installed) is a real cost of
+running these tests; CI installs it explicitly. CI runs the same command in the Quality job; the
+Database workflow keeps server E2E on its existing path filter so unrelated PRs stay fast and the
+device half remains manual for the same reason.
 
 ## Rules
 

@@ -76,9 +76,10 @@ the script runs in, so check out the branch under test first; pass `--no-metro` 
 The exhaustive upgrade checks (normal, killed mid-copy, full storage) live in
 `scripts/emulator/upgrade-check.sh`.
 
-The Android unit tests use Robolectric, which ignores Gradle's own `-Dmaven.repo.local`. When
-`~/.m2` is read-only, export
-`JAVA_TOOL_OPTIONS=-Dmaven.repo.local=$HOME/.bloks/shared-caches/m2/repository` before running them.
+The Android unit tests use Robolectric, which ignores Gradle's own `-Dmaven.repo.local`. On this
+workstation `pnpm test:android` and `pnpm test` detect a read-only home and use the shared Gradle,
+m2 and Android SDK paths automatically. When running Gradle by hand with a read-only `~/.m2`, export
+`JAVA_TOOL_OPTIONS=-Dmaven.repo.local=$HOME/.bloks/shared-caches/m2/repository` first.
 
 ## What a run leaves behind
 
