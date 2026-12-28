@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from "vitest";
+
+import type { LocalStore } from "./database";
+
+vi.mock("react-native", () => ({ Platform: { OS: "android" } }));
+vi.mock("@/lib/observability", () => ({ logMobileError: vi.fn() }));
+vi.mock("./driver", () => ({ openSqliteDatabase: () => Promise.reject(new Error("unused")) }));
+vi.mock("expo-crypto", () => ({ randomUUID: () => "00000000-0000-4000-8000-000000000001" }));
+
+const { migrateLocalStore, pruneLocalStore } = await import("./database");
+import { storedCaptureCounts } from "./captures";
+import { loadNodeSqlite, nodeSqliteLocalStore } from "./node-sqlite";
+import { LOCAL_STORE_MIGRATIONS, LOCAL_STORE_SCHEMA_VERSION } from "./schema";
+
+/**
+ * Checks 1 and 4 from `docs/operations/testing.md`: what the device captured stays readable, and
+ * an app update keeps every row.
+ *
+ * The expected failures here reproduce the retention loss listed in `docs/product/direction.md`
+ * under "Data that is lost". They are marked with Vitest's `it.fails`, so they pass while the bug
+ * exists and fail the moment it is fixed, forcing the mark to be removed. See ADR-0024.
+ */
+
+const sqlite = await loadNodeSqlite();
+
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = Date.parse("2026-12-28T12:00:00.000Z");
+const NOW_ISO = new Date(NOW).toISOString();
+
+function localStoreDouble(options: { migrated?: boolean } = {}) {
+  if (sqlite === undefined) throw new Error("node:sqlite unavailable");
+  return nodeSqliteLocalStore(sqlite, options);
+}
+
+/** Seeds one capture with a fact, an event and a classification so retention's scope is visible. */
+async function seedCapture(
+  store: LocalStore,
+  tenantId: string,
+  id: string,
+  capturedAt: string,
+): Promise<void> {
+  await store.withExclusiveTransactionAsync(async (transaction) => {
+    await transaction.runAsync(
+      `INSERT INTO source_items
+         (tenant_id, id, source, application_id, sender, subject, occurred_at, captured_at,
+          attributes, created_at)
+       VALUES (?, ?, 'notification', 'com.example.syntheticbank', 'Example Bank', ?, ?, ?, '{}', ?)`,
+      [tenantId, id, `Synthetic ${id}`, capturedAt, capturedAt, capturedAt],
+    );
+    await transaction.runAsync(
+      `INSERT INTO source_facts
+         (tenant_id, id, source_item_id, normalizer_version, ordinal, kind, certainty, value,
+          provenance, created_at)
+       VALUES (?, ?, ?, 1, 0, 'amount', 'certain', '"14.20"', '[]', ?)`,
+      [tenantId, `fact-${id}`, id, capturedAt],
+    );
+    await transaction.runAsync(
+      `INSERT INTO relay_events
+         (tenant_id, id, source_item_id, normalizer_version, extractor_version, ordinal, kind,
+          title, temporal_status, created_at)
+       VALUES (?, ?, ?, 1, 1, 0, 'reminder', 'Synthetic event', 'upcoming', ?)`,
+      [tenantId, `event-${id}`, id, capturedAt],
+    );
+    await transaction.runAsync(
+      `INSERT INTO classifications
+         (tenant_id, id, source_item_id, method, origin, created_at)
+       VALUES (?, ?, ?, 'deterministic', 'device', ?)`,
+      [tenantId, `classification-${id}`, id, capturedAt],
+    );
+  });
+}
+
+async function sourceItemIds(store: LocalStore, tenantId: string): Promise<string[]> {
+  const rows = await store.getAllAsync<{ id: string }>(
+    "SELECT id FROM source_items WHERE tenant_id = ? ORDER BY captured_at ASC, id ASC",
+    [tenantId],
+  );
+  return rows.map((row) => row.id);
+}
+
+describe.skipIf(sqlite === undefined)("local store durability", () => {
+  it.fails("keeps a capture and its derived rows after 31 days (ADR-0024)", async () => {
+    const { close, store } = localStoreDouble();
+    const tenant = "tenant-thirty-one-days";
+    try {
+      await seedCapture(store, tenant, "aged", new Date(NOW - 31 * DAY).toISOString());
+
+      const pruned = await pruneLocalStore(store, tenant, NOW);
+
+      expect(pruned).toBe(0);
+      expect(await sourceItemIds(store, tenant)).toEqual(["aged"]);
+      await expect(storedCaptureCounts(store, tenant, "aged")).resolves.toEqual({
+        events: 1,
+        facts: 1,
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it.fails("keeps the oldest capture after 2,001 newer ones (ADR-0024)", async () => {
+    const { close, store } = localStoreDouble();
+    const tenant = "tenant-two-thousand-one";
+    try {
+      await seedCapture(store, tenant, "oldest", new Date(NOW - 2_001_000).toISOString());
+      await store.withExclusiveTransactionAsync(async (transaction) => {
+        for (let index = 0; index < 2_000; index += 1) {
+          const capturedAt = new Date(NOW - 2_000_000 + index * 1_000).toISOString();
+          await transaction.runAsync(
+            `INSERT INTO source_items
+               (tenant_id, id, source, application_id, sender, subject, occurred_at, captured_at,
+                attributes, created_at)
+             VALUES (?, ?, 'notification', 'com.example.syntheticbank', 'Example Bank', ?, ?, ?, '{}', ?)`,
+            [tenant, `newer-${index}`, `Synthetic ${index}`, capturedAt, capturedAt, capturedAt],
+          );
+        }
+      });
+
+      const pruned = await pruneLocalStore(store, tenant, NOW);
+
+      expect(pruned).toBe(0);
+      expect(await sourceItemIds(store, tenant)).toHaveLength(2_001);
+      await expect(storedCaptureCounts(store, tenant, "oldest")).resolves.toEqual({
+        events: 1,
+        facts: 1,
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps every row when an existing store upgrades (ADR-0024)", async () => {
+    const { close, store } = localStoreDouble({ migrated: false });
+    const tenant = "tenant-update";
+    try {
+      await store.withExclusiveTransactionAsync(async (transaction) => {
+        for (const statement of LOCAL_STORE_MIGRATIONS[0] ?? []) {
+          await transaction.execAsync(statement);
+        }
+        await transaction.execAsync("PRAGMA user_version = 1");
+      });
+      await seedCapture(store, tenant, "before-update", new Date(NOW - DAY).toISOString());
+      await store.runAsync(
+        `INSERT INTO categories
+           (tenant_id, id, slug, name, is_system, quiet_by_default)
+         VALUES (?, 'category-1', 'synthetic', 'Synthetic', 0, 0)`,
+        [tenant],
+      );
+      await store.runAsync(
+        `INSERT INTO filter_rules
+           (tenant_id, id, series_id, version, name, intent, plan, created_at)
+         VALUES (?, 'rule-1', 'series-1', 1, 'Synthetic rule', 'synthetic intent', '{}', ?)`,
+        [tenant, NOW_ISO],
+      );
+      await store.runAsync(
+        "INSERT INTO hidden_inbox_events (tenant_id, event_id, hidden_at) VALUES (?, 'event-hidden', ?)",
+        [tenant, NOW_ISO],
+      );
+
+      const version = await migrateLocalStore(store);
+      expect(version).toBe(LOCAL_STORE_SCHEMA_VERSION);
+      expect(await sourceItemIds(store, tenant)).toEqual(["before-update"]);
+      await expect(storedCaptureCounts(store, tenant, "before-update")).resolves.toEqual({
+        events: 1,
+        facts: 1,
+      });
+      for (const table of ["categories", "filter_rules", "hidden_inbox_events"]) {
+        const row = await store.getFirstAsync<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = ?`,
+          [tenant],
+        );
+        expect(row?.count, `${table} lost its row on update`).toBe(1);
+      }
+
+      // A second update finds the store at the current version and must change nothing either.
+      await migrateLocalStore(store);
+      expect(await sourceItemIds(store, tenant)).toEqual(["before-update"]);
+    } finally {
+      close();
+    }
+  });
+});

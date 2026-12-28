@@ -13,6 +13,12 @@ android {
     minSdkVersion 24
     versionName '0.1.0'
   }
+
+  testOptions {
+    unitTests {
+      includeAndroidResources = true
+    }
+  }
 }
 
 dependencies {
@@ -26,4 +32,8 @@ dependencies {
   // malformed authorization from being partly honoured. A real implementation on the unit-test
   // classpath is what lets that gate be tested off-device.
   testImplementation 'org.json:json:20240303'
+  // The capture adapter, notification text extraction and encrypted queue are Android framework
+  // code. Robolectric runs them in the JVM against a real SQLite and a test AndroidKeyStore, so
+  // losses in notification text and storage can be reproduced without an emulator.
+  testImplementation 'org.robolectric:robolectric:4.18.1'
 }
