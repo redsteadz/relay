@@ -187,22 +187,21 @@ snapshot_dbs() {
   local dest="$1"
   mkdir -p "$dest"
   : > "$dest/.dbs"
-  local snap="/data/data/$RELAY_APP_PACKAGE/cache/relay-upgrade-snap.db"
+  # Copy the database and any journal/WAL to a scratch directory before backing it up. Opening the
+  # live database with sqlite3 would roll back a hot journal in the app's place, so the app would
+  # never see the interrupted state the kill test is meant to exercise.
+  local work="/data/local/tmp/relay-upgrade-snap"
   local dbs=() db base
   mapfile -t dbs < <(adbd shell "ls '$APP_DB_DIR'/*.db 2>/dev/null" | tr -d '\r')
   for db in "${dbs[@]}"; do
     [[ -n "$db" ]] || continue
     base="$(basename "$db")"
-    if adbd shell "run-as $RELAY_APP_PACKAGE true" >/dev/null 2>&1; then
-      adbd shell "run-as $RELAY_APP_PACKAGE sh -c 'mkdir -p cache; rm -f cache/relay-upgrade-snap.db; sqlite3 \"$APP_DB_DIR/$base\" \".backup $snap\"'" >/dev/null 2>&1 || true
-    else
-      adbd shell "rm -f '$snap'; sqlite3 '$APP_DB_DIR/$base' \".backup '$snap'\"" >/dev/null 2>&1 || true
-    fi
-    if adbd shell "test -s '$snap'" >/dev/null 2>&1; then
-      adbd exec-out cat "$snap" > "$dest/$base" < /dev/null
+    adbd shell "rm -rf '$work'; mkdir -p '$work'; cp -p '$db' '$work/$base'; for suffix in -journal -wal; do [ -f '$db'\$suffix ] && cp -p '$db'\$suffix '$work/$base'\$suffix; done; sqlite3 '$work/$base' \".backup '$work/$base.snap'\"" >/dev/null 2>&1 || true
+    if adbd shell "test -s '$work/$base.snap'" >/dev/null 2>&1; then
+      adbd exec-out cat "$work/$base.snap" > "$dest/$base" < /dev/null
       echo "$base" >> "$dest/.dbs"
     fi
-    adbd shell "rm -f '$snap'" >/dev/null 2>&1 || true
+    adbd shell "rm -rf '$work'" >/dev/null 2>&1 || true
   done
 }
 
