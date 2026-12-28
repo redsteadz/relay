@@ -130,13 +130,69 @@ dump_ui_xml() {
   adbd shell rm -f /sdcard/relay-emulator-ui.xml >/dev/null 2>&1 || true
 }
 
+ui_tap_labelled_node() {
+  local attr="$1" value="$2" xml="${3:-}"
+  [[ -n "$xml" ]] || xml="$(dump_ui_xml)"
+  local coords x y
+  coords="$(python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+attr, value = sys.argv[1], sys.argv[2]
+try:
+    root = ET.fromstring(sys.stdin.read())
+except ET.ParseError:
+    sys.exit(1)
+for node in root.iter("node"):
+    if node.attrib.get(attr) == value:
+        match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+        if match:
+            x1, y1, x2, y2 = map(int, match.groups())
+            print((x1 + x2) // 2, (y1 + y2) // 2)
+            sys.exit(0)
+sys.exit(1)
+' "$attr" "$value" <<< "$xml")" || return 1
+  [[ -n "$coords" ]] || return 1
+  read -r x y <<< "$coords"
+  adbd shell input tap "$x" "$y" >/dev/null 2>&1
+}
+
+reopen_dev_client_url() {
+  adbd reverse "tcp:$RELAY_METRO_PORT" "tcp:$RELAY_METRO_PORT" >/dev/null 2>&1 || true
+  adbd shell "am start -W -a android.intent.action.VIEW -d 'exp+relay://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A${RELAY_METRO_PORT}' '$RELAY_APP_PACKAGE'" >/dev/null 2>&1 || true
+}
+
+# The Expo development client shows its own onboarding or launcher over Relay until the
+# developer menu is acknowledged with Continue and closed. Pressing Back does not save that
+# acknowledgement and can finish Relay's activity back to the development launcher, so handle
+# the overlay explicitly instead.
+handle_dev_overlay() {
+  local xml="$1"
+  if grep -qF "This is the developer menu" <<< "$xml" && grep -qF 'text="Continue"' <<< "$xml"; then
+    ui_tap_labelled_node "text" "Continue" "$xml" && return 0
+  fi
+  if grep -qF "Open React Native dev menu" <<< "$xml" ||
+    grep -qF "Toggle performance monitor" <<< "$xml"; then
+    ui_tap_labelled_node "content-desc" "Close" "$xml" && return 0
+  fi
+  if grep -qF "DEVELOPMENT SERVERS" <<< "$xml" && grep -qF "Relay" <<< "$xml"; then
+    reopen_dev_client_url
+    return 0
+  fi
+  return 1
+}
+
 wait_for_ui_text() {
   local text="$1"
   local timeout="${2:-90}"
   local start=$SECONDS
   while (( SECONDS - start < timeout )); do
-    if dump_ui_xml | grep -qF -- "$text"; then
+    local xml
+    xml="$(dump_ui_xml)"
+    if grep -qF -- "$text" <<< "$xml"; then
       return 0
+    fi
+    if handle_dev_overlay "$xml"; then
+      sleep 1
+      continue
     fi
     sleep 2
   done
@@ -152,10 +208,9 @@ wait_for_app_ready() {
     if grep -qF "Get started" <<< "$xml"; then
       return 0
     fi
-    if grep -qF "This is the developer menu" <<< "$xml" ||
-      grep -qF "React Native dev menu" <<< "$xml" ||
-      grep -qF "Open React Native dev menu" <<< "$xml"; then
-      adbd shell input keyevent 4 >/dev/null 2>&1 || true
+    if handle_dev_overlay "$xml"; then
+      sleep 1
+      continue
     fi
     sleep 2
   done

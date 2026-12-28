@@ -218,6 +218,17 @@ snapshot_dbs() {
   done
 }
 
+snapshot_prefs() {
+  local dest="$1/shared_prefs"
+  mkdir -p "$dest"
+  local files=() file
+  mapfile -t files < <(adbd shell "ls -1 '$APP_PREFS_DIR' 2>/dev/null" | tr -d '\r')
+  for file in "${files[@]}"; do
+    [[ -n "$file" && "$file" == *.xml ]] || continue
+    adbd exec-out cat "$APP_PREFS_DIR/$file" > "$dest/$file" < /dev/null 2>/dev/null || true
+  done
+}
+
 save_raw_dbs() {
   local dest="$1"
   mkdir -p "$dest/databases" "$dest/files-sqlite"
@@ -311,13 +322,12 @@ wait_for_text() {
   while (( SECONDS - start < timeout )); do
     local xml
     xml="$(dump_ui_xml)"
-    if grep -qF "$text" <<< "$xml"; then
+    if grep -qF -- "$text" <<< "$xml"; then
       return 0
     fi
-    if grep -qF "This is the developer menu" <<< "$xml" ||
-      grep -qF "React Native dev menu" <<< "$xml" ||
-      grep -qF "Open React Native dev menu" <<< "$xml"; then
-      adbd shell input keyevent 4 >/dev/null 2>&1 || true
+    if handle_dev_overlay "$xml"; then
+      sleep 1
+      continue
     fi
     sleep 1
   done
@@ -836,7 +846,11 @@ run_signout() {
   adbd reverse tcp:55321 tcp:55321 >/dev/null
 
   launch_app 0
-  wait_for_app_ready 120 || report "warning: sign-out run did not reach the welcome screen"
+  if ! wait_for_app_ready 120; then
+    capture_snapshot "$sub" "fail-welcome"
+    report "sign-out run did not reach the welcome screen"
+    return 1
+  fi
   run_maestro_flow "$sub/maestro/onboarding" "$here/flows/01-onboarding.yaml"
   run_maestro_flow "$sub/maestro/signin" "$here/flows/04-signin-request.yaml"
   adbd shell "am start -W -a android.intent.action.VIEW -d 'com.redsteadz.relay://auth/callback?code=synthetic-code' '$RELAY_APP_PACKAGE'" >/dev/null
@@ -882,28 +896,42 @@ run_signout() {
   printf '%s\n' "$new_capture_id" > "$sub/post-upgrade-capture-id.txt"
 
   launch_app 0
-  wait_for_text "Today" 60 || report "warning: signed-in launch did not reach Today"
+  if ! wait_for_text "Today" 60; then
+    capture_snapshot "$sub" "fail-signed-in-launch"
+    report "signed-in launch did not reach Today"
+    return 1
+  fi
   sleep "$settle_seconds"
   stop_app
   snapshot_dbs "$sub/before-signout"
+  snapshot_prefs "$sub/before-signout"
 
   ensure_metro
   launch_app 0
-  if ! wait_for_text "Today" 60; then
-    report "warning: relaunch before sign-out did not reach Today; retrying once"
-    launch_app 0
-    wait_for_text "Today" 60 || report "warning: relaunch before sign-out still did not reach Today"
+  if ! wait_for_text "Today" 90; then
+    capture_snapshot "$sub" "fail-relaunch-before-signout"
+    report "relaunch before sign-out did not reach Today"
+    return 1
   fi
   adbd shell "am start -W -a android.intent.action.VIEW -d 'com.redsteadz.relay://settings' '$RELAY_APP_PACKAGE'" >/dev/null
-  wait_for_text "Your data" 30 || report "warning: settings route did not open for sign-out"
+  if ! wait_for_text "Your data" 30; then
+    capture_snapshot "$sub" "fail-settings-route"
+    report "settings route did not open for sign-out"
+    return 1
+  fi
   run_maestro_flow "$sub/maestro/signout" "$here/flows/05-signout-settings.yaml"
   capture_snapshot "$sub" "after-signout"
   stop_app
   snapshot_dbs "$sub/after-signout"
+  snapshot_prefs "$sub/after-signout"
 
   if ! python3 "$here/verify-signout.py" --before "$sub/before-signout" \
       --after "$sub/after-signout" --manifest "$sub/prep/manifest.json" \
-      --new-capture-id "$new_capture_id" > "$sub/verify-signout.log" 2>&1; then
+      --new-capture-id "$new_capture_id" \
+      --before-prefs "$sub/before-signout/shared_prefs" \
+      --after-prefs "$sub/after-signout/shared_prefs" \
+      --after-ui "$sub/ui/after-signout.xml" \
+      --mock-log "$sub/mock-supabase.log" > "$sub/verify-signout.log" 2>&1; then
     report "sign-out verification failed for $sub; see $sub/verify-signout.log"
     cat "$sub/verify-signout.log" >> "$RUN_DIR/run.log"
     return 1

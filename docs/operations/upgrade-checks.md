@@ -56,6 +56,16 @@ that did not exist before, with no duplicate row in any one table. Legacy derive
 appear in a new table or gain a link column; capture ciphertext and nonce in the old queue and
 content tables must remain byte-for-byte identical whenever old rows remain.
 
+## Development Client Launch
+
+The development APK loads JavaScript from Metro in the checkout under test. On a fresh install
+Expo's developer client shows its own developer-menu onboarding over Relay; pressing Android Back
+only hides that overlay without saving the acknowledgement and can finish Relay back to Expo's
+development launcher, where the check cannot see the app. Both wait helpers tap `Continue` and
+then `Close` on the developer menu, reopen the development-client URL if the launcher home is
+showing, and never use Back to dismiss it. Sign-out stops the run with a screenshot and UI dump
+when the expected screen (`Get started`, `Today`, or `Your data`) does not appear.
+
 ## Checks
 
 ### 1. Normal upgrade (offline data, app upgrade online)
@@ -110,13 +120,17 @@ Expected: no data loss on a failed copy, and a later launch with free space comp
    synthetic OTP, token and logout responses). Synthetic reads to `/rest/v1/*` return empty
    arrays so the dev LogBox error toast does not cover the tab bar.
 2. Capture one new notification under the signed-in tenant and settle the app, then snapshot both
-   databases before signing out.
+   databases and the app's `shared_prefs` (including `SecureStore.xml`) before signing out.
 3. Sign out through Settings using the Maestro flows (`04-signin-request.yaml`,
-   `05-signout-settings.yaml`) and snapshot both databases after the UI returns to signed out.
+   `05-signout-settings.yaml`) and snapshot both databases and `shared_prefs` after the UI returns
+   to signed out.
 4. Verify with `scripts/emulator/verify-signout.py` that every row in every table is byte-for-byte
    unchanged across sign-out (queue, content, archive, quiet history, derived tables), that every
    seeded capture and the new post-upgrade capture remain in `capture_archive`, and that quiet
-   history still has all 1,007 rows. The synthetic Supabase log records the 204 logout.
+   history still has all 1,007 rows. The verifier also proves the account actually signed out: the
+   `sb-127-auth-token` session key is in `SecureStore.xml` before sign-out and absent after, the
+   synthetic Supabase log records the PKCE token exchange and the 204 logout, and the captured
+   Settings UI tree shows `Sign in to manage categories` with no `Sign out` action.
 
 Expected: signing out removes only the session; every old and new message stays on the phone.
 
