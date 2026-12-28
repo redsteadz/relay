@@ -19,10 +19,12 @@ export async function setLocalHidden(
 ): Promise<void> {
   if (hidden) {
     await database.runAsync(
-      `INSERT INTO hidden_inbox_events (tenant_id, event_id, hidden_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT (tenant_id, event_id) DO UPDATE SET hidden_at = excluded.hidden_at`,
-      [tenantId, eventId, now],
+      `INSERT INTO hidden_inbox_events (tenant_id, event_id, hidden_at, profile_id)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (tenant_id, event_id) DO UPDATE SET
+         hidden_at = excluded.hidden_at,
+         profile_id = excluded.profile_id`,
+      [tenantId, eventId, now, tenantId],
     );
     return;
   }

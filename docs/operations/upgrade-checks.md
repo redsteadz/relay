@@ -44,6 +44,10 @@ Two more captures sit under a second legacy tenant to cover the two-tenant migra
 | Categories, rule and hidden row         | `relay-local.db` v2 fixture rows                                                              | Every row kept                                              |
 | Quiet outcomes                          | 1,005 default-tenant rows, including rows past the old 30-day expiry; 2 secondary-tenant rows | All 1,007 kept without the old 1,000-row or 30-day trim     |
 
+Captures live in the native database `databases/relay-capture.db`; the derived store lives where
+expo-sqlite puts it on Android, `files/SQLite/relay-local.db`. Snapshots and raw copies cover both
+directories, and the full-storage check mounts its tmpfs over both.
+
 The verifier compares schemas before and after the upgrade and requires every capture id in a table
 that did not exist before, with no duplicate row in any one table. Legacy derived rows must either
 appear in a new table or gain a link column; capture ciphertext and nonce in the old queue and
@@ -78,9 +82,10 @@ write was observed.
 ### 3. Phone full during copying
 
 1. Seed 12 captures, including 1,400-character bodies, and save the raw old databases.
-2. Mount a tmpfs over the app's `databases` directory sized to the old files plus 64 KiB
-   (`--full-margin-kb`), keeping the old files inside it. This makes SQLite writes fail with ENOSPC
-   without allocating a multi-gigabyte fill file on the workstation disk.
+2. Mount tmpfs filesystems over the app's `databases` and `files/SQLite` directories, each sized
+   to its old files plus 64 KiB (`--full-margin-kb`), keeping the old files inside them. This makes
+   SQLite writes fail with ENOSPC without allocating a multi-gigabyte fill file on the workstation
+   disk.
 3. Install and launch the new build. The migration attempt must fail, leave every old row intact,
    and not delete anything. A completed migration here is a failure of the test volume sizing, not a
    pass.

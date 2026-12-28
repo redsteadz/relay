@@ -66,6 +66,27 @@ internal object SmsInboxSynchronizer {
                 System.currentTimeMillis()
               )
               try {
+                // The archive is the save; a failure here leaves the cursor before this row so it
+                // is retried when space or the database is available again.
+                queue.archiveCapture(
+                  tenantId,
+                  capture.envelopeId,
+                  "sms",
+                  capture.capturedAt,
+                  capture.json,
+                  capture.content
+                )
+              } catch (error: RuntimeException) {
+                SmsDebugDiagnostics.failure("sms archive write failed", error)
+                lastProcessed = SmsInboxCursor.afterRow(
+                  lastProcessed,
+                  providerId,
+                  completed = false
+                )
+                break
+              }
+              captured += 1
+              try {
                 queue.enqueue(
                   tenantId,
                   capture.envelopeId,
@@ -73,29 +94,13 @@ internal object SmsInboxSynchronizer {
                   capture.capturedAt,
                   capture.json
                 )
-                // Kept beside the outbox so an acknowledged upload does not also remove the
-                // tenant's own record of what the message said.
-                queue.retainContent(
-                  tenantId,
-                  capture.envelopeId,
-                  capture.capturedAt,
-                  capture.content
-                )
-                captured += 1
-              } catch (error: IllegalArgumentException) {
-                if (error.message == "capture_queue_limit") {
-                  lastProcessed = SmsInboxCursor.afterRow(
-                    lastProcessed,
-                    providerId,
-                    completed = false
-                  )
-                  break
-                } else {
-                  throw error
-                }
+              } catch (error: RuntimeException) {
+                // The message is already archived; a full or failing upload queue is logged and
+                // does not stop the cursor from moving past a safely saved row.
+                SmsDebugDiagnostics.failure("sms queue enqueue failed after archive commit", error)
               }
             }
-            // Queue-full exits above before this cursor update, so that row is retried later.
+            // Archive-failure exits above before this cursor update, so that row is retried later.
             lastProcessed = SmsInboxCursor.afterRow(lastProcessed, providerId, completed = true)
           }
         }

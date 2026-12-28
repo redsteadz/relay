@@ -79,7 +79,7 @@ async function sourceItemIds(store: LocalStore, tenantId: string): Promise<strin
 }
 
 describe.skipIf(sqlite === undefined)("local store durability", () => {
-  it.fails("keeps a capture and its derived rows after 31 days (ADR-0024)", async () => {
+  it("keeps a capture and its derived rows after 31 days (ADR-0024)", async () => {
     const { close, store } = localStoreDouble();
     const tenant = "tenant-thirty-one-days";
     try {
@@ -98,7 +98,7 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
     }
   });
 
-  it.fails("keeps the oldest capture after 2,001 newer ones (ADR-0024)", async () => {
+  it("keeps the oldest capture after 2,001 newer ones (ADR-0024)", async () => {
     const { close, store } = localStoreDouble();
     const tenant = "tenant-two-thousand-one";
     try {
@@ -175,6 +175,41 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
       // A second update finds the store at the current version and must change nothing either.
       await migrateLocalStore(store);
       expect(await sourceItemIds(store, tenant)).toEqual(["before-update"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("links version 2 derived rows to the archive and profile without changing them", async () => {
+    const { close, store } = localStoreDouble({ migrated: false });
+    const tenant = "tenant-version-two";
+    try {
+      await store.withExclusiveTransactionAsync(async (transaction) => {
+        for (const statement of LOCAL_STORE_MIGRATIONS[0] ?? []) {
+          await transaction.execAsync(statement);
+        }
+        for (const statement of LOCAL_STORE_MIGRATIONS[1] ?? []) {
+          await transaction.execAsync(statement);
+        }
+        await transaction.execAsync("PRAGMA user_version = 2");
+      });
+      await seedCapture(store, tenant, "capture-v2", new Date(NOW - DAY).toISOString());
+
+      const version = await migrateLocalStore(store);
+      expect(version).toBe(LOCAL_STORE_SCHEMA_VERSION);
+      expect(version).toBe(3);
+      expect(await sourceItemIds(store, tenant)).toEqual(["capture-v2"]);
+
+      const source = await store.getFirstAsync<{ archive_id: string; profile_id: string }>(
+        "SELECT archive_id, profile_id FROM source_items WHERE tenant_id = ? AND id = ?",
+        [tenant, "capture-v2"],
+      );
+      expect(source).toEqual({ archive_id: "capture-v2", profile_id: tenant });
+      const fact = await store.getFirstAsync<{ archive_id: string; profile_id: string }>(
+        "SELECT archive_id, profile_id FROM source_facts WHERE tenant_id = ? AND id = ?",
+        [tenant, "fact-capture-v2"],
+      );
+      expect(fact).toEqual({ archive_id: "capture-v2", profile_id: tenant });
     } finally {
       close();
     }

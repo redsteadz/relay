@@ -22,6 +22,7 @@ export {
   type SqlParameter,
 } from "./database";
 export { setLocalHidden } from "./hidden";
+export { openLocalStoreForLaunch } from "./launch";
 export {
   capturesToPrune,
   isLocalCaptureExpired,

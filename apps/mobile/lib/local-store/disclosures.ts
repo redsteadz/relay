@@ -64,8 +64,9 @@ export async function recordDeviceDisclosure(
   await database.runAsync(
     `INSERT INTO ai_disclosures (
        tenant_id, id, source_item_id, filter_rule_id, model, disclosed_fields, redactions,
-       purpose, decision, disclosed, confidence, failure_reason, endpoint_host, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       purpose, decision, disclosed, confidence, failure_reason, endpoint_host, created_at,
+       profile_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (tenant_id, id) DO NOTHING`,
     [
       tenantId,
@@ -85,6 +86,7 @@ export async function recordDeviceDisclosure(
       record.result.refusal ?? null,
       sent?.host ?? null,
       now,
+      tenantId,
     ],
   );
 }

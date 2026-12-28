@@ -89,6 +89,8 @@ report() { printf '%s\n' "$*" >> "$RUN_DIR/run.log"; printf '[upgrade] %s\n' "$*
 DEFAULT_TENANT="$RELAY_SYNTHETIC_TENANT"
 SECOND_TENANT="11111111-2222-4333-8444-555555555555"
 APP_DB_DIR="/data/data/$RELAY_APP_PACKAGE/databases"
+# expo-sqlite stores its databases under files/SQLite on Android, not the native databases dir.
+APP_LOCAL_DB_DIR="/data/data/$RELAY_APP_PACKAGE/files/SQLite"
 APP_PREFS_DIR="/data/data/$RELAY_APP_PACKAGE/shared_prefs"
 APP_UID_GID=""
 APP_DB_CTX=""
@@ -99,7 +101,7 @@ cleanup() {
   local status=$?
   trap - EXIT
   if [[ "$TMPFS_MOUNTED" == "1" ]]; then
-    adbd shell "umount '$APP_DB_DIR'" >/dev/null 2>&1 || true
+    adbd shell "umount '$APP_DB_DIR' 2>/dev/null || true; umount '$APP_LOCAL_DB_DIR' 2>/dev/null || true" >/dev/null 2>&1 || true
     TMPFS_MOUNTED=0
   fi
   if [[ "$METRO_STARTED" == "1" ]]; then
@@ -169,18 +171,22 @@ app_uid_gid() {
   adbd shell "stat -c '%u:%g' '/data/data/$RELAY_APP_PACKAGE'" | tr -d '\r\n'
 }
 
-fix_app_database_files() {
-  local uid_gid="$1"
+fix_app_files_dir() {
+  local dir="$1" uid_gid="$2"
   local ctx="${APP_DB_CTX:-}"
   if [[ -z "$ctx" ]]; then
-    ctx="$(adbd shell "stat -c '%C' '$APP_DB_DIR' 2>/dev/null" | tr -d '\r\n')"
+    ctx="$(adbd shell "stat -c '%C' '/data/data/$RELAY_APP_PACKAGE' 2>/dev/null" | tr -d '\r\n')"
   fi
-  adbd shell "chown $uid_gid '$APP_DB_DIR'; chmod 771 '$APP_DB_DIR'; chown $uid_gid '$APP_DB_DIR'/* 2>/dev/null || true; chmod 660 '$APP_DB_DIR'/* 2>/dev/null || true"
+  adbd shell "chown $uid_gid '$dir'; chmod 771 '$dir'; chown $uid_gid '$dir'/* 2>/dev/null || true; chmod 660 '$dir'/* 2>/dev/null || true"
   if [[ -n "$ctx" && "$ctx" != *"?"* && "$ctx" != *"not found"* ]]; then
-    adbd shell "chcon '$ctx' '$APP_DB_DIR' '$APP_DB_DIR'/* 2>/dev/null || true"
+    adbd shell "chcon '$ctx' '$dir' '$dir'/* 2>/dev/null || true"
   else
     adbd shell "restorecon -R '/data/data/$RELAY_APP_PACKAGE' >/dev/null 2>&1 || true"
   fi
+}
+
+fix_app_database_files() {
+  fix_app_files_dir "$APP_DB_DIR" "$1"
 }
 
 snapshot_dbs() {
@@ -192,7 +198,7 @@ snapshot_dbs() {
   # never see the interrupted state the kill test is meant to exercise.
   local work="/data/local/tmp/relay-upgrade-snap"
   local dbs=() db base
-  mapfile -t dbs < <(adbd shell "ls '$APP_DB_DIR'/*.db 2>/dev/null" | tr -d '\r')
+  mapfile -t dbs < <(adbd shell "ls '$APP_DB_DIR'/*.db '$APP_LOCAL_DB_DIR'/*.db 2>/dev/null" | tr -d '\r')
   for db in "${dbs[@]}"; do
     [[ -n "$db" ]] || continue
     base="$(basename "$db")"
@@ -207,12 +213,16 @@ snapshot_dbs() {
 
 save_raw_dbs() {
   local dest="$1"
-  mkdir -p "$dest"
-  local files=() file
-  mapfile -t files < <(adbd shell "ls -1 '$APP_DB_DIR' 2>/dev/null" | tr -d '\r')
-  for file in "${files[@]}"; do
-    [[ -n "$file" ]] || continue
-    adbd exec-out cat "$APP_DB_DIR/$file" > "$dest/$file" < /dev/null 2>/dev/null || true
+  mkdir -p "$dest/databases" "$dest/files-sqlite"
+  local pair sub dir files=() file
+  for pair in "databases|$APP_DB_DIR" "files-sqlite|$APP_LOCAL_DB_DIR"; do
+    sub="${pair%%|*}"
+    dir="${pair#*|}"
+    mapfile -t files < <(adbd shell "ls -1 '$dir' 2>/dev/null" | tr -d '\r')
+    for file in "${files[@]}"; do
+      [[ -n "$file" && "$file" != *-shm ]] || continue
+      adbd exec-out cat "$dir/$file" > "$dest/$sub/$file" < /dev/null 2>/dev/null || true
+    done
   done
   if adbd shell "test -f '$APP_PREFS_DIR/relay-notification-capture.xml'" >/dev/null 2>&1; then
     adbd exec-out cat "$APP_PREFS_DIR/relay-notification-capture.xml" > "$dest/relay-notification-capture.xml" < /dev/null
@@ -221,16 +231,18 @@ save_raw_dbs() {
 
 restore_raw_dbs() {
   local src="$1" uid_gid="$2"
-  adbd shell "am force-stop '$RELAY_APP_PACKAGE' >/dev/null 2>&1 || true; mkdir -p '$APP_DB_DIR'; find '$APP_DB_DIR' -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true"
-  local file
-  while IFS= read -r file; do
-    [[ -n "$file" ]] || continue
-    local base
-    base="$(basename "$file")"
-    [[ "$base" == "relay-notification-capture.xml" ]] && continue
-    adbd shell "cat > '$APP_DB_DIR/$base'" < "$file"
-  done < <(find "$src" -maxdepth 1 -type f ! -name 'relay-notification-capture.xml' | sort)
-  fix_app_database_files "$uid_gid"
+  adbd shell "am force-stop '$RELAY_APP_PACKAGE' >/dev/null 2>&1 || true; mkdir -p '$APP_DB_DIR' '$APP_LOCAL_DB_DIR'; find '$APP_DB_DIR' -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; find '$APP_LOCAL_DB_DIR' -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true"
+  local pair sub dir file base
+  for pair in "databases|$APP_DB_DIR" "files-sqlite|$APP_LOCAL_DB_DIR"; do
+    sub="${pair%%|*}"
+    dir="${pair#*|}"
+    while IFS= read -r file; do
+      [[ -n "$file" ]] || continue
+      base="$(basename "$file")"
+      adbd shell "cat > '$dir/$base'" < "$file"
+    done < <(find "$src/$sub" -maxdepth 1 -type f 2>/dev/null | sort)
+    fix_app_files_dir "$dir" "$uid_gid"
+  done
   if [[ -f "$src/relay-notification-capture.xml" ]]; then
     adbd shell "mkdir -p '$APP_PREFS_DIR'; cat > '$APP_PREFS_DIR/relay-notification-capture.xml'" < "$src/relay-notification-capture.xml"
     adbd shell "chown $uid_gid '$APP_PREFS_DIR/relay-notification-capture.xml'; chmod 660 '$APP_PREFS_DIR/relay-notification-capture.xml'; restorecon '$APP_PREFS_DIR/relay-notification-capture.xml' >/dev/null 2>&1 || true"
@@ -427,8 +439,9 @@ VALUES ('$DEFAULT_TENANT', 'legacy-hidden-event-1', '$now_iso');
 SQL
 
   adbd push "$legacy_db" /data/local/tmp/relay-upgrade-local.db >/dev/null
-  adbd shell "cp /data/local/tmp/relay-upgrade-local.db '$APP_DB_DIR/relay-local.db'; rm -f /data/local/tmp/relay-upgrade-local.db"
+  adbd shell "mkdir -p '$APP_LOCAL_DB_DIR'; rm -f '$APP_LOCAL_DB_DIR'/relay-local.db*; cp /data/local/tmp/relay-upgrade-local.db '$APP_LOCAL_DB_DIR/relay-local.db'; rm -f /data/local/tmp/relay-upgrade-local.db"
   fix_app_database_files "$APP_UID_GID"
+  fix_app_files_dir "$APP_LOCAL_DB_DIR" "$APP_UID_GID"
 
   # Build the manifest and pre-upgrade snapshots.
   local derived_tsv="$prep_dir/derived.tsv"
@@ -608,6 +621,13 @@ EOF
       return 1
     fi
     report "old rows intact after kill on attempt $attempt"
+    if python3 "$here/verify-upgrade.py" --pre "$attempt_dir/prep/pre-dbs" \
+        --post "$attempt_dir/after-kill" --manifest "$attempt_dir/prep/manifest.json" \
+        --expect complete > "$attempt_dir/verify-after-kill-complete.log" 2>&1; then
+      report "attempt $attempt: kill landed after copying finished (inconclusive); retrying"
+      attempt=$((attempt + 1))
+      continue
+    fi
     if [[ "$evidence" == "0" ]]; then
       report "attempt $attempt: no interrupted database write seen after kill; retrying"
       attempt=$((attempt + 1))
@@ -642,15 +662,17 @@ run_full() {
   report "scenario full: seed and run migration with the database volume full"
   seed_old_install "$sub/prep" 12 1
   save_raw_dbs "$sub/old-raw"
-  local db_bytes size_k
+  local db_bytes local_bytes size_k local_size_k
   db_bytes="$(adbd shell "cat '$APP_DB_DIR'/* 2>/dev/null | wc -c" | tr -d '\r\n')"
+  local_bytes="$(adbd shell "cat '$APP_LOCAL_DB_DIR'/* 2>/dev/null | wc -c" | tr -d '\r\n')"
   size_k=$(( (db_bytes / 1024) + full_margin_kb ))
   (( size_k < 64 )) && size_k=64
-  report "mounting ${size_k}k tmpfs over app databases (old files ${db_bytes} bytes)"
+  local_size_k=$(( (local_bytes / 1024) + full_margin_kb ))
+  (( local_size_k < 64 )) && local_size_k=64
+  report "mounting ${size_k}k tmpfs over databases (${db_bytes} bytes) and ${local_size_k}k over files/SQLite (${local_bytes} bytes)"
 
-  adbd shell "am force-stop '$RELAY_APP_PACKAGE' >/dev/null 2>&1 || true; umount '$APP_DB_DIR' 2>/dev/null || true; mount -t tmpfs -o size=${size_k}k tmpfs '$APP_DB_DIR'"
+  adbd shell "am force-stop '$RELAY_APP_PACKAGE' >/dev/null 2>&1 || true; umount '$APP_DB_DIR' 2>/dev/null || true; umount '$APP_LOCAL_DB_DIR' 2>/dev/null || true; mount -t tmpfs -o size=${size_k}k tmpfs '$APP_DB_DIR'; mount -t tmpfs -o size=${local_size_k}k tmpfs '$APP_LOCAL_DB_DIR'"
   TMPFS_MOUNTED=1
-  adbd shell "chown $APP_UID_GID '$APP_DB_DIR'; chmod 771 '$APP_DB_DIR'; chcon '$APP_DB_CTX' '$APP_DB_DIR' >/dev/null 2>&1 || true"
   restore_raw_dbs "$sub/old-raw" "$APP_UID_GID"
 
   adbd install -r "$new_apk" >/dev/null
@@ -678,7 +700,7 @@ run_full() {
     return 1
   fi
 
-  adbd shell "umount '$APP_DB_DIR'" >/dev/null
+  adbd shell "umount '$APP_DB_DIR' 2>/dev/null || true; umount '$APP_LOCAL_DB_DIR' 2>/dev/null || true" >/dev/null
   TMPFS_MOUNTED=0
   restore_raw_dbs "$sub/full-failed-raw" "$APP_UID_GID"
   log "relaunching after freeing storage"

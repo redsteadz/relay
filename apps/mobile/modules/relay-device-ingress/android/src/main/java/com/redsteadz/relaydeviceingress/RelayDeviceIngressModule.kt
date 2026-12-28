@@ -349,10 +349,15 @@ class RelayDeviceIngressModule : Module() {
             )
           val acting =
             outcome.decision == SilenceDecision.SNOOZE || outcome.decision == SilenceDecision.DISMISS
+          // Quieting waits for the save: a deferred act is authorized only while the capture is in
+          // the permanent archive. The archive was committed before the pending outcome was
+          // recorded, so a missing row means this is not something Relay saved and may act on.
+          val archived = !acting || queue.hasArchived(tenantId, envelopeId)
           // The key is looked up before the verdict is written, because a notification that is gone
           // gets a different verdict. Recorded before acting either way, so a crash in between
           // leaves a record of an act that did not happen rather than an act with no record.
-          val key = if (acting) RelayNotificationListenerService.postedKey(envelopeId) else null
+          val key =
+            if (acting && archived) RelayNotificationListenerService.postedKey(envelopeId) else null
           val decision =
             if (acting && key == null) SilenceDecision.NO_LONGER_POSTED else outcome.decision
           queue.recordSilenceOutcome(
@@ -409,21 +414,11 @@ class RelayDeviceIngressModule : Module() {
           return@synchronized
         }
         NotificationCaptureStateLock.latestPreparationGeneration = preparationGeneration
-        val context = requireNotNull(appContext.reactContext).applicationContext
-        val notificationSettings = NotificationCaptureSettings(context)
-        val smsSettings = SmsCaptureSettings(context)
-        val silenceSettings = NotificationSilenceSettings(context)
-        val staleTenantIds = linkedSetOf<String>()
-        cleanupTenantId?.let(staleTenantIds::add)
-        notificationSettings.read()?.tenantId?.takeIf { it != tenantId }?.let(staleTenantIds::add)
-        smsSettings.read()?.tenantId?.takeIf { it != tenantId }?.let(staleTenantIds::add)
-
-        staleTenantIds.forEach { staleTenantId ->
-          queue.clearTenant(staleTenantId)
-          notificationSettings.clear(staleTenantId)
-          smsSettings.clear(staleTenantId)
-          silenceSettings.clear(staleTenantId)
-        }
+        // Opening the store runs the one-time archive copy before capture preparation is ready.
+        // A failure (for example full storage) propagates and leaves every old row untouched.
+        queue.ensureMigrated()
+        // Signing out or switching accounts never deletes or hides captures. Previous tenant ids
+        // stay in place in the archive, local store and per-tenant settings; nothing is cleared.
         NotificationCaptureStateLock.preparedTenantId = tenantId
       }
     }
@@ -460,6 +455,14 @@ class RelayDeviceIngressModule : Module() {
         envelopeJson: String, generation: Double ->
       synchronized(NotificationCaptureStateLock) {
         requirePreparedCaptureTenant(tenantId, generation)
+        queue.archiveCapture(
+          tenantId,
+          envelopeId,
+          sourceKind,
+          capturedAt.toLong(),
+          envelopeJson,
+          null
+        )
         queue.enqueue(tenantId, envelopeId, sourceKind, capturedAt.toLong(), envelopeJson)
       }
     }
@@ -484,6 +487,27 @@ class RelayDeviceIngressModule : Module() {
       synchronized(NotificationCaptureStateLock) {
         requirePreparedCaptureTenant(tenantId, generation)
         queue.readContent(tenantId, envelopeIds)
+      }
+    }
+
+    /**
+     * One page of the permanent archive, newest first.
+     *
+     * The read API for the inbox from slice 3 onward: keyset cursor on (capturedAt, id), every row
+     * including incomplete and unreadable ones, and no 200-row cap. Decryption happens here under
+     * the tenant's Keystore key; nothing leaves the device.
+     */
+    AsyncFunction("getArchivePage") {
+      tenantId: String, beforeCapturedAt: Double?, beforeId: String?, limit: Int,
+        generation: Double ->
+      synchronized(NotificationCaptureStateLock) {
+        requirePreparedCaptureTenant(tenantId, generation)
+        queue.archivePage(
+          tenantId,
+          beforeCapturedAt?.toLong(),
+          beforeId,
+          limit
+        )
       }
     }
 

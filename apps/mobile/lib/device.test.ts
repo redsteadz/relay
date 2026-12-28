@@ -75,7 +75,7 @@ describe("registerInstallation", () => {
     expect(new Headers(init?.headers).get("x-relay-request-id")).toMatch(/^[0-9a-f-]+$/i);
   });
 
-  it("clears encrypted tenant data after device revocation", async () => {
+  it("keeps archived tenant data after device revocation", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}, { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -85,6 +85,8 @@ describe("registerInstallation", () => {
       installationId,
     );
 
-    expect(clearCaptureQueue).toHaveBeenCalledWith("638ce145-a77d-4c32-b798-cb398e881fc9");
+    expect(fetchMock).toHaveBeenCalledOnce();
+    // Only explicit account deletion removes captures or the permanent archive.
+    expect(clearCaptureQueue).not.toHaveBeenCalled();
   });
 });

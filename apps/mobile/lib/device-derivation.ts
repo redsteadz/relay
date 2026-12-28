@@ -20,7 +20,6 @@ import {
   localStoreSupported,
   openLocalStore,
   persistDerivedCapture,
-  pruneLocalStore,
 } from "./local-store";
 import { logMobileError } from "./observability";
 
@@ -38,8 +37,8 @@ const EMPTY_PASS: DerivationPassResult = { derived: 0, notDerivable: 0, skipped:
 /**
  * Derives the captures still in the queue into the local store.
  *
- * Retention runs at the end of a pass that wrote something, so the store is bounded by the same sweep
- * that fills it rather than by a separate schedule that could be missed.
+ * No retention prune runs here: step 1 stops automatic deletion, and the archive keeps every
+ * capture independently of what happens to derived rows.
  */
 export async function deriveQueuedCaptures(
   tenantId: string,
@@ -74,7 +73,6 @@ export async function deriveQueuedCaptures(
       result.derived += 1;
     }
 
-    if (result.derived > 0) await pruneLocalStore(database, tenantId, now);
     return result;
   } catch (error: unknown) {
     // Counts only. No envelope id, no capture content, no SQL reaches the log.

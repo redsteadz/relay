@@ -1,15 +1,9 @@
 /**
- * How long the device keeps the rows it derived, and what it drops first.
+ * Legacy retention arithmetic, kept only as pure helpers for the old tests.
  *
- * The bounds are deliberately the same as `capture_content`'s in
- * `modules/relay-device-ingress/android/src/main/java/com/redsteadz/relaydeviceingress/CaptureQueueStore.kt`:
- * thirty days and two thousand captures. That is not a coincidence to be tidied away later. The
- * inbox renders what a capture said from `capture_content`, so a derived row that outlived the
- * content it describes would produce an item whose text had silently gone -- present in the list,
- * empty when opened. Matching the bounds means a capture and its explanation expire together.
- *
- * Retention is per capture rather than per row. Dropping a capture drops its facts, its event and
- * its classification, because a fact with no capture explains nothing.
+ * Step 1 disabled automatic pruning entirely: `pruneLocalStore` is a no-op and only an explicit
+ * action by the person deletes derived rows or captures. The constants remain so the historical
+ * boundary tests stay readable while slices 2 and 3 finish moving reads to the permanent archive.
  */
 
 /** Thirty days, matching `CAPTURE_CONTENT_MAX_AGE_MS`. */

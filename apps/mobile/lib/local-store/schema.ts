@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 2;
+export const LOCAL_STORE_SCHEMA_VERSION = 3;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -219,6 +219,49 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
     )`,
     /* The privacy screen reads newest-first for one tenant, which is the only query there is. */
     `CREATE INDEX ai_disclosures_recent ON ai_disclosures (tenant_id, created_at DESC)`,
+  ],
+  [
+    /*
+     * Step 1 of the local-first plan: the archive lives in the encrypted native store, so these
+     * tables stay derived, metadata-only copies. This migration keeps their existing rows and gives
+     * each one the link later slices need.
+     *
+     * `profile_id` starts equal to the legacy tenant id, so one local profile id can replace the
+     * account id without rewriting or losing any row. `archive_id` links a capture-derived row to
+     * its permanent archive record; derived-only rows use their own source item id so they can be
+     * shown as "original text unavailable" rather than dropped.
+     */
+    `ALTER TABLE source_items ADD COLUMN profile_id TEXT`,
+    `ALTER TABLE source_items ADD COLUMN archive_id TEXT`,
+    `UPDATE source_items SET profile_id = tenant_id`,
+    `UPDATE source_items SET archive_id = id`,
+
+    `ALTER TABLE source_facts ADD COLUMN profile_id TEXT`,
+    `ALTER TABLE source_facts ADD COLUMN archive_id TEXT`,
+    `UPDATE source_facts SET profile_id = tenant_id`,
+    `UPDATE source_facts SET archive_id = source_item_id`,
+
+    `ALTER TABLE relay_events ADD COLUMN profile_id TEXT`,
+    `ALTER TABLE relay_events ADD COLUMN archive_id TEXT`,
+    `UPDATE relay_events SET profile_id = tenant_id`,
+    `UPDATE relay_events SET archive_id = source_item_id`,
+
+    `ALTER TABLE classifications ADD COLUMN profile_id TEXT`,
+    `ALTER TABLE classifications ADD COLUMN archive_id TEXT`,
+    `UPDATE classifications SET profile_id = tenant_id`,
+    `UPDATE classifications SET archive_id = source_item_id`,
+
+    `ALTER TABLE categories ADD COLUMN profile_id TEXT`,
+    `UPDATE categories SET profile_id = tenant_id`,
+
+    `ALTER TABLE filter_rules ADD COLUMN profile_id TEXT`,
+    `UPDATE filter_rules SET profile_id = tenant_id`,
+
+    `ALTER TABLE hidden_inbox_events ADD COLUMN profile_id TEXT`,
+    `UPDATE hidden_inbox_events SET profile_id = tenant_id`,
+
+    `ALTER TABLE ai_disclosures ADD COLUMN profile_id TEXT`,
+    `UPDATE ai_disclosures SET profile_id = tenant_id`,
   ],
 ];
 

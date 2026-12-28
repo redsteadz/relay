@@ -6,7 +6,6 @@ import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 import { AppError, categoryForHttpStatus } from "@relay/observability";
 import { Platform } from "react-native";
-import RelayDeviceIngress from "../modules/relay-device-ingress";
 import { mobileRequestId } from "./observability";
 
 const volatileWebIds = new Map<string, string>();
@@ -71,7 +70,7 @@ export async function registerInstallation(
 }
 
 export async function revokeInstallation(
-  userId: string,
+  _userId: string,
   accessToken: string,
   deviceId: string,
 ): Promise<void> {
@@ -96,7 +95,8 @@ export async function revokeInstallation(
         statusCode: response.status,
       });
     }
-    await RelayDeviceIngress.clearCaptureQueue(userId);
+    // Revoking a device stops server push only. The archive and upload queue on this phone stay
+    // untouched; only an explicit account deletion may remove them (step 1 slice 1 review).
   } catch (error: unknown) {
     if (error instanceof AppError) throw error;
     throw new AppError("Device revocation failed", {

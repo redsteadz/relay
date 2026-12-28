@@ -41,6 +41,8 @@ function factValues(tenantId: string, fact: SourceFact, now: string): SqlParamet
     fact.certainty === "uncertain" ? fact.uncertaintyReason : null,
     JSON.stringify(fact.provenance),
     now,
+    tenantId,
+    fact.sourceItemId,
   ];
 }
 
@@ -65,6 +67,8 @@ function eventValues(tenantId: string, event: SourceEvent, now: string): SqlPara
     event.requiresReview ? 1 : 0,
     JSON.stringify(event.provenance),
     now,
+    tenantId,
+    event.sourceItemId,
   ];
 }
 
@@ -88,8 +92,8 @@ export async function persistDerivedCapture(
     await transaction.runAsync(
       `INSERT INTO source_items
          (tenant_id, id, source, application_id, sender, subject, occurred_at, captured_at,
-          attributes, content_fingerprint, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+          attributes, content_fingerprint, created_at, profile_id, archive_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
        ON CONFLICT (tenant_id, id) DO UPDATE SET
          source = excluded.source,
          application_id = excluded.application_id,
@@ -97,7 +101,9 @@ export async function persistDerivedCapture(
          subject = excluded.subject,
          occurred_at = excluded.occurred_at,
          captured_at = excluded.captured_at,
-         attributes = excluded.attributes`,
+         attributes = excluded.attributes,
+         profile_id = excluded.profile_id,
+         archive_id = excluded.archive_id`,
       [
         tenantId,
         envelope.id,
@@ -109,6 +115,8 @@ export async function persistDerivedCapture(
         envelope.capturedAt,
         JSON.stringify(envelope.attributes),
         now,
+        tenantId,
+        envelope.id,
       ],
     );
 
@@ -116,8 +124,8 @@ export async function persistDerivedCapture(
       await transaction.runAsync(
         `INSERT OR IGNORE INTO source_facts
            (tenant_id, id, source_item_id, normalizer_version, ordinal, kind, certainty, value,
-            uncertainty_reason, provenance, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            uncertainty_reason, provenance, created_at, profile_id, archive_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         factValues(tenantId, fact, now),
       );
     }
@@ -127,8 +135,8 @@ export async function persistDerivedCapture(
         `INSERT OR IGNORE INTO relay_events
            (tenant_id, id, source_item_id, normalizer_version, extractor_version, ordinal, kind,
             title, summary, starts_at, ends_at, due_at, temporal_status, date_ambiguity, time_zone,
-            confidence, requires_review, provenance, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            confidence, requires_review, provenance, created_at, profile_id, archive_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         eventValues(tenantId, event, now),
       );
     }
