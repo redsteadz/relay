@@ -43,6 +43,23 @@ internal const val ARCHIVE_TOO_LARGE = "too-large"
  */
 internal const val ARCHIVE_READ_MAX_BYTES = 1_500_000
 
+private val ARCHIVE_QUIET_SQL = """
+  EXISTS (
+    SELECT 1 FROM silence_outcome_history history
+    WHERE history.tenant_id = capture_archive.tenant_id
+      AND history.envelope_id = capture_archive.envelope_id
+      AND history.decision IN ('dismissed', 'snoozed')
+  )
+""".trimIndent()
+
+/**
+ * How many queued uploads one pass reads and decrypts.
+ *
+ * The queue is loaded in batches so a large backlog cannot stall the caller or decryption pass;
+ * acknowledged rows leave the queue, so the next pass picks up the next batch.
+ */
+internal const val CAPTURE_QUEUE_PASS_LIMIT = 50
+
 /**
  * How many quiet decisions one review read returns.
  *
@@ -812,7 +829,8 @@ internal class CaptureQueueStore(context: Context) :
     val sourceKind: String,
     val capturedAt: Long,
     val completeness: String,
-    val byteCount: Long
+    val byteCount: Long,
+    val quiet: Boolean
   )
 
   private data class ArchiveBlobs(
@@ -855,13 +873,33 @@ internal class CaptureQueueStore(context: Context) :
     beforeProfileId: String?,
     beforeId: String?,
     limit: Int,
-    hideGroupSummaries: Boolean
+    hideGroupSummaries: Boolean,
+    fromCapturedAt: Long? = null,
+    toCapturedAt: Long? = null,
+    withQuiet: Boolean = true,
+    quietOnly: Boolean = false,
+    sourceKind: String? = null
   ): Pair<List<ArchiveMeta>, Boolean> {
     val bounded = limit.coerceIn(1, 200)
-    val summaryFilter = if (!hideGroupSummaries) {
-      "1"
-    } else {
+    val quietColumn = if (withQuiet) "$ARCHIVE_QUIET_SQL AS quiet" else "0 AS quiet"
+    val sql = StringBuilder(
       """
+      SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
+             $quietColumn
+        FROM capture_archive
+      """.trimIndent()
+    )
+    val conditions = mutableListOf<String>()
+    val args = mutableListOf<String>()
+    if (quietOnly) {
+      conditions += ARCHIVE_QUIET_SQL
+    }
+    if (sourceKind != null) {
+      conditions += "source_kind = ?"
+      args += sourceKind
+    }
+    if (hideGroupSummaries) {
+      conditions += """
         NOT (
           group_summary = 1
           AND group_key IS NOT NULL
@@ -874,37 +912,33 @@ internal class CaptureQueueStore(context: Context) :
         )
       """.trimIndent()
     }
-    val selection: String
-    val args: Array<String>
-    if (beforeCapturedAt == null || beforeProfileId == null || beforeId == null) {
-      selection = summaryFilter
-      args = emptyArray()
-    } else {
-      selection =
-        "($summaryFilter) AND (captured_at < ? OR (captured_at = ? AND " +
-          "(tenant_id < ? OR (tenant_id = ? AND envelope_id < ?))))"
-      args = arrayOf(
-        beforeCapturedAt.toString(),
-        beforeCapturedAt.toString(),
-        beforeProfileId,
-        beforeProfileId,
-        beforeId
-      )
+    if (fromCapturedAt != null) {
+      conditions += "captured_at >= ?"
+      args += fromCapturedAt.toString()
     }
+    if (toCapturedAt != null) {
+      conditions += "captured_at < ?"
+      args += toCapturedAt.toString()
+    }
+    if (beforeCapturedAt != null && beforeProfileId != null && beforeId != null) {
+      conditions +=
+        "(captured_at < ? OR (captured_at = ? AND " +
+          "(tenant_id < ? OR (tenant_id = ? AND envelope_id < ?))))"
+      args += beforeCapturedAt.toString()
+      args += beforeCapturedAt.toString()
+      args += beforeProfileId
+      args += beforeProfileId
+      args += beforeId
+    }
+    if (conditions.isNotEmpty()) {
+      sql.append(" WHERE ").append(conditions.joinToString(" AND "))
+    }
+    sql.append(" ORDER BY captured_at DESC, tenant_id DESC, envelope_id DESC LIMIT ?")
+    args += (bounded + 1).toString()
+
     val rows = mutableListOf<ArchiveMeta>()
     var hasMore = false
-    readableDatabase.query(
-      "capture_archive",
-      arrayOf(
-        "envelope_id", "tenant_id", "source_kind", "captured_at", "completeness", "byte_count"
-      ),
-      selection,
-      args,
-      null,
-      null,
-      "captured_at DESC, tenant_id DESC, envelope_id DESC",
-      (bounded + 1).toString()
-    ).use { cursor ->
+    readableDatabase.rawQuery(sql.toString(), args.toTypedArray()).use { cursor ->
       while (cursor.moveToNext()) {
         if (rows.size >= bounded) {
           hasMore = true
@@ -916,7 +950,8 @@ internal class CaptureQueueStore(context: Context) :
           sourceKind = cursor.getString(2).orEmpty(),
           capturedAt = cursor.getLong(3),
           completeness = cursor.getString(4) ?: ARCHIVE_INCOMPLETE,
-          byteCount = cursor.getLong(5)
+          byteCount = cursor.getLong(5),
+          quiet = cursor.getInt(6) == 1
         )
       }
     }
@@ -933,6 +968,7 @@ internal class CaptureQueueStore(context: Context) :
 
   private fun archiveReadItem(meta: ArchiveMeta): Map<String, Any> {
     val row = baseArchiveRow(meta)
+    row["quiet"] = meta.quiet
     if (meta.completeness == ARCHIVE_DERIVED_ONLY) {
       row["status"] = ARCHIVE_DERIVED_ONLY
       return row
@@ -1005,6 +1041,149 @@ internal class CaptureQueueStore(context: Context) :
     return row
   }
 
+  private fun archiveMetaById(profileId: String, id: String): ArchiveMeta? =
+    readableDatabase.rawQuery(
+      """
+      SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
+             $ARCHIVE_QUIET_SQL AS quiet
+        FROM capture_archive
+       WHERE tenant_id = ? AND envelope_id = ?
+      """.trimIndent(),
+      arrayOf(profileId, id)
+    ).use { cursor ->
+      if (!cursor.moveToFirst()) return@use null
+      ArchiveMeta(
+        id = cursor.getString(0),
+        profileId = cursor.getString(1),
+        sourceKind = cursor.getString(2).orEmpty(),
+        capturedAt = cursor.getLong(3),
+        completeness = cursor.getString(4) ?: ARCHIVE_INCOMPLETE,
+        byteCount = cursor.getLong(5),
+        quiet = cursor.getInt(6) == 1
+      )
+    }
+
+  /**
+   * Reads one archived message by profile and archive id, with no account and no prepared tenant.
+   *
+   * An oversized row is reported as too-large without reading its blobs, and an unreadable row is
+   * returned with its status rather than deleted. Missing rows answer null.
+   */
+  fun archiveItem(profileId: String, id: String): Map<String, Any>? {
+    val normalizedProfile = profileId.trim()
+    val normalizedId = id.trim()
+    if (normalizedProfile.isEmpty() || normalizedId.isEmpty()) return null
+    val meta = archiveMetaById(normalizedProfile, normalizedId) ?: return null
+    return archiveReadItem(meta)
+  }
+
+  /**
+   * Decrypts only the selected archive rows for a filtered inbox page, in the order asked.
+   *
+   * The caller narrows the page using local metadata first, then asks for only these rows so a
+   * filter never decrypts messages it already knows cannot match. Missing keys are skipped.
+   */
+  fun archiveItems(entries: List<Map<String, Any>>): List<Map<String, Any>> {
+    if (entries.isEmpty()) return emptyList()
+    val rows = mutableListOf<Map<String, Any>>()
+    for (entry in entries) {
+      val profileId = (entry["profileId"] as? String)?.trim().orEmpty()
+      val id = (entry["id"] as? String)?.trim().orEmpty()
+      if (profileId.isEmpty() || id.isEmpty()) continue
+      val meta = archiveMetaById(profileId, id) ?: continue
+      rows += archiveReadItem(meta)
+    }
+    return rows
+  }
+
+  /**
+   * One page of archive metadata for the inbox, without reading blobs or decrypting anything.
+   *
+   * Hides group summaries that have a captured child, carries recorded quiet state, and applies
+   * date, quiet-only and source-kind conditions in SQL so the caller can narrow using the local
+   * store before asking for any decrypted row.
+   */
+  fun archiveInboxMetadataPage(
+    beforeCapturedAt: Long?,
+    beforeProfileId: String?,
+    beforeId: String?,
+    limit: Int,
+    fromCapturedAt: Long? = null,
+    toCapturedAt: Long? = null,
+    quietOnly: Boolean = false,
+    sourceKind: String? = null
+  ): Map<String, Any> {
+    val (metadata, hasMore) = archiveMetadataPage(
+      beforeCapturedAt,
+      beforeProfileId,
+      beforeId,
+      limit,
+      hideGroupSummaries = true,
+      fromCapturedAt = fromCapturedAt,
+      toCapturedAt = toCapturedAt,
+      withQuiet = true,
+      quietOnly = quietOnly,
+      sourceKind = sourceKind
+    )
+    val rows = metadata.map { meta ->
+      val row = baseArchiveRow(meta)
+      row["quiet"] = meta.quiet
+      row["status"] = when {
+        meta.completeness == ARCHIVE_DERIVED_ONLY -> ARCHIVE_DERIVED_ONLY
+        meta.byteCount > ARCHIVE_READ_MAX_BYTES -> ARCHIVE_TOO_LARGE
+        meta.completeness == ARCHIVE_COMPLETE -> ARCHIVE_COMPLETE
+        else -> ARCHIVE_INCOMPLETE
+      }
+      row
+    }
+    return mapOf("items" to rows, "hasMore" to hasMore)
+  }
+
+  /** Count of archive rows the inbox can list, across every profile, hiding group summaries. */
+  fun archiveVisibleCount(): Int = readableDatabase.rawQuery(
+    """
+    SELECT COUNT(*) FROM capture_archive
+     WHERE NOT (
+       group_summary = 1
+       AND group_key IS NOT NULL
+       AND EXISTS (
+         SELECT 1 FROM capture_archive child
+          WHERE child.tenant_id = capture_archive.tenant_id
+            AND child.group_key = capture_archive.group_key
+            AND child.group_summary = 0
+       )
+     )
+    """.trimIndent(),
+    emptyArray()
+  ).use { cursor -> cursor.moveToFirst(); cursor.getInt(0) }
+
+  /**
+   * Archive rows that are group summaries hidden because a child from the same group was captured.
+   * Returned as keys only so whole-archive totals exclude the same rows the inbox listing hides.
+   */
+  fun archiveHiddenSummaryKeys(): List<Map<String, Any>> {
+    val result = mutableListOf<Map<String, Any>>()
+    readableDatabase.rawQuery(
+      """
+      SELECT envelope_id, tenant_id FROM capture_archive
+       WHERE group_summary = 1
+         AND group_key IS NOT NULL
+         AND EXISTS (
+           SELECT 1 FROM capture_archive child
+            WHERE child.tenant_id = capture_archive.tenant_id
+              AND child.group_key = capture_archive.group_key
+              AND child.group_summary = 0
+         )
+      """.trimIndent(),
+      emptyArray()
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        result += mapOf("id" to cursor.getString(0), "profileId" to cursor.getString(1))
+      }
+    }
+    return result
+  }
+
   /**
    * One page of the permanent archive across every profile that has used this phone, newest first.
    *
@@ -1012,73 +1191,144 @@ internal class CaptureQueueStore(context: Context) :
    * offset, so signing out still reads every account's captures and new arrivals cause no drift.
    * Every row is returned, including incomplete, unreadable, derived-only and too-large ones. An
    * oversized row is reported without loading its blobs so it cannot stop its page from loading.
+   * Optional date bounds narrow the scan itself, with an inclusive lower and exclusive upper bound.
+   * `quietOnly` filters recorded dismissed or snoozed decisions in the query, before any row is
+   * decrypted. `quiet` is true only when a recorded quiet decision was dismissed or snoozed, so a row
+   * can be both Needs you and Quiet.
    */
   fun archivePage(
     beforeCapturedAt: Long?,
     beforeProfileId: String?,
     beforeId: String?,
-    limit: Int
+    limit: Int,
+    fromCapturedAt: Long? = null,
+    toCapturedAt: Long? = null,
+    quietOnly: Boolean = false
   ): Map<String, Any> {
     val (metadata, hasMore) =
-      archiveMetadataPage(beforeCapturedAt, beforeProfileId, beforeId, limit, true)
+      archiveMetadataPage(
+        beforeCapturedAt,
+        beforeProfileId,
+        beforeId,
+        limit,
+        true,
+        fromCapturedAt,
+        toCapturedAt,
+        withQuiet = true,
+        quietOnly = quietOnly
+      )
     val rows = metadata.map(::archiveReadItem)
     return mapOf("items" to rows, "hasMore" to hasMore)
   }
 
   /**
-   * One page of archived envelopes for derivation, across every profile and without an account.
+   * One page of archive metadata for derivation, across every profile and without an account.
    *
-   * Envelopes whose row is unreadable, too large or has no envelope are skipped by omitting
-   * `envelopeJson`; one bad row never stops the page. Nothing is logged or sent off the device.
+   * No blob is read and nothing is decrypted here. The caller checks which rows are already derived
+   * at the current versions, then asks only for the remaining envelopes, so an idle sync does no
+   * decryption work. Rows with no readable envelope are skipped by `archiveEnvelopes`.
    */
-  fun archiveEnvelopePage(
+  fun archiveCandidatePage(
     beforeCapturedAt: Long?,
     beforeProfileId: String?,
     beforeId: String?,
     limit: Int
   ): Map<String, Any> {
     val (metadata, hasMore) =
-      archiveMetadataPage(beforeCapturedAt, beforeProfileId, beforeId, limit, false)
+      archiveMetadataPage(
+        beforeCapturedAt,
+        beforeProfileId,
+        beforeId,
+        limit,
+        hideGroupSummaries = false,
+        withQuiet = false
+      )
     val rows = metadata.map { meta ->
       val row = baseArchiveRow(meta)
-      when {
-        meta.completeness == ARCHIVE_DERIVED_ONLY -> row["status"] = ARCHIVE_DERIVED_ONLY
-        meta.byteCount > ARCHIVE_READ_MAX_BYTES -> row["status"] = ARCHIVE_TOO_LARGE
-        else -> {
-          try {
-            val envelopeJson = readableDatabase.query(
-              "capture_archive",
-              arrayOf("envelope_nonce", "envelope_ciphertext"),
-              "tenant_id=? AND envelope_id=?",
-              arrayOf(meta.profileId, meta.id),
-              null, null, null, "1"
-            ).use { cursor ->
-              if (!cursor.moveToFirst() || cursor.isNull(0) || cursor.isNull(1)) {
-                null
-              } else {
-                crypto.decrypt(
-                  meta.profileId,
-                  meta.id,
-                  EncryptedCapture(cursor.getBlob(1), cursor.getBlob(0))
-                ).toString(Charsets.UTF_8)
-              }
-            }
-            if (envelopeJson == null) {
-              row["status"] = ARCHIVE_INCOMPLETE
-            } else {
-              JSONObject(envelopeJson)
-              row["envelopeJson"] = envelopeJson
-              row["status"] =
-                if (meta.completeness == ARCHIVE_COMPLETE) ARCHIVE_COMPLETE else ARCHIVE_INCOMPLETE
-            }
-          } catch (error: Exception) {
-            row["status"] = if (isTooLargeError(error)) ARCHIVE_TOO_LARGE else ARCHIVE_UNREADABLE
-          }
-        }
+      row["status"] = when {
+        meta.completeness == ARCHIVE_DERIVED_ONLY -> ARCHIVE_DERIVED_ONLY
+        meta.byteCount > ARCHIVE_READ_MAX_BYTES -> ARCHIVE_TOO_LARGE
+        meta.completeness == ARCHIVE_COMPLETE -> ARCHIVE_COMPLETE
+        else -> ARCHIVE_INCOMPLETE
       }
       row
     }
     return mapOf("items" to rows, "hasMore" to hasMore)
+  }
+
+  private fun archiveEnvelopeReadItem(meta: ArchiveMeta): Map<String, Any> {
+    val row = baseArchiveRow(meta)
+    when {
+      meta.completeness == ARCHIVE_DERIVED_ONLY -> row["status"] = ARCHIVE_DERIVED_ONLY
+      meta.byteCount > ARCHIVE_READ_MAX_BYTES -> row["status"] = ARCHIVE_TOO_LARGE
+      else -> {
+        try {
+          val envelopeJson = readableDatabase.query(
+            "capture_archive",
+            arrayOf("envelope_nonce", "envelope_ciphertext"),
+            "tenant_id=? AND envelope_id=?",
+            arrayOf(meta.profileId, meta.id),
+            null, null, null, "1"
+          ).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.isNull(0) || cursor.isNull(1)) {
+              null
+            } else {
+              crypto.decrypt(
+                meta.profileId,
+                meta.id,
+                EncryptedCapture(cursor.getBlob(1), cursor.getBlob(0))
+              ).toString(Charsets.UTF_8)
+            }
+          }
+          if (envelopeJson == null) {
+            row["status"] = ARCHIVE_INCOMPLETE
+          } else {
+            JSONObject(envelopeJson)
+            row["envelopeJson"] = envelopeJson
+            row["status"] =
+              if (meta.completeness == ARCHIVE_COMPLETE) ARCHIVE_COMPLETE else ARCHIVE_INCOMPLETE
+          }
+        } catch (error: Exception) {
+          row["status"] = if (isTooLargeError(error)) ARCHIVE_TOO_LARGE else ARCHIVE_UNREADABLE
+        }
+      }
+    }
+    return row
+  }
+
+  /**
+   * Decrypted envelopes for the chosen archive rows only, across every profile and without an
+   * account. The caller filters out already-derived rows before asking, so this never decrypts the
+   * whole archive on an idle sync. One bad row never stops the rest.
+   */
+  fun archiveEnvelopes(entries: List<Map<String, Any>>): List<Map<String, Any>> {
+    if (entries.isEmpty()) return emptyList()
+    val rows = mutableListOf<Map<String, Any>>()
+    for (entry in entries) {
+      val profileId = (entry["profileId"] as? String)?.trim().orEmpty()
+      val id = (entry["id"] as? String)?.trim().orEmpty()
+      if (profileId.isEmpty() || id.isEmpty()) continue
+      val meta = readableDatabase.query(
+        "capture_archive",
+        arrayOf("source_kind", "captured_at", "completeness", "byte_count"),
+        "tenant_id=? AND envelope_id=?",
+        arrayOf(profileId, id),
+        null, null, null, "1"
+      ).use { cursor ->
+        if (!cursor.moveToFirst()) return@use null
+        ArchiveMeta(
+          id = id,
+          profileId = profileId,
+          sourceKind = cursor.getString(0).orEmpty(),
+          capturedAt = cursor.getLong(1),
+          completeness = cursor.getString(2) ?: ARCHIVE_INCOMPLETE,
+          byteCount = cursor.getLong(3),
+          quiet = false
+        )
+      } ?: continue
+      rows += archiveEnvelopeReadItem(meta)
+    }
+    return rows
   }
 
   fun ready(tenantId: String, now: Long, includeSms: Boolean): List<Map<String, Any>> {
@@ -1114,7 +1364,7 @@ internal class CaptureQueueStore(context: Context) :
     writableDatabase.query(
       "capture_queue", arrayOf("envelope_id", "attempts", "nonce", "ciphertext"),
       selection, selectionArgs,
-      null, null, "captured_at ASC", null
+      null, null, "captured_at ASC", CAPTURE_QUEUE_PASS_LIMIT.toString()
     ).use { cursor ->
       while (cursor.moveToNext()) {
         val id = cursor.getString(0)

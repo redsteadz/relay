@@ -49,7 +49,8 @@ built in it, the design settles these points:
 - **No Approve or Skip.** Provider actions are paused ([Product direction](../product/direction.md)).
 - **Readable sizes.** Text follows the phone's font size setting, and tiles grow with it.
 
-The screen map, meaning which setting lives where, is still to be approved by the product owner.
+The product owner approved the detailed screens and the screen map, meaning which setting lives where,
+on 2026-12-28.
 
 [ADR-0008](0008-mobile-styling-and-components.md) still governs components and tokens.
 

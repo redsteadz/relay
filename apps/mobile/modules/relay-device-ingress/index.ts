@@ -20,7 +20,10 @@ import { DEVICE_STORAGE_FULL_CODE, isStorageFullError } from "./errors";
 import NativeRelayDeviceIngress, {
   type ArchiveCursor,
   type ArchiveEnvelopeItem,
-  type ArchiveEnvelopePage,
+  type ArchiveEnvelopeRequest,
+  type ArchiveInboxMetadataItem,
+  type ArchiveMetadataItem,
+  type ArchiveMetadataPage,
   type ArchivePage,
   type ArchiveReadItem,
   type ArchiveReadStatus,
@@ -42,7 +45,10 @@ export type DeviceCapabilities = NativeDeviceCapabilities & { buildVariant: Rela
 export type {
   ArchiveCursor,
   ArchiveEnvelopeItem,
-  ArchiveEnvelopePage,
+  ArchiveEnvelopeRequest,
+  ArchiveInboxMetadataItem,
+  ArchiveMetadataItem,
+  ArchiveMetadataPage,
   ArchivePage,
   ArchiveReadItem,
   ArchiveReadStatus,
@@ -243,12 +249,55 @@ const RelayDeviceIngress = {
    * rows are never skipped or deleted on read failure. Returns an empty page on platforms or demo
    * builds with no archive.
    */
-  async getArchivePage(cursor: ArchiveCursor | null = null, limit = 50): Promise<ArchivePage> {
+  async getArchivePage(
+    cursor: ArchiveCursor | null = null,
+    limit = 50,
+    dateBounds: { fromCapturedAt?: number; toCapturedAt?: number } = {},
+    quietOnly = false,
+  ): Promise<ArchivePage> {
     if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
       return { hasMore: false, items: [], nextCursor: null };
     }
     const page = await NativeRelayDeviceIngress.getArchivePage(
+      cursor?.beforeCapturedAt ?? null,
+      cursor?.beforeProfileId ?? null,
+      cursor?.beforeId ?? null,
+      limit,
+      dateBounds.fromCapturedAt ?? null,
+      dateBounds.toCapturedAt ?? null,
+      quietOnly,
+    );
+    const items = page.items;
+    const last = items.at(-1);
+    return {
+      hasMore: page.hasMore,
+      items,
+      nextCursor:
+        page.hasMore && last !== undefined
+          ? {
+              beforeCapturedAt: last.capturedAt,
+              beforeProfileId: last.profileId,
+              beforeId: last.id,
+            }
+          : null,
+    };
+  },
+  /**
+   * One page of archive metadata across every account for derivation, with nothing decrypted.
+   *
+   * The derivation pass checks which rows are already derived at the current versions against this
+   * page, then asks for envelopes only for the rest.
+   */
+  async getArchiveMetadataPage(
+    cursor: ArchiveCursor | null = null,
+    limit = 200,
+  ): Promise<ArchiveMetadataPage> {
+    if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { hasMore: false, items: [], nextCursor: null };
+    }
+    const page = await NativeRelayDeviceIngress.getArchiveMetadataPage(
       cursor?.beforeCapturedAt ?? null,
       cursor?.beforeProfileId ?? null,
       cursor?.beforeId ?? null,
@@ -270,22 +319,71 @@ const RelayDeviceIngress = {
     };
   },
   /**
-   * One page of archived envelopes across every account, for derivation without a session.
-   * A row without a readable envelope omits `envelopeJson` rather than failing the page.
+   * Decrypts envelopes only for the chosen archive rows across every account.
+   * A row without a readable envelope omits `envelopeJson` rather than failing the batch.
    */
-  async getArchiveEnvelopePage(
+  async getArchiveEnvelopes(
+    entries: readonly ArchiveEnvelopeRequest[],
+  ): Promise<ArchiveEnvelopeItem[]> {
+    if (entries.length === 0) return [];
+    if (demoModeEnabled()) return [];
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return [];
+    return NativeRelayDeviceIngress.getArchiveEnvelopes(
+      entries.map((entry) => ({ id: entry.id, profileId: entry.profileId })),
+    );
+  },
+  /** Records archive placeholders for derived-only local rows, leaving captures untouched. */
+  async recordDerivedOnlyArchiveEntries(
+    entries: readonly DerivedArchivePlaceholder[],
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    if (demoModeEnabled()) return;
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return;
+    await NativeRelayDeviceIngress.recordDerivedOnlyArchiveEntries([...entries]);
+  },
+  /** Reads one archived message by profile and archive id, with no account required. */
+  async getArchiveItem(profileId: string, id: string): Promise<ArchiveReadItem | null> {
+    if (demoModeEnabled()) return null;
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return null;
+    return NativeRelayDeviceIngress.getArchiveItem(profileId, id);
+  },
+  /** Decrypts only the chosen archive rows for a filtered inbox page. */
+  async getArchiveItems(entries: readonly ArchiveEnvelopeRequest[]): Promise<ArchiveReadItem[]> {
+    if (entries.length === 0) return [];
+    if (demoModeEnabled()) return [];
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return [];
+    return NativeRelayDeviceIngress.getArchiveItems(
+      entries.map((entry) => ({ id: entry.id, profileId: entry.profileId })),
+    );
+  },
+  /** One inbox metadata page without decrypting, narrowed in SQL by date, quiet and source kind. */
+  async getArchiveInboxMetadataPage(
     cursor: ArchiveCursor | null = null,
     limit = 200,
-  ): Promise<ArchiveEnvelopePage> {
+    options: {
+      fromCapturedAt?: number | undefined;
+      toCapturedAt?: number | undefined;
+      quietOnly?: boolean | undefined;
+      sourceKind?: string | undefined;
+    } = {},
+  ): Promise<{
+    items: ArchiveInboxMetadataItem[];
+    nextCursor: ArchiveCursor | null;
+    hasMore: boolean;
+  }> {
     if (demoModeEnabled()) return { hasMore: false, items: [], nextCursor: null };
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
       return { hasMore: false, items: [], nextCursor: null };
     }
-    const page = await NativeRelayDeviceIngress.getArchiveEnvelopePage(
+    const page = await NativeRelayDeviceIngress.getArchiveInboxMetadataPage(
       cursor?.beforeCapturedAt ?? null,
       cursor?.beforeProfileId ?? null,
       cursor?.beforeId ?? null,
       limit,
+      options.fromCapturedAt ?? null,
+      options.toCapturedAt ?? null,
+      options.quietOnly === true,
+      options.sourceKind ?? null,
     );
     const items = page.items;
     const last = items.at(-1);
@@ -302,14 +400,17 @@ const RelayDeviceIngress = {
           : null,
     };
   },
-  /** Records archive placeholders for derived-only local rows, leaving captures untouched. */
-  async recordDerivedOnlyArchiveEntries(
-    entries: readonly DerivedArchivePlaceholder[],
-  ): Promise<void> {
-    if (entries.length === 0) return;
-    if (demoModeEnabled()) return;
-    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return;
-    await NativeRelayDeviceIngress.recordDerivedOnlyArchiveEntries([...entries]);
+  /** Count of listable archive rows across every profile, for exact unfiled totals. */
+  async getArchiveVisibleCount(): Promise<number> {
+    if (demoModeEnabled()) return 0;
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return 0;
+    return NativeRelayDeviceIngress.getArchiveVisibleCount();
+  },
+  /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
+  async getArchiveHiddenSummaryKeys(): Promise<ArchiveEnvelopeRequest[]> {
+    if (demoModeEnabled()) return [];
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return [];
+    return NativeRelayDeviceIngress.getArchiveHiddenSummaryKeys();
   },
   /** Free disk space and the low-space warning threshold used by the inbox. */
   async getStorageStatus(): Promise<DeviceStorageStatus> {

@@ -506,39 +506,94 @@ class RelayDeviceIngressModule : Module() {
      *
      * No prepared tenant and no account are required, so signing out still reads everything saved.
      * The keyset cursor is (capturedAt, profileId, id); every row is returned, including incomplete,
-     * unreadable, derived-only and too-large ones, and no 200-row cap remains. Decryption happens
-     * here under each profile's Keystore key; nothing leaves the device.
+     * unreadable, derived-only and too-large ones. Date bounds narrow the scan itself. Decryption
+     * runs under each profile's Keystore key and deliberately outside `NotificationCaptureStateLock`
+     * so a page read never stalls the notification listener; nothing leaves the device.
      */
     AsyncFunction("getArchivePage") {
-      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
-      synchronized(NotificationCaptureStateLock) {
-        queue.archivePage(
-          beforeCapturedAt?.toLong(),
-          beforeProfileId,
-          beforeId,
-          limit
-        )
-      }
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int,
+        fromCapturedAt: Double?, toCapturedAt: Double?, quietOnly: Boolean? ->
+      queue.archivePage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit,
+        fromCapturedAt?.toLong(),
+        toCapturedAt?.toLong(),
+        quietOnly == true
+      )
     }
 
-    /** One page of archive envelopes, across every profile, for derivation without an account. */
-    AsyncFunction("getArchiveEnvelopePage") {
+    /**
+     * One page of archive metadata across every profile, without reading blobs or decrypting.
+     *
+     * Runs outside `NotificationCaptureStateLock`; derivation checks derived state against these
+     * rows and only decrypts the ones that need work, so an idle sync touches no ciphertext.
+     */
+    AsyncFunction("getArchiveMetadataPage") {
       beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
-      synchronized(NotificationCaptureStateLock) {
-        queue.archiveEnvelopePage(
-          beforeCapturedAt?.toLong(),
-          beforeProfileId,
-          beforeId,
-          limit
-        )
-      }
+      queue.archiveCandidatePage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit
+      )
+    }
+
+    /** Decrypts envelopes for chosen archive rows outside the capture lock; nothing leaves the device. */
+    AsyncFunction("getArchiveEnvelopes") { entries: List<Map<String, Any>> ->
+      queue.archiveEnvelopes(entries)
     }
 
     /** Adds archive placeholders for derived-only rows without touching existing captures. */
     AsyncFunction("recordDerivedOnlyArchiveEntries") { entries: List<Map<String, Any>> ->
-      synchronized(NotificationCaptureStateLock) {
-        queue.recordDerivedOnlyArchiveEntries(entries)
-      }
+      queue.recordDerivedOnlyArchiveEntries(entries)
+    }
+
+    /**
+     * Reads one archived message by profile and archive id without an account or prepared tenant.
+     *
+     * Runs outside `NotificationCaptureStateLock` because it decrypts under the row's own profile
+     * key; a missing row answers null and oversized rows are reported without loading their blobs.
+     */
+    AsyncFunction("getArchiveItem") { profileId: String, id: String ->
+      queue.archiveItem(profileId, id)
+    }
+
+    /** Decrypts only the chosen archive rows for a filtered inbox page, outside the capture lock. */
+    AsyncFunction("getArchiveItems") { entries: List<Map<String, Any>> ->
+      queue.archiveItems(entries)
+    }
+
+    /**
+     * One page of inbox metadata across every profile, with no blobs read and nothing decrypted.
+     *
+     * The caller narrows with the local derived store before asking for rows through
+     * `getArchiveItems`, and date, quiet and source-kind conditions are applied in SQL here.
+     */
+    AsyncFunction("getArchiveInboxMetadataPage") {
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int,
+        fromCapturedAt: Double?, toCapturedAt: Double?, quietOnly: Boolean?, sourceKind: String? ->
+      queue.archiveInboxMetadataPage(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit,
+        fromCapturedAt?.toLong(),
+        toCapturedAt?.toLong(),
+        quietOnly == true,
+        sourceKind
+      )
+    }
+
+    /** Count of listable archive rows across every profile, for exact unfiled totals. */
+    AsyncFunction("getArchiveVisibleCount") {
+      queue.archiveVisibleCount()
+    }
+
+    /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
+    AsyncFunction("getArchiveHiddenSummaryKeys") {
+      queue.archiveHiddenSummaryKeys()
     }
 
     /** Free disk space and the low-space warning threshold, for the inbox warning. */

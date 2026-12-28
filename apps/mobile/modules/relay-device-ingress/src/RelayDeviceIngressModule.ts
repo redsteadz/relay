@@ -95,6 +95,8 @@ export type ArchiveReadItem = {
   body?: string;
   occurredAt?: string;
   status: ArchiveReadStatus;
+  /** True only when a recorded quiet decision for this row was dismissed or snoozed. */
+  quiet: boolean;
 };
 
 export type ArchiveCursor = {
@@ -109,6 +111,37 @@ export type ArchivePage = {
   hasMore: boolean;
 };
 
+/** One archive metadata row for the derivation pass. Nothing is decrypted to produce this. */
+export type ArchiveMetadataItem = {
+  id: string;
+  profileId: string;
+  sourceKind: string;
+  capturedAt: number;
+  status: ArchiveReadStatus;
+};
+
+export type ArchiveMetadataPage = {
+  items: ArchiveMetadataItem[];
+  nextCursor: ArchiveCursor | null;
+  hasMore: boolean;
+};
+
+/** One inbox metadata row, read without blobs or decryption, with recorded quiet state. */
+export type ArchiveInboxMetadataItem = {
+  id: string;
+  profileId: string;
+  sourceKind: string;
+  capturedAt: number;
+  status: ArchiveReadStatus;
+  quiet: boolean;
+};
+
+/** One archive row whose envelope should be decrypted for the derivation pass. */
+export type ArchiveEnvelopeRequest = {
+  id: string;
+  profileId: string;
+};
+
 /** One archive envelope for the derivation pass. No envelope means the row has none readable. */
 export type ArchiveEnvelopeItem = {
   id: string;
@@ -117,12 +150,6 @@ export type ArchiveEnvelopeItem = {
   capturedAt: number;
   status: ArchiveReadStatus;
   envelopeJson?: string;
-};
-
-export type ArchiveEnvelopePage = {
-  items: ArchiveEnvelopeItem[];
-  nextCursor: ArchiveCursor | null;
-  hasMore: boolean;
 };
 
 /** A derived local row recorded as an archive placeholder so it stays listable. */
@@ -217,16 +244,40 @@ type RelayDeviceIngressNativeModule = {
     beforeProfileId: string | null,
     beforeId: string | null,
     limit: number,
+    fromCapturedAt: number | null,
+    toCapturedAt: number | null,
+    quietOnly: boolean,
   ): Promise<{ items: ArchiveReadItem[]; hasMore: boolean }>;
-  /** One keyset page of archive envelopes across every profile for derivation. */
-  getArchiveEnvelopePage(
+  /** One keyset page of archive metadata across every profile, without decrypting anything. */
+  getArchiveMetadataPage(
     beforeCapturedAt: number | null,
     beforeProfileId: string | null,
     beforeId: string | null,
     limit: number,
-  ): Promise<{ items: ArchiveEnvelopeItem[]; hasMore: boolean }>;
+  ): Promise<{ items: ArchiveMetadataItem[]; hasMore: boolean }>;
+  /** Decrypts envelopes only for the chosen archive rows. */
+  getArchiveEnvelopes(entries: ArchiveEnvelopeRequest[]): Promise<ArchiveEnvelopeItem[]>;
   /** Adds archive placeholders for derived-only local rows without overwriting captures. */
   recordDerivedOnlyArchiveEntries(entries: DerivedArchivePlaceholder[]): Promise<void>;
+  /** Reads one archive row by profile and id without an account or prepared tenant. */
+  getArchiveItem(profileId: string, id: string): Promise<ArchiveReadItem | null>;
+  /** Decrypts only the chosen archive rows for a filtered inbox page. */
+  getArchiveItems(entries: ArchiveEnvelopeRequest[]): Promise<ArchiveReadItem[]>;
+  /** One inbox metadata page without decrypting, narrowed by date, quiet and source kind in SQL. */
+  getArchiveInboxMetadataPage(
+    beforeCapturedAt: number | null,
+    beforeProfileId: string | null,
+    beforeId: string | null,
+    limit: number,
+    fromCapturedAt: number | null,
+    toCapturedAt: number | null,
+    quietOnly: boolean,
+    sourceKind: string | null,
+  ): Promise<{ items: ArchiveInboxMetadataItem[]; hasMore: boolean }>;
+  /** Count of listable archive rows across every profile, for exact unfiled totals. */
+  getArchiveVisibleCount(): Promise<number>;
+  /** Keys of group summaries hidden by a captured child, so totals exclude the same rows. */
+  getArchiveHiddenSummaryKeys(): Promise<ArchiveEnvelopeRequest[]>;
   getStorageStatus(): Promise<DeviceStorageStatus>;
   getApplicationIcons(packageNames: string[]): Promise<Record<string, string>>;
   getDefaultSmsPackageName(): Promise<string | null>;

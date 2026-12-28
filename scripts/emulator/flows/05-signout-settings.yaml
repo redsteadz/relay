@@ -1,0 +1,16 @@
+appId: com.redsteadz.relay
+---
+- extendedWaitUntil:
+    visible: "Your data"
+    timeout: 20000
+- scrollUntilVisible:
+    element:
+      text: "Sign out"
+    direction: DOWN
+    timeout: 20000
+- takeScreenshot: "settings-before-signout"
+- tapOn: "Sign out"
+- extendedWaitUntil:
+    visible: "Sign in to manage categories"
+    timeout: 30000
+- takeScreenshot: "settings-after-signout"

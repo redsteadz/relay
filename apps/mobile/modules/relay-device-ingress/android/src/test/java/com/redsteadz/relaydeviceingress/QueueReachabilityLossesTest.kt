@@ -14,9 +14,10 @@ import org.robolectric.annotation.Config
  * Checks 1, 2 and 5 of `docs/operations/testing.md`, against the encrypted queue: a waiting capture
  * keeps reaching the reader until someone can see it.
  *
- * Each expected failure reproduces an ADR-0024 loss listed in `docs/product/direction.md`: the
- * seven-day queue expiry, the fifty-row pass limit, and a capture that is never read again after it
- * fails to upload or decrypt.
+ * The queue loads in batches of 50 so a pass never decrypts the whole backlog at once; every
+ * waiting row still reaches a pass across batches. Each expected failure reproduces an ADR-0024
+ * loss listed in `docs/product/direction.md`: the seven-day queue expiry, and a capture that is
+ * never read again after it fails to upload or decrypt.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -64,7 +65,7 @@ class QueueReachabilityLossesTest {
     }
 
   @Test
-  fun `every waiting capture reaches a pass after fifty older ones`() {
+  fun `waiting captures load in batches of fifty and reach a pass after the first batch`() {
     val now = System.currentTimeMillis()
     for (index in 0 until 51) {
       store.enqueue(
@@ -77,11 +78,18 @@ class QueueReachabilityLossesTest {
     }
 
     val first = readyIds(now + 100)
-
     assertEquals(
-      "The 51st waiting capture never reached a pass",
-      (0 until 51).map(::envelopeId).toSet(),
-      first.toSet()
+      "A pass must load the queue in batches of 50, oldest first",
+      (0 until 50).map(::envelopeId),
+      first
+    )
+    for (id in first) store.acknowledge(tenant, id)
+
+    val second = readyIds(now + 100)
+    assertEquals(
+      "The 51st waiting capture never reached the next pass",
+      listOf(envelopeId(50)),
+      second
     )
   }
 

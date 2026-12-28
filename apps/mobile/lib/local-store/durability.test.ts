@@ -197,7 +197,6 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
 
       const version = await migrateLocalStore(store);
       expect(version).toBe(LOCAL_STORE_SCHEMA_VERSION);
-      expect(version).toBe(3);
       expect(await sourceItemIds(store, tenant)).toEqual(["capture-v2"]);
 
       const source = await store.getFirstAsync<{ archive_id: string; profile_id: string }>(

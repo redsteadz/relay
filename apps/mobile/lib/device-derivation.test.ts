@@ -2,13 +2,16 @@ import type { IngressEnvelope } from "@relay/contracts";
 import { SOURCE_EVENT_EXTRACTOR_VERSION, SOURCE_FACT_NORMALIZER_VERSION } from "@relay/domain";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const getArchiveEnvelopePage = vi.hoisted(() => vi.fn());
+const getArchiveMetadataPage = vi.hoisted(() => vi.fn());
+const getArchiveEnvelopes = vi.hoisted(() => vi.fn());
 const derivedCaptureIds = vi.hoisted(() => vi.fn());
 const persistDerivedCapture = vi.hoisted(() => vi.fn());
 const openLocalStore = vi.hoisted(() => vi.fn());
 const localStoreSupported = vi.hoisted(() => vi.fn());
 
-vi.mock("../modules/relay-device-ingress", () => ({ default: { getArchiveEnvelopePage } }));
+vi.mock("../modules/relay-device-ingress", () => ({
+  default: { getArchiveEnvelopes, getArchiveMetadataPage },
+}));
 // The digest is delegated to WebCrypto so the fingerprints this pass produces are real values rather
 // than placeholders; expo-crypto itself is a native module and cannot load here.
 vi.mock("expo-crypto", () => ({
@@ -24,10 +27,14 @@ vi.mock("./local-store", () => ({
 
 const { deriveArchivedCaptures } = await import("./device-derivation");
 
+function idFor(suffix: string): string {
+  return `20000000-0000-4000-8000-00000000${suffix}`;
+}
+
 function envelopeFor(suffix: string): IngressEnvelope {
   return {
     schemaVersion: 1,
-    id: `20000000-0000-4000-8000-00000000${suffix}`,
+    id: idFor(suffix),
     occurredAt: "2026-09-27T10:00:00Z",
     capturedAt: "2026-09-27T10:00:01Z",
     source: {
@@ -41,26 +48,25 @@ function envelopeFor(suffix: string): IngressEnvelope {
   };
 }
 
-function entry(suffix: string, profileId = "profile-a") {
+function meta(suffix: string, profileId = "profile-a", status = "complete") {
   return {
-    id: `20000000-0000-4000-8000-00000000${suffix}`,
+    id: idFor(suffix),
     profileId,
     sourceKind: "notification",
     capturedAt: 1_800_000_000_000,
-    status: "complete",
+    status,
+  };
+}
+
+function envelopeEntry(suffix: string, profileId = "profile-a") {
+  return {
+    ...meta(suffix, profileId),
     envelopeJson: JSON.stringify(envelopeFor(suffix)),
-  } satisfies {
-    id: string;
-    profileId: string;
-    sourceKind: string;
-    capturedAt: number;
-    status: string;
-    envelopeJson?: string | undefined;
   };
 }
 
 function page(
-  items: ReturnType<typeof entry>[],
+  items: ReturnType<typeof meta>[],
   nextCursor: { beforeCapturedAt: number; beforeProfileId: string; beforeId: string } | null = null,
 ) {
   return { items, nextCursor, hasMore: nextCursor !== null };
@@ -72,36 +78,45 @@ beforeEach(() => {
   openLocalStore.mockResolvedValue({});
   derivedCaptureIds.mockResolvedValue(new Set<string>());
   persistDerivedCapture.mockResolvedValue({ events: 1, facts: 4 });
+  getArchiveEnvelopes.mockImplementation((entries: Array<{ id: string; profileId: string }>) =>
+    Promise.resolve(
+      entries.map((entry) => {
+        const suffix = entry.id.slice(-4);
+        return envelopeEntry(suffix, entry.profileId);
+      }),
+    ),
+  );
 });
 
 describe("deriveArchivedCaptures", () => {
   it("derives every archived capture across every profile in pages", async () => {
-    getArchiveEnvelopePage
+    getArchiveMetadataPage
       .mockResolvedValueOnce(
-        page([entry("0001"), entry("0002")], {
+        page([meta("0001"), meta("0002")], {
           beforeCapturedAt: 1_800_000_000_000,
           beforeProfileId: "profile-a",
-          beforeId: "20000000-0000-4000-8000-000000000002",
+          beforeId: idFor("0002"),
         }),
       )
-      .mockResolvedValueOnce(page([entry("0003", "profile-b")]));
+      .mockResolvedValueOnce(page([meta("0003", "profile-b")]));
 
     await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 3,
       notDerivable: 0,
       skipped: 0,
     });
-    expect(getArchiveEnvelopePage).toHaveBeenCalledTimes(2);
+    expect(getArchiveMetadataPage).toHaveBeenCalledTimes(2);
+    expect(getArchiveEnvelopes).toHaveBeenCalledTimes(2);
     expect(persistDerivedCapture).toHaveBeenCalledTimes(3);
     expect(persistDerivedCapture.mock.calls[2]?.[1]).toBe("profile-b");
   });
 
-  it("asks for already-derived captures per profile at the current versions", async () => {
-    getArchiveEnvelopePage.mockResolvedValueOnce(
-      page([entry("0004", "profile-a"), entry("0005", "profile-b")]),
+  it("asks for already-derived captures per profile and decrypts only the rest", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(
+      page([meta("0004", "profile-a"), meta("0005", "profile-b")]),
     );
     derivedCaptureIds.mockImplementation((_store: unknown, profileId: string) =>
-      Promise.resolve(profileId === "profile-a" ? new Set([entry("0004").id]) : new Set()),
+      Promise.resolve(profileId === "profile-a" ? new Set([idFor("0004")]) : new Set()),
     );
 
     await expect(deriveArchivedCaptures()).resolves.toEqual({
@@ -121,12 +136,34 @@ describe("deriveArchivedCaptures", () => {
       SOURCE_FACT_NORMALIZER_VERSION,
       SOURCE_EVENT_EXTRACTOR_VERSION,
     );
+    // The already-derived row was never handed to decryption.
+    expect(getArchiveEnvelopes).toHaveBeenCalledWith([
+      { id: idFor("0005"), profileId: "profile-b" },
+    ]);
     expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
   });
 
+  it("does no decryption at all when every row is already derived", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0009"), meta("0010")]));
+    derivedCaptureIds.mockResolvedValue(new Set([idFor("0009"), idFor("0010")]));
+
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
+      derived: 0,
+      notDerivable: 0,
+      skipped: 2,
+    });
+    expect(getArchiveEnvelopes).not.toHaveBeenCalled();
+  });
+
   it("counts an invalid envelope and still derives the rest", async () => {
-    const broken = { ...entry("0006"), envelopeJson: JSON.stringify({ id: "not-a-uuid" }) };
-    getArchiveEnvelopePage.mockResolvedValueOnce(page([broken, entry("0007")]));
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0006"), meta("0007")]));
+    getArchiveEnvelopes.mockResolvedValueOnce([
+      {
+        ...meta("0006"),
+        envelopeJson: JSON.stringify({ id: "not-a-uuid" }),
+      },
+      envelopeEntry("0007"),
+    ]);
 
     await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 1,
@@ -136,12 +173,8 @@ describe("deriveArchivedCaptures", () => {
     expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
   });
 
-  it("skips rows with no readable envelope without opening the local store", async () => {
-    const withoutEnvelope = entry("0008");
-    delete (withoutEnvelope as { envelopeJson?: string }).envelopeJson;
-    getArchiveEnvelopePage.mockResolvedValueOnce(
-      page([{ ...withoutEnvelope, status: "too-large" }]),
-    );
+  it("skips rows with no readable envelope without opening the local store or decrypting", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0008", "profile-a", "too-large")]));
 
     await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 0,
@@ -149,6 +182,7 @@ describe("deriveArchivedCaptures", () => {
       skipped: 0,
     });
     expect(openLocalStore).not.toHaveBeenCalled();
+    expect(getArchiveEnvelopes).not.toHaveBeenCalled();
   });
 
   it("does nothing on a platform without a local store", async () => {
@@ -159,12 +193,12 @@ describe("deriveArchivedCaptures", () => {
       notDerivable: 0,
       skipped: 0,
     });
-    expect(getArchiveEnvelopePage).not.toHaveBeenCalled();
+    expect(getArchiveMetadataPage).not.toHaveBeenCalled();
   });
 
   it("reports one incident and returns an empty pass when the archive cannot be read", async () => {
     const loggedError = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    getArchiveEnvelopePage.mockRejectedValue(new Error("synthetic native detail"));
+    getArchiveMetadataPage.mockRejectedValue(new Error("synthetic native detail"));
 
     await expect(deriveArchivedCaptures()).resolves.toEqual({
       derived: 0,
