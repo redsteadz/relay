@@ -1,0 +1,29 @@
+appId: com.redsteadz.relay
+---
+- extendedWaitUntil:
+    visible: "Sources"
+    timeout: 30000
+- tapOn: "Sources"
+- scrollUntilVisible:
+    element:
+      text: "Android notifications"
+    direction: DOWN
+    timeout: 20000
+- takeScreenshot: "sources"
+- tapOn: "Android notifications"
+- extendedWaitUntil:
+    visible: "Open notification queue"
+    timeout: 20000
+- scrollUntilVisible:
+    element:
+      text: "Open notification queue"
+    direction: DOWN
+    timeout: 20000
+- tapOn: "Open notification queue"
+- extendedWaitUntil:
+    visible: "Notification queue"
+    timeout: 20000
+- extendedWaitUntil:
+    visible: "com.redsteadz.notificationfixture"
+    timeout: 30000
+- takeScreenshot: "notification-queue"

@@ -11,6 +11,7 @@ This page is canonical map, not duplicate specification. Follow links to authori
 ## Product
 
 - [Product direction](../product/direction.md): read first, overrides everything else
+- [Local-first change plan](../product/change-plan.md): proposed, not approved
 - [Vision and principles](../product/vision.md)
 - [Scope and exclusions](../product/scope.md)
 

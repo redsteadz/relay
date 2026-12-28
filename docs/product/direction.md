@@ -45,6 +45,8 @@ The app does not follow these rules yet. This list is what has to change, checke
 | Message history inside a conversation notification is never read                  | `NotificationEnvelopeFactory.kt` `view`                          |
 | SMS text over 32,768 characters is cut, and Delete queue discards waiting SMS     | `SmsEnvelopeFactory.kt`, `CaptureQueueStore.kt` `deleteBySource` |
 | Quiet history is deleted after 30 days or 1000 decisions                          | `CaptureQueueStore.kt` `trimSilenceOutcomes`                     |
+| A repeat, or a message that differs only in expanded text, counts as a duplicate  | `NotificationEnvelopeFactory.kt` `contentFingerprint`            |
+| Group summaries are always skipped, even when an app posts nothing else           | `NotificationCapturePolicy.kt` `decide`                          |
 
 Turning off upload alone would make this worse. Uploading is what empties the 500-item queue, so
 without it capture would stop at 500. Storage has to change before, or together with, upload.

@@ -1,0 +1,17 @@
+appId: com.redsteadz.relay
+---
+- extendedWaitUntil:
+    visible: "Get started"
+    timeout: 120000
+- tapOn: "Get started"
+- extendedWaitUntil:
+    visible: "Set up Relay"
+    timeout: 30000
+- takeScreenshot: "onboarding-setup"
+- extendedWaitUntil:
+    visible: "Continue"
+    timeout: 30000
+- tapOn: "Continue"
+- extendedWaitUntil:
+    visible: "Today"
+    timeout: 30000
