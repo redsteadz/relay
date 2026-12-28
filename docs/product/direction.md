@@ -28,19 +28,29 @@ The app does not follow these rules yet. This list is what has to change, checke
 
 ### Data that is lost
 
-| Loss                                                                              | Where                                                        |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Message text is deleted after 30 days, 2000 items or 4 MiB, whichever comes first | `CaptureQueueStore.kt` `expireContent`, `trimContent`        |
-| Only the short text is read; the expanded text (`EXTRA_BIG_TEXT`) never is        | `NotificationEnvelopeFactory.kt` `view`                      |
-| Text over 4096 characters is cut                                                  | `NotificationEnvelopeFactory.kt` `MAX_BODY_LENGTH`           |
-| Capture stops when 500 items or 2 MiB wait for upload, and the text is not kept   | `CaptureQueueStore.kt` `enqueue`                             |
-| A quiet rule can clear a notification that Relay failed to save                   | `RelayNotificationListenerService.kt` `onNotificationPosted` |
-| Text that fails to decrypt once is deleted                                        | `CaptureQueueStore.kt` `readContent`                         |
-| Facts, events and categories are deleted after 30 days or 2000 captures           | `lib/local-store/retention.ts`                               |
-| Signing out, or preparing a different account, deletes everything                 | `lib/auth-context.tsx`, `RelayDeviceIngressModule.kt`        |
+| Loss                                                                              | Where                                                            |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Message text is deleted after 30 days, 2000 items or 4 MiB, whichever comes first | `CaptureQueueStore.kt` `expireContent`, `trimContent`            |
+| Only the short text is read; the expanded text (`EXTRA_BIG_TEXT`) never is        | `NotificationEnvelopeFactory.kt` `view`                          |
+| Text over 4096 characters is cut                                                  | `NotificationEnvelopeFactory.kt` `MAX_BODY_LENGTH`               |
+| Capture stops when 500 items or 2 MiB wait for upload, and the text is not kept   | `CaptureQueueStore.kt` `enqueue`                                 |
+| A quiet rule can clear a notification that Relay failed to save                   | `RelayNotificationListenerService.kt` `onNotificationPosted`     |
+| Text that fails to decrypt once is deleted                                        | `CaptureQueueStore.kt` `readContent`                             |
+| Facts, events and categories are deleted after 30 days or 2000 captures           | `lib/local-store/retention.ts`                                   |
+| Signing out, or preparing a different account, deletes everything                 | `lib/auth-context.tsx`, `RelayDeviceIngressModule.kt`            |
+| Waiting captures are deleted after 7 days, sorted into the inbox or not           | `CaptureQueueStore.kt` `expire`                                  |
+| A capture that fails 8 uploads, or one decrypt, is never read again               | `CaptureQueueStore.kt` `fail`, `lib/capture-queue.ts`            |
+| Only the oldest 50 waiting captures are sorted into the inbox on each pass        | `CaptureQueueStore.kt` `readyRows`                               |
+| The inbox shows the newest 200 items and has no way to load older ones            | `features/inbox/api/inbox.ts`, `localInbox.ts`                   |
+| Message history inside a conversation notification is never read                  | `NotificationEnvelopeFactory.kt` `view`                          |
+| SMS text over 32,768 characters is cut, and Delete queue discards waiting SMS     | `SmsEnvelopeFactory.kt`, `CaptureQueueStore.kt` `deleteBySource` |
+| Quiet history is deleted after 30 days or 1000 decisions                          | `CaptureQueueStore.kt` `trimSilenceOutcomes`                     |
 
 Turning off upload alone would make this worse. Uploading is what empties the 500-item queue, so
 without it capture would stop at 500. Storage has to change before, or together with, upload.
+
+The inbox would stall even sooner, at 50. Each pass reads the oldest 50 waiting captures, and only an
+upload removes them, so without uploads the 51st never reaches the inbox and is deleted after 7 days.
 
 ### Work that needs a server
 
