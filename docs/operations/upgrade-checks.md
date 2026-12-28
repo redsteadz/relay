@@ -30,19 +30,19 @@ the real listener under the default synthetic tenant (6 captures in the normal a
 30 in the killed scenario unless `--seed-count` changes it). Two more captures sit under a second
 legacy tenant to cover the two-tenant migration rule.
 
-| Old row or state | How it is seeded | What the upgrade must keep |
-| --- | --- | --- |
-| Pending queue row with retained content | Fixture notification | Capture id, envelope, retained content and text |
-| Failed queue row | `state = failed`, `attempts = 8` on a captured row | Capture and text, not discarded |
-| Expired queue and content rows | `captured_at` and `expires_at` 40 days ago | Capture and text, not expired by the upgrade |
-| Queue row without retained content | Delete the `capture_content` row | Capture envelope, marked incomplete if needed |
-| Content-only row | Delete the `capture_queue` row, keep content | Capture content, never dropped |
-| Multi-line and long fixture | Fixture notification with lines and expanded text | Whatever the old build stored is retained |
-| Second legacy tenant | Captures posted under another tenant id | Both tenants' captures kept under the new profile |
-| Derived rows linked to a capture | `relay-local.db` v2 fixture rows for the linked capture id | Source item, fact, event and classification carried forward |
-| Derived-only rows | `relay-local.db` v2 fixture rows with no queue row | Kept and linked to an archive record marked original text unavailable |
-| Categories, rule and hidden row | `relay-local.db` v2 fixture rows | Every row kept |
-| Quiet outcomes | 1,005 default-tenant rows, including rows past the old 30-day expiry; 2 secondary-tenant rows | All 1,007 kept without the old 1,000-row or 30-day trim |
+| Old row or state                        | How it is seeded                                                                              | What the upgrade must keep                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Pending queue row with retained content | Fixture notification                                                                          | Capture id, envelope, retained content and text                       |
+| Failed queue row                        | `state = failed`, `attempts = 8` on a captured row                                            | Capture and text, not discarded                                       |
+| Expired queue and content rows          | `captured_at` and `expires_at` 40 days ago                                                    | Capture and text, not expired by the upgrade                          |
+| Queue row without retained content      | Delete the `capture_content` row                                                              | Capture envelope, marked incomplete if needed                         |
+| Content-only row                        | Delete the `capture_queue` row, keep content                                                  | Capture content, never dropped                                        |
+| Multi-line and long fixture             | Fixture notification with lines and expanded text                                             | Whatever the old build stored is retained                             |
+| Second legacy tenant                    | Captures posted under another tenant id                                                       | Both tenants' captures kept under the new profile                     |
+| Derived rows linked to a capture        | `relay-local.db` v2 fixture rows for the linked capture id                                    | Source item, fact, event and classification carried forward           |
+| Derived-only rows                       | `relay-local.db` v2 fixture rows with no queue row                                            | Kept and linked to an archive record marked original text unavailable |
+| Categories, rule and hidden row         | `relay-local.db` v2 fixture rows                                                              | Every row kept                                                        |
+| Quiet outcomes                          | 1,005 default-tenant rows, including rows past the old 30-day expiry; 2 secondary-tenant rows | All 1,007 kept without the old 1,000-row or 30-day trim               |
 
 The verifier compares schemas before and after the upgrade and requires every capture id in a table
 that did not exist before, with no duplicate row in any one table. Legacy derived rows must either
