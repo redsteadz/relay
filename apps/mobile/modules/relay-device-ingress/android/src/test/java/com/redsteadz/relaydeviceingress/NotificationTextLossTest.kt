@@ -11,7 +11,7 @@ import org.robolectric.annotation.Config
 
 /**
  * Check 1 of `docs/operations/testing.md`, at the capture adapter: the text Android gives Relay is
- * kept whole. Both cases carry the expected failure marker from ADR-0024.
+ * kept whole. Each case carries the expected failure marker from ADR-0024.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -47,15 +47,24 @@ class NotificationTextLossTest {
     }
 
   @Test
-  fun `keeps title and body longer than 4096 characters`() =
-    expectKnownLoss("ADR-0024: text over 4096 characters is cut") {
+  fun `keeps a title longer than 4096 characters`() =
+    expectKnownLoss("ADR-0024: title over 4096 characters is cut") {
       val longTitle = "t".repeat(5_000)
-      val longBody = "b".repeat(5_000)
       val view = NotificationEnvelopeFactory.view(
-        notification(longTitle, longBody)
+        notification(longTitle, "Short body")
       )
 
       assertEquals("Title was shortened", 5_000, view.subject?.length)
+    }
+
+  @Test
+  fun `keeps a body longer than 4096 characters`() =
+    expectKnownLoss("ADR-0024: body over 4096 characters is cut") {
+      val longBody = "b".repeat(5_000)
+      val view = NotificationEnvelopeFactory.view(
+        notification("Synthetic title", longBody)
+      )
+
       assertEquals("Body was shortened", 5_000, view.body?.length)
     }
 }

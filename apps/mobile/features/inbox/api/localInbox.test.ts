@@ -83,6 +83,30 @@ async function seeded() {
   return { close, database };
 }
 
+const OLDEST_CAPTURE_ID = "20000000-0000-4000-8000-000000000001";
+
+async function seededCaptures(count: number) {
+  if (sqlite === undefined) throw new Error("node:sqlite unavailable");
+  const { close, store: database } = nodeSqliteLocalStore(sqlite);
+  const base = Date.parse("2026-09-27T10:00:00Z");
+  for (let index = 1; index <= count; index += 1) {
+    const id = `20000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const timestamp = new Date(base + index * 1_000).toISOString();
+    const item: IngressEnvelope = {
+      ...envelope,
+      id,
+      occurredAt: timestamp,
+      capturedAt: timestamp,
+      source: { ...envelope.source, externalId: `synthetic-notification-${index}` },
+      subject: `Synthetic capture ${index}`,
+    };
+    await persistDerivedCapture(database, TENANT, item, derivationFor(item), timestamp);
+  }
+  store.open.mockResolvedValue(database);
+  store.supported.mockReturnValue(true);
+  return { close, database };
+}
+
 describe.skipIf(sqlite === undefined)("local inbox read", () => {
   it("returns what this device derived, without reaching the network", async () => {
     const { close } = await seeded();
@@ -126,6 +150,17 @@ describe.skipIf(sqlite === undefined)("local inbox read", () => {
       await setLocalHidden(database, TENANT, hiddenId, false);
       const restored = await listLocalInbox(TENANT);
       expect(restored.some((item) => item.id === hiddenId)).toBe(true);
+    } finally {
+      close();
+    }
+  });
+
+  it.fails("keeps the oldest capture reachable past the newest 200 (ADR-0024)", async () => {
+    const { close } = await seededCaptures(201);
+    try {
+      const items = await listLocalInbox(TENANT);
+      expect(items).toHaveLength(201);
+      expect(items.map((item) => item.sourceItemId)).toContain(OLDEST_CAPTURE_ID);
     } finally {
       close();
     }

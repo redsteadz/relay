@@ -36,16 +36,22 @@ issue numbers to be attached.
 1. **A notification's full text, including expanded text, is readable after a restart, after 31 days,
    and after 2,001 newer ones.**
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../NotificationTextLossTest.kt`:
-     expanded `EXTRA_BIG_TEXT` is kept, not only `EXTRA_TEXT`; title and body over 4,096 characters are
-     kept whole. Both are expected failures.
+     expanded `EXTRA_BIG_TEXT` is kept, not only `EXTRA_TEXT`; a title over 4,096 characters is kept
+     whole; a body over 4,096 characters is kept whole. Three expected failures, one per loss.
    - `apps/mobile/modules/relay-device-ingress/android/src/test/.../CaptureQueueLossesTest.kt`: text
      survives a store restart (guard), 31 days (expected failure), 2,001 newer captures (expected
      failure), and a failed decrypt keeps the row instead of deleting it (expected failure).
+   - `apps/mobile/modules/relay-device-ingress/android/src/test/.../QueueReachabilityLossesTest.kt`:
+     a waiting capture survives eight days without upload (expected failure); a capture that fails
+     eight uploads remains readable (expected failure); a capture whose decrypt fails once is read
+     again on the next pass (expected failure).
    - `apps/mobile/lib/local-store/durability.test.ts`: derived rows survive 31 days and 2,001 newer
      captures on real SQLite. Both are expected failures.
 2. **Capture continues past 500 notifications with no network.**
    - `CaptureQueueLossesTest.kt`: 500 queued notifications then a 501st is queued and counted. Expected
      failure today, because `CaptureQueueStore.enqueue` throws `capture_queue_limit`.
+   - `QueueReachabilityLossesTest.kt`: 51 waiting captures are all reachable across passes; today only
+     the oldest 50 ever are, so the 51st never reaches the inbox. Expected failure.
 3. **A notification that could not be saved is never cleared.**
    - `QuietLossesTest.kt`: with the queue full so capture fails, an enforcing dismiss rule for the same
      application records nothing and clears nothing. Expected failure today.
@@ -58,6 +64,8 @@ issue numbers to be attached.
    - Still to cover on the emulator: signing out and preparing another account currently clear every
      row (`lib/auth-context.tsx`, `RelayDeviceIngressModule.kt`).
 5. **A fresh install in airplane mode can capture, read, sort, write a rule and quiet.**
+   - `apps/mobile/features/inbox/api/localInbox.test.ts`: 201 derived captures are all reachable from
+     the inbox read; today it stops at the newest 200 with no way to load older ones. Expected failure.
    - Emulator journey, not built yet. Start with airplane mode on before first launch. Grant the real
      notification listener, capture synthetic notifications including long expanded ones, read them
      from the inbox, file/sort them, write a rule, publish and exercise a quiet rule, all with network
