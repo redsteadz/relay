@@ -28,8 +28,19 @@ that belong together are spread across menus, and most sections explain themselv
 - **Reasons on request.** Why Relay did something is one tap away, not printed on every row.
 - **Color is never the only signal,** and touch targets stay at 48 dp.
 
-This ADR sets rules, not a look. The look and the screen map are picked by the product owner from
-proposed directions, then recorded here before any screen is rebuilt.
+## Look
+
+The product owner picked **Bento** on 2026-12-28, from three directions: a light background, rounded
+tiles of different sizes, solid blocks of color, large icons and the least text. Before a screen is
+built in it, the design settles these points:
+
+- **One meaning per color.** The sketch used the same colors for inbox filters and for categories.
+  State and category must be told apart without reading.
+- **A dark version,** since the sketch was light only.
+- **No Approve or Skip.** Provider actions are paused ([Product direction](../product/direction.md)).
+- **Readable sizes.** Text follows the phone's font size setting, and tiles grow with it.
+
+The screen map, meaning which setting lives where, is still to be approved by the product owner.
 
 [ADR-0008](0008-mobile-styling-and-components.md) still governs components and tokens.
 

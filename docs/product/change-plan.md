@@ -19,8 +19,9 @@ each is releasable alone.
    local tables. A signed-in phone imports what its account holds once.
 3. **Remove the server from the app.** Uploads, sign-in, registration, payments and hosted AI leave
    the app. The upload queue goes with them. The paused server code stays in the repository.
-4. **New interface.** Build the look the product owner picked, with one home per setting. Remove the
-   receipt components.
+4. **New interface.** Build the Bento look ([ADR-0025](../decisions/0025-visual-first-interface.md)),
+   with one home per setting. Remove the receipt components. Picking the look did not approve this
+   step: the detailed screens and the screen map are approved first.
 
 Storage comes first because uploading is what empties today's queue. Without it, capture stops.
 

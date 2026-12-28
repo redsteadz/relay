@@ -71,5 +71,6 @@ Their code stays in the repository, paused. Do not extend it, and do not let the
 
 ## Open Questions
 
-- What the new interface looks like. The product owner picks from directions before any is built.
+- Which setting lives on which screen. The look is picked: Bento
+  ([ADR-0025](../decisions/0025-visual-first-interface.md)).
 - How someone moves their history to a new phone, since nothing is hosted.
