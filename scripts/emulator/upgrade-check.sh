@@ -730,11 +730,36 @@ verify_inbox_after_upgrade() {
       report "inbox check failed: could not tap Continue"
       return 1
     }
-    if ! wait_for_text "Today" 60; then
-      capture_startup_miss "$evidence" "fail-tabs"
-      report "inbox check failed: app did not reach the tab shell after onboarding"
+    local wait_start=$SECONDS opened_on=""
+    while (( SECONDS - wait_start < 60 )); do
+      xml="$(dump_ui_xml)"
+      if grep -qF "Search the inbox" <<<"$xml"; then
+        opened_on="inbox"
+        break
+      fi
+      if grep -qF "Sign in to see your day" <<<"$xml"; then
+        opened_on="today"
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$opened_on" == "today" ]]; then
+      capture_snapshot "$evidence" "fail-opened-on-today"
+      report "inbox check failed: after onboarding the app opened on Today, not Inbox"
       return 1
     fi
+    if [[ "$opened_on" != "inbox" ]]; then
+      capture_startup_miss "$evidence" "fail-open-after-onboarding"
+      report "inbox check failed: app did not open on Inbox within 60s after onboarding"
+      return 1
+    fi
+    report "inbox check: after onboarding the app opened on Inbox"
+  elif [[ "$first" == "inbox" ]]; then
+    report "inbox check: launch after upgrade opened on Inbox"
+  else
+    capture_snapshot "$evidence" "fail-opened-on-today"
+    report "inbox check failed: launch after upgrade opened on Today, not Inbox"
+    return 1
   fi
   xml="$(dump_ui_xml)"
   tap_text_bottom "Inbox" "$xml" || {
@@ -770,11 +795,20 @@ verify_inbox_after_upgrade() {
     [[ -n "$scrolled_messages" ]] && printf '%s\n' "$scrolled_messages"
   } | sort -u > "$evidence/visible-old-messages.txt"
   count="$(grep -c . "$evidence/visible-old-messages.txt" || true)"
-  if (( count < 3 )); then
-    report "inbox check failed: only $count old seeded messages visible in Inbox"
+  if (( count < 8 )); then
+    report "inbox check failed: only $count of 8 old seeded messages visible in Inbox"
     return 1
   fi
   report "inbox check passed: $count old seeded messages visible in Inbox: $(paste -sd ', ' "$evidence/visible-old-messages.txt")"
+  stop_app
+  launch_app 0
+  if ! wait_for_text "Search the inbox" 60; then
+    capture_startup_miss "$evidence" "fail-relaunch-not-inbox"
+    report "inbox check failed: relaunch did not open on Inbox"
+    return 1
+  fi
+  capture_snapshot "$evidence" "inbox-after-relaunch"
+  report "inbox check: relaunch opened on Inbox"
   return 0
 }
 

@@ -94,9 +94,10 @@ scripts/emulator/upgrade-check.sh --old-apk OLD-LOCAL-SIGNED.apk --new-apk NEW.a
 ```
 
 `--no-metro` launches the standalone APK with its bundled JavaScript and no mock server.
-`--check-inbox` then opens Inbox after onboarding and requires the seeded old message texts to be
-visible in the UI, not only present in the verified database; screenshots, UI trees and the list of
-visible old messages are saved under `normal/inbox-check`.
+`--check-inbox` then requires the app to open on Inbox after onboarding and again after a relaunch,
+and requires all 8 seeded old message texts to be visible in the UI, not only present in the
+verified database; screenshots, UI trees and the list of visible old messages are saved under
+`normal/inbox-check`.
 
 ### 2. Killed during copying
 
