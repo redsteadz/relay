@@ -2,6 +2,8 @@ import type { IngressEnvelope } from "@relay/contracts";
 import { SOURCE_EVENT_EXTRACTOR_VERSION, SOURCE_FACT_NORMALIZER_VERSION } from "@relay/domain";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { subscribeArchiveChanges, type ArchiveChange } from "./archive-change-signal";
+
 const getArchiveMetadataPage = vi.hoisted(() => vi.fn());
 const getArchiveEnvelopes = vi.hoisted(() => vi.fn());
 const derivedCaptureIds = vi.hoisted(() => vi.fn());
@@ -104,6 +106,7 @@ describe("deriveArchivedCaptures", () => {
       derived: 3,
       notDerivable: 0,
       skipped: 0,
+      oldestDerivedCapturedAt: 1_800_000_000_000,
     });
     expect(getArchiveMetadataPage).toHaveBeenCalledTimes(2);
     expect(getArchiveEnvelopes).toHaveBeenCalledTimes(2);
@@ -123,6 +126,7 @@ describe("deriveArchivedCaptures", () => {
       derived: 1,
       notDerivable: 0,
       skipped: 1,
+      oldestDerivedCapturedAt: 1_800_000_000_000,
     });
     expect(derivedCaptureIds).toHaveBeenCalledWith(
       {},
@@ -141,6 +145,23 @@ describe("deriveArchivedCaptures", () => {
       { id: idFor("0005"), profileId: "profile-b" },
     ]);
     expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces the oldest capture whose sorting wrote derived details", async () => {
+    getArchiveMetadataPage.mockResolvedValueOnce(
+      page([
+        { ...meta("0001"), capturedAt: 1_800_000_000_500 },
+        { ...meta("0002"), capturedAt: 1_800_000_000_100 },
+      ]),
+    );
+    const changes: ArchiveChange[] = [];
+    const unsubscribe = subscribeArchiveChanges((change) => changes.push(change));
+    try {
+      await deriveArchivedCaptures();
+    } finally {
+      unsubscribe();
+    }
+    expect(changes).toEqual([{ scope: "newer", fromCapturedAt: 1_800_000_000_100 }]);
   });
 
   it("does no decryption at all when every row is already derived", async () => {
@@ -169,6 +190,7 @@ describe("deriveArchivedCaptures", () => {
       derived: 1,
       notDerivable: 1,
       skipped: 0,
+      oldestDerivedCapturedAt: 1_800_000_000_000,
     });
     expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
   });
@@ -194,6 +216,35 @@ describe("deriveArchivedCaptures", () => {
       skipped: 0,
     });
     expect(getArchiveMetadataPage).not.toHaveBeenCalled();
+  });
+
+  it("announces rows sorted before a later page fails", async () => {
+    const loggedError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const capturedAt = 1_800_000_000_500;
+    getArchiveMetadataPage
+      .mockResolvedValueOnce(
+        page([{ ...meta("0001"), capturedAt }], {
+          beforeCapturedAt: capturedAt,
+          beforeProfileId: "profile-a",
+          beforeId: idFor("0001"),
+        }),
+      )
+      .mockRejectedValueOnce(new Error("synthetic later page failure"));
+    const changes: ArchiveChange[] = [];
+    const unsubscribe = subscribeArchiveChanges((change) => changes.push(change));
+    try {
+      await expect(deriveArchivedCaptures()).resolves.toEqual({
+        derived: 0,
+        notDerivable: 0,
+        skipped: 0,
+        oldestDerivedCapturedAt: capturedAt,
+      });
+    } finally {
+      unsubscribe();
+      loggedError.mockRestore();
+    }
+    expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
+    expect(changes).toEqual([{ scope: "newer", fromCapturedAt: capturedAt }]);
   });
 
   it("reports one incident and returns an empty pass when the archive cannot be read", async () => {

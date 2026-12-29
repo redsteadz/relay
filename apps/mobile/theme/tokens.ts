@@ -29,7 +29,7 @@ export const borders = {
 export const elevation = { flat: 0, raised: 1, overlay: 3 } as const;
 
 export const sizes = {
-  icon: { sm: 16, md: 20, lg: 24 },
+  icon: { xs: 12, sm: 16, md: 20, lg: 24 },
   /** Source initial on a receipt. Reads as provenance, not as a tappable avatar. */
   glyph: 22,
   /**
@@ -42,6 +42,10 @@ export const sizes = {
   tile: 40,
   /** The same square at list density, where the row's text already carries the name. */
   tileCompact: 32,
+  /** The app tile on a Bento message row, larger than the receipt's provenance glyph. */
+  bentoTile: 38,
+  /** A category tile in the Bento Categories list. */
+  bentoCategoryTile: 44,
   /** Height of the twenty-four-hour arrival chart. Tall enough to compare, short enough to skim. */
   sparkline: 56,
   /** A single hour's column in that chart, and the track of a per-source share bar. */
@@ -277,9 +281,35 @@ export type RelayTintName = (typeof tintNames)[number];
 export type RelayTint = { ink: string; surface: string };
 export type RelayTints = Record<RelayTintName, RelayTint>;
 
+export type RelayBentoColors = {
+  canvas: string;
+  surface: string;
+  surfaceSoft: string;
+  ink: string;
+  muted: string;
+  line: string;
+  onInk: string;
+  butter: string;
+  butterInk: string;
+  coral: string;
+  coralInk: string;
+  sky: string;
+  skyInk: string;
+  mint: string;
+  mintInk: string;
+  lilac: string;
+  lilacInk: string;
+  rose: string;
+  roseInk: string;
+  blue: string;
+  blueInk: string;
+  scrim: string;
+};
+
 export type RelaySemanticTokens = {
   colors: RelayColors;
   tints: RelayTints;
+  bento: RelayBentoColors;
   spacing: typeof spacing;
   radii: typeof radii;
   borders: typeof borders;
@@ -294,10 +324,15 @@ export type RelaySemanticTokens = {
 const lightColors: RelayColors = palette.light;
 const darkColors: RelayColors = palette.dark;
 
-function createTokens(colors: RelayColors, tints: RelayTints): RelaySemanticTokens {
+function createTokens(
+  colors: RelayColors,
+  tints: RelayTints,
+  bento: RelayBentoColors,
+): RelaySemanticTokens {
   return {
     colors,
     tints,
+    bento,
     spacing,
     radii,
     borders,
@@ -311,8 +346,8 @@ function createTokens(colors: RelayColors, tints: RelayTints): RelaySemanticToke
 }
 
 export const relayTokens: Record<RelayColorScheme, RelaySemanticTokens> = {
-  light: createTokens(lightColors, palette.tints.light),
-  dark: createTokens(darkColors, palette.tints.dark),
+  light: createTokens(lightColors, palette.tints.light, palette.bento.light),
+  dark: createTokens(darkColors, palette.tints.dark, palette.bento.dark),
 };
 
 /**

@@ -21,6 +21,7 @@ import RelayDeviceIngress, {
   type ArchiveCursor,
   type ArchiveMetadataItem,
 } from "../modules/relay-device-ingress";
+import { notifyArchiveChanged } from "./archive-change-signal";
 import { deriveCapture } from "./capture-derivation";
 import {
   derivedCaptureIds,
@@ -38,6 +39,11 @@ export type DerivationPassResult = {
   notDerivable: number;
   /** Captures already derived at the current normalizer and extractor versions. */
   skipped: number;
+  /**
+   * Oldest capture whose facts or event this pass wrote, so readers can re-read from there and
+   * replace rows they listed before sorting finished.
+   */
+  oldestDerivedCapturedAt?: number;
 };
 
 const EMPTY_PASS: DerivationPassResult = { derived: 0, notDerivable: 0, skipped: 0 };
@@ -48,6 +54,7 @@ let runningPass: Promise<DerivationPassResult> | undefined;
 async function runDerivationPass(): Promise<DerivationPassResult> {
   if (!localStoreSupported()) return EMPTY_PASS;
 
+  let oldestDerivedCapturedAt: number | undefined;
   try {
     let database: LocalStore | undefined;
     const openDatabase = async (): Promise<LocalStore> => {
@@ -114,6 +121,12 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
         await persistDerivedCapture(store, candidate.profileId, envelope, derivation.derived);
         alreadyByProfile.get(candidate.profileId)?.add(candidate.id);
         result.derived += 1;
+        if (
+          oldestDerivedCapturedAt === undefined ||
+          candidate.capturedAt < oldestDerivedCapturedAt
+        ) {
+          oldestDerivedCapturedAt = candidate.capturedAt;
+        }
       }
 
       if (
@@ -130,7 +143,7 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
       cursor = page.nextCursor;
     }
 
-    return result;
+    return oldestDerivedCapturedAt === undefined ? result : { ...result, oldestDerivedCapturedAt };
   } catch (error: unknown) {
     // Counts only. No envelope id, no capture content, no SQL reaches the log.
     logMobileError("background.capture_derivation_failed", error, {
@@ -138,7 +151,9 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
       integration: "relay-device-ingress",
       operation: "deriveArchivedCaptures",
     });
-    return EMPTY_PASS;
+    return oldestDerivedCapturedAt === undefined
+      ? EMPTY_PASS
+      : { ...EMPTY_PASS, oldestDerivedCapturedAt };
   }
 }
 
@@ -148,8 +163,18 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
  */
 export function deriveArchivedCaptures(): Promise<DerivationPassResult> {
   if (runningPass !== undefined) return runningPass;
-  runningPass = runDerivationPass().finally(() => {
-    runningPass = undefined;
-  });
+  runningPass = runDerivationPass()
+    .then((result) => {
+      if (result.oldestDerivedCapturedAt !== undefined) {
+        notifyArchiveChanged({
+          scope: "newer",
+          fromCapturedAt: result.oldestDerivedCapturedAt,
+        });
+      }
+      return result;
+    })
+    .finally(() => {
+      runningPass = undefined;
+    });
   return runningPass;
 }

@@ -1,5 +1,11 @@
 import { AppError } from "@relay/observability";
 
+import {
+  demoArchiveInboxPage,
+  demoArchiveItem,
+  demoArchiveTotals,
+  demoSetArchiveHidden,
+} from "@/lib/demo/archive";
 import { demoModeEnabled } from "@/lib/demo/mode";
 import {
   localStoreSupported,
@@ -425,10 +431,13 @@ function buildInboxContext(
     context: {
       category,
       content: { body: item.body, subject: item.subject },
+      // On-device captures never write source_items.processed_at; a complete archive row carries
+      // both the saved envelope and its content, so status is the truthful processing signal.
       processing:
-        sourceRow?.processed_at === null || sourceRow?.processed_at === undefined
-          ? "pending"
-          : "processed",
+        item.status === "complete" ||
+        (sourceRow?.processed_at !== null && sourceRow?.processed_at !== undefined)
+          ? "processed"
+          : "pending",
       retention: inboxRetention(sourceRow?.raw_expires_at ?? null, now),
       source,
     },
@@ -761,7 +770,8 @@ function emptyPage(storage: DeviceStorageStatus): ArchiveInboxPage {
  */
 export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<ArchiveInboxPage> {
   const storage = await readStorageStatus();
-  if (demoModeEnabled() || !localStoreSupported()) return emptyPage(storage);
+  if (demoModeEnabled()) return demoArchiveInboxPage(query, storage);
+  if (!localStoreSupported()) return emptyPage(storage);
 
   try {
     const database = await openLocalStore();
@@ -992,7 +1002,8 @@ export async function getArchiveInboxItem(
   id: string,
 ): Promise<ArchiveInboxItem | null> {
   if (profileId.length === 0 || id.length === 0) return null;
-  if (demoModeEnabled() || !localStoreSupported()) return null;
+  if (demoModeEnabled()) return demoArchiveItem(profileId, id);
+  if (!localStoreSupported()) return null;
   try {
     const database = await openLocalStore();
     await ensureDerivedOnlyArchivePlaceholders(database);
@@ -1017,7 +1028,11 @@ async function setArchiveInboxItemHidden(
   hidden: boolean,
 ): Promise<void> {
   if (profileId.length === 0 || id.length === 0) return;
-  if (demoModeEnabled() || !localStoreSupported()) return;
+  if (demoModeEnabled()) {
+    demoSetArchiveHidden(profileId, id, hidden);
+    return;
+  }
+  if (!localStoreSupported()) return;
   try {
     const database = await openLocalStore();
     if (hidden) {
@@ -1377,7 +1392,8 @@ function keyRowMatchesTotalsFilter(
 export async function listArchiveTotals(
   filter: ArchiveTotalsFilter = {},
 ): Promise<ArchiveInboxTotals> {
-  if (demoModeEnabled() || !localStoreSupported()) return emptyTotals();
+  if (demoModeEnabled()) return demoArchiveTotals(filter);
+  if (!localStoreSupported()) return emptyTotals();
   try {
     const database = await openLocalStore();
     await ensureDerivedOnlyArchivePlaceholders(database);

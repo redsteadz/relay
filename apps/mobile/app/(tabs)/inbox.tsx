@@ -1,367 +1,496 @@
 import { useRouter } from "expo-router";
-import { useCallback, useMemo, useState } from "react";
-import { StyleSheet, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, FlatList, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { ReceiptScreen } from "@/components/ReceiptScreen";
+import { AppText } from "@/components/ui";
+import { BentoActiveFilters } from "@/features/inbox/components/bento/BentoActiveFilters";
+import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
+import { BentoCategoryRow } from "@/features/inbox/components/bento/BentoCategoryRow";
+import { BentoCenterState } from "@/features/inbox/components/bento/BentoCenterState";
+import { BentoFilterSheet } from "@/features/inbox/components/bento/BentoFilterSheet";
+import { BentoHeader } from "@/features/inbox/components/bento/BentoHeader";
+import { BentoInboxRow } from "@/features/inbox/components/bento/BentoInboxRow";
+import { BentoListTabs } from "@/features/inbox/components/bento/BentoListTabs";
+import { BentoLoadingRows } from "@/features/inbox/components/bento/BentoLoadingRows";
+import { BentoStorageBanner } from "@/features/inbox/components/bento/BentoStorageBanner";
+import { useArchiveTotals, useArchiveVisuals } from "@/features/inbox/hooks/useArchiveVisuals";
+import { useArchiveInbox } from "@/features/inbox/hooks/useArchiveInbox";
 import {
-  ActionRow,
-  AppButton,
-  AppText,
-  AppTextInput,
-  FeedbackState,
-  LoadingState,
-  OutcomeTabs,
-  StatusMessage,
-  TopBarIconButton,
-  UndoBar,
-  type OutcomeTab,
-} from "@/components/ui";
-import { useProposedActions } from "@/features/actions/hooks/useProposedActions";
-import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
-import { CategoryRow } from "@/features/inbox/components/CategoryRow";
-import { InboxReceiptRow } from "@/features/inbox/components/InboxReceiptRow";
-import { QuietSourceRow } from "@/features/inbox/components/QuietSourceRow";
-import { useApplicationLabels } from "@/features/inbox/hooks/useApplicationLabels";
-import { useInbox } from "@/features/inbox/hooks/useInbox";
-import {
-  groupByThread,
-  inboxEverything,
-  summariseByApp,
-  summariseByCategory,
-  type InboxGroup,
-  type InboxItem,
-} from "@/features/inbox/models/inboxPresentation";
-import { useAuth } from "@/lib/auth-context";
+  activeFilterChips,
+  activeFilterCount,
+  applicationOptionsFor,
+  applicationOptionsFromTotals,
+  archiveTotalsFilterFor,
+  categoryNameMatchesQuery,
+  categoryOptionsFor,
+  categoryOptionsFromTotals,
+  hasActiveSearchOrFilter,
+  presentArchiveRow,
+  removeActiveFilter,
+  summariseBentoCategories,
+  summariseBentoCategoriesFromTotals,
+  type BentoActiveFilter,
+  type BentoCategorySummary,
+  type BentoFilterKey,
+  type BentoFilterState,
+  type BentoInboxList,
+  type BentoRowView,
+} from "@/features/inbox/models/archiveInboxPresentation";
 import { demoModeEnabled } from "@/lib/demo/mode";
-import { logMobileError } from "@/lib/observability";
+import { openStorageSettings } from "@/lib/storage-settings";
 import { useRelayTheme } from "@/theme";
 
+const SEARCH_DEBOUNCE_MS = 250;
+
 /**
- * The inbox: what arrived, then what Relay wants from you about it.
+ * The Bento inbox: what arrived across every account on the phone, signed in or not.
  *
- * "All" leads because it is the only tab whose contents a reader can predict. The others are
- * outcomes -- Relay proposes something and is waiting on you, Relay could not resolve something, or
- * Relay filed it and is waiting on nothing -- and an ordinary notification derives no time, so it is
- * never actionable. Opening onto an outcome therefore showed an empty screen to a person whose
- * messages had all arrived correctly and been filed two tabs away. Outcomes remain, as filters over
- * a list that is visible first.
+ * Four lists share one archive read: All, Needs you, Quiet and Categories. Filter and search ask the
+ * archive itself, not the loaded page; a quiet message is one a rule cleared, and Needs you keeps
+ * dated and unsure messages together with their reason. Every state is drawn here: first load,
+ * older pages, failures, empty, no match, storage warnings and the archive's own row statuses.
  */
-/**
- * The tabs, and what each one answers.
- *
- * "All" is what arrived. The next three are outcomes -- what happened to a capture. "Categories" is
- * a different axis: it is the taxonomy the reader themselves defined, and it belongs here because
- * the question "where did that go" is asked of the inbox rather than of Settings, which is where
- * categories are edited.
- */
-type InboxTab = "actionable" | "all" | "categories" | "needs-review" | "quiet";
-
-const TAB_LABEL: Readonly<Record<InboxTab, string>> = {
-  actionable: "Needs you",
-  all: "All",
-  categories: "Categories",
-  quiet: "Quiet",
-  "needs-review": "Review",
-};
-
-const EMPTY_DETAIL: Readonly<Record<InboxTab, string>> = {
-  actionable: "Nothing is waiting on a decision from you.",
-  all: "Nothing has been captured yet.",
-  categories: "You have no categories yet. Create one from Settings.",
-  quiet: "Nothing has been filed quietly yet.",
-  "needs-review": "Relay resolved everything it read.",
-};
-
-/** Stable empty list, so a tab with nothing in it does not hand the memo a new array. */
-const EMPTY_ITEMS: readonly InboxItem[] = [];
-
 export default function InboxScreen() {
-  const { client, session } = useAuth();
   const router = useRouter();
   const theme = useRelayTheme();
-  const inbox = useInbox();
-  const proposals = useProposedActions(client, session?.user.id);
-  const categories = useCategoryManagement(client, session?.user.id);
-  const [tab, setTab] = useState<InboxTab>("all");
+  const { bento, layout, radii, sizes, spacing } = theme.relay;
+  const insets = useSafeAreaInsets();
+
+  const [list, setList] = useState<BentoInboxList>("all");
+  const [filter, setFilter] = useState<BentoFilterState>({});
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [searching, setSearching] = useState(false);
-  const [hideError, setHideError] = useState<string | undefined>();
+  const [searchValue, setSearchValue] = useState("");
+  const [query, setQuery] = useState("");
 
-  // Every derivation below runs over the whole inbox. Removing one item puts this component
-  // through several renders -- the optimistic write, the undo offer, the mutation settling -- and
-  // recomputing all of it on each was the JS-thread work that made removal feel late.
-  const sections = inbox.sections;
-  const itemsByTab = useMemo(() => {
-    const byGroup = new Map<InboxGroup, readonly InboxItem[]>();
-    for (const section of sections) byGroup.set(section.group, section.items);
-    const group = (key: InboxGroup): readonly InboxItem[] => byGroup.get(key) ?? EMPTY_ITEMS;
-    return new Map<InboxTab, readonly InboxItem[]>([
-      // Every group, in arrival order. Built from the same sections so an item cannot appear here
-      // and be missing from the outcome it belongs to.
-      ["all", inboxEverything(sections.flatMap((section) => section.items))],
-      ["actionable", group("actionable")],
-      ["needs-review", group("needs-review")],
-      // One tab over two groups. An item a rule filed and one nothing has ever looked at are
-      // different states -- the Categories tab and each receipt's own decision line say which --
-      // but neither is waiting on the reader, so both sit behind the same tab.
-      ["quiet", [...group("filed"), ...group("unfiled")]],
-    ]);
-  }, [sections]);
+  useEffect(() => {
+    if (searchValue === query) return;
+    const timer = setTimeout(() => setQuery(searchValue), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [searchValue, query]);
 
-  const known = useMemo(
-    () => categories.activeCustom.concat(categories.systemCategories),
-    [categories.activeCustom, categories.systemCategories],
-  );
-  const summaries = useMemo(
-    () =>
-      summariseByCategory(
-        sections.flatMap((section) => section.items),
-        known,
-      ),
-    [known, sections],
-  );
-
-  const items = useMemo(
-    () => (tab === "categories" ? EMPTY_ITEMS : (itemsByTab.get(tab) ?? EMPTY_ITEMS)),
-    [itemsByTab, tab],
-  );
-  const threads = useMemo(() => groupByThread(items), [items]);
-  const quietCount = itemsByTab.get("quiet")?.length ?? 0;
-
-  const tabs: readonly OutcomeTab<InboxTab>[] = useMemo(
-    () =>
-      (["all", "actionable", "needs-review", "quiet", "categories"] as const).map((key) => ({
-        count: key === "categories" ? summaries.length : (itemsByTab.get(key)?.length ?? 0),
-        key,
-        label: TAB_LABEL[key],
-      })),
-    [itemsByTab, summaries.length],
+  const now = new Date();
+  // Categories search looks at category names only, never at message text.
+  const archiveQuery = list === "categories" ? "" : query;
+  const inbox = useArchiveInbox({ list, filter, query: archiveQuery });
+  const items = inbox.items;
+  const totalsState = useArchiveTotals();
+  const totals = totalsState.totals;
+  const filteredTotalsState = useArchiveTotals(
+    archiveTotalsFilterFor(filter, now),
+    list === "categories",
   );
 
   const applicationIds = useMemo(
-    () =>
-      items.flatMap((item) =>
-        item.source.applicationId === undefined ? [] : [item.source.applicationId],
-      ),
-    [items],
+    () => [
+      ...items.flatMap((item) => (item.applicationId === undefined ? [] : [item.applicationId])),
+      ...(totals?.apps.flatMap((app) => (app.applicationId === null ? [] : [app.applicationId])) ??
+        []),
+    ],
+    [items, totals],
   );
-  const labels = useApplicationLabels(applicationIds);
+  const visuals = useArchiveVisuals(applicationIds);
 
-  // Stable across renders so the memoized rows are not invalidated by a new closure each time.
-  const hideEvent = inbox.hide;
-  const approveRun = proposals.approve;
-  const skipRun = proposals.skip;
-  const hide = useCallback(
-    (eventId: string) => {
-      // Cleared only when something is actually showing: an unconditional reset is a state write,
-      // and a state write is a render the list does not need while a row is leaving.
-      setHideError((current) => (current === undefined ? current : undefined));
-      void hideEvent(eventId).catch((error: unknown) => {
-        logMobileError("ui.inbox_hide_failed", error, {
-          code: "INBOX_HIDE_FAILED",
-          integration: "supabase-postgrest",
-          operation: "hideInboxEvent",
-        });
-        setHideError("Could not remove that from your inbox. It is still here.");
+  // Filter options come from whole-archive totals once loaded, so an app or category whose messages
+  // are all older than the loaded page is still offered. The loaded rows remain a fallback while
+  // totals are in flight.
+  const appOptions = useMemo(
+    () =>
+      totals === undefined
+        ? applicationOptionsFor(items, visuals.labels, visuals.smsPackage)
+        : applicationOptionsFromTotals(totals.apps, visuals.labels, visuals.smsPackage, items),
+    [items, totals, visuals.labels, visuals.smsPackage],
+  );
+  const categoryOptions = useMemo(
+    () =>
+      totals === undefined
+        ? categoryOptionsFor(items, [])
+        : categoryOptionsFromTotals(totals.categories, items),
+    [items, totals],
+  );
+
+  const activeChips = useMemo<BentoActiveFilter[]>(() => {
+    const app =
+      filter.applicationId !== undefined
+        ? appOptions.find((option) => option.applicationId === filter.applicationId)
+        : filter.sourceKind !== undefined
+          ? appOptions.find((option) => option.sourceKind === filter.sourceKind)
+          : undefined;
+    const optionMatch =
+      filter.categoryId === undefined
+        ? undefined
+        : categoryOptions.find((option) => option.id === filter.categoryId);
+    const categoryName = optionMatch?.label;
+    return activeFilterChips(filter, {
+      appName: app?.label,
+      categoryName,
+    });
+  }, [appOptions, categoryOptions, filter]);
+  const filterCount = activeFilterCount(filter);
+
+  const rows = useMemo<BentoRowView[]>(
+    () =>
+      items.map((item) =>
+        presentArchiveRow(item, {
+          labels: visuals.labels,
+          now,
+          smsPackage: visuals.smsPackage,
+        }),
+      ),
+    [items, visuals.labels, visuals.smsPackage],
+  );
+  const categoryTotals = list === "categories" ? filteredTotalsState.totals : totals;
+  const categorySummaries = useMemo<BentoCategorySummary[]>(() => {
+    if (list === "categories" && categoryTotals === undefined) return [];
+    const base =
+      categoryTotals === undefined
+        ? summariseBentoCategories(items, [], visuals.labels, visuals.smsPackage)
+        : summariseBentoCategoriesFromTotals(
+            categoryTotals,
+            items,
+            visuals.labels,
+            visuals.smsPackage,
+          );
+    if (list !== "categories") return base;
+    return base.filter((summary) => {
+      if (filter.categoryId !== undefined && summary.id !== filter.categoryId) return false;
+      return categoryNameMatchesQuery(summary.name, query);
+    });
+  }, [categoryTotals, filter.categoryId, items, list, query, visuals.labels, visuals.smsPackage]);
+
+  const rowListRef = useRef<FlatList<BentoRowView>>(null);
+  const categoryListRef = useRef<FlatList<BentoCategorySummary>>(null);
+  const viewKey = [
+    list,
+    filter.applicationId ?? "",
+    filter.sourceKind ?? "",
+    filter.categoryId ?? "",
+    filter.reason ?? "",
+    filter.date ?? "any",
+    query.trim(),
+  ].join("|");
+  useEffect(() => {
+    rowListRef.current?.scrollToOffset({ animated: false, offset: 0 });
+    categoryListRef.current?.scrollToOffset({ animated: false, offset: 0 });
+  }, [viewKey]);
+
+  const selectList = useCallback((next: BentoInboxList) => {
+    setList(next);
+    if (next !== "needs-you") {
+      setFilter((current) => {
+        if (current.reason === undefined) return current;
+        const copy = { ...current };
+        delete copy.reason;
+        return copy;
+      });
+    }
+  }, []);
+
+  const applyFilter = useCallback((next: BentoFilterState) => {
+    setFilter(next);
+    setFilterOpen(false);
+  }, []);
+
+  const removeFilter = useCallback((key: BentoFilterKey) => {
+    setFilter((current) => removeActiveFilter(current, key));
+  }, []);
+
+  const clearFilters = useCallback(() => {
+    setFilter({});
+    setSearchValue("");
+    setQuery("");
+  }, []);
+
+  const toggleSearch = useCallback(() => {
+    setSearching((current) => {
+      if (current) {
+        setSearchValue("");
+        setQuery("");
+      }
+      return !current;
+    });
+  }, []);
+
+  const openCategory = useCallback((summary: BentoCategorySummary) => {
+    const categoryId = summary.id;
+    if (categoryId === undefined) return;
+    setFilter((current) => ({ ...current, categoryId }));
+    setList("all");
+  }, []);
+
+  const openRow = useCallback(
+    (row: BentoRowView) => {
+      router.push({
+        pathname: "/inbox/[id]",
+        params: { id: row.archiveId, profileId: row.profileId },
       });
     },
-    [hideEvent],
+    [router],
   );
 
-  const openReceipt = useCallback((eventId: string) => router.push(`/inbox/${eventId}`), [router]);
-  const approve = useCallback((actionRunId: string) => void approveRun(actionRunId), [approveRun]);
-  const skip = useCallback((actionRunId: string) => void skipRun(actionRunId), [skipRun]);
+  const filtered = hasActiveSearchOrFilter(filter, query, list) || searchValue.trim().length > 0;
+  const showLoading =
+    list === "categories"
+      ? filteredTotalsState.loading
+      : inbox.loading ||
+        (items.length === 0 && inbox.hasMore && !inbox.error && !inbox.loadMoreError);
+  const showError =
+    list === "categories"
+      ? filteredTotalsState.error
+      : items.length === 0 && (inbox.error || inbox.loadMoreError);
 
-  return (
-    <ReceiptScreen
-      action={
-        // A demo build puts its one extra control here rather than in the list. The inbox is the
-        // thing being demonstrated, and a banner across the top of it displaces the receipts a
-        // person is meant to be reading.
-        <ActionRow compact wrap={false}>
-          {demoModeEnabled() ? (
-            <TopBarIconButton
-              label="Demo studio"
-              name="experiment"
-              onPress={() => router.push("/demo")}
-            />
-          ) : null}
-          <TopBarIconButton
-            label={searching ? "Close search" : "Search the inbox"}
-            name="search"
-            onPress={() => {
-              const next = !searching;
-              setSearching(next);
-              if (!next) inbox.setQuery("");
-            }}
-          />
-        </ActionRow>
-      }
-      overlay={
-        inbox.lastHidden === undefined ? undefined : (
-          <UndoBar
-            message={`Removed ${inbox.lastHidden.title} from your inbox`}
-            onExpire={inbox.clearLastHidden}
-            onUndo={() => {
-              const removed = inbox.lastHidden;
-              if (removed !== undefined) void inbox.restore(removed.id);
-            }}
-          />
-        )
-      }
-      sticky={
-        <>
-          {searching ? (
-            <View style={[styles.search, { paddingHorizontal: theme.relay.layout.compactGutter }]}>
-              <AppTextInput
-                accessibilityLabel="Search the inbox"
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoFocus
-                label="Search"
-                onChangeText={inbox.setQuery}
-                placeholder="Titles, senders, apps, and categories"
-                value={inbox.query}
-              />
-            </View>
-          ) : null}
-          <OutcomeTabs onSelect={setTab} selected={tab} tabs={tabs} />
-        </>
-      }
-      pill={inbox.total === 0 ? undefined : `${String(inbox.total)} captured`}
-      title="Inbox"
-    >
-      {hideError === undefined ? null : <StatusMessage tone="error">{hideError}</StatusMessage>}
-      {proposals.error === undefined ? null : (
-        <StatusMessage tone="error">{proposals.error}</StatusMessage>
-      )}
+  const renderRow = useCallback(
+    ({ item }: { item: BentoRowView }) => (
+      <BentoInboxRow icons={visuals.icons} onPress={() => openRow(item)} row={item} />
+    ),
+    [openRow, visuals.icons],
+  );
 
-      {inbox.loading ? <LoadingState label="Reading your inbox" /> : null}
+  const renderCategory = useCallback(
+    ({ item }: { item: BentoCategorySummary }) => (
+      <BentoCategoryRow onPress={() => openCategory(item)} summary={item} />
+    ),
+    [openCategory],
+  );
 
-      {!inbox.loading && inbox.unavailable ? (
-        <FeedbackState
-          action={<AppButton label="Retry" onPress={inbox.refetch} tone="secondary" />}
-          detail="Relay could not reach your inbox. It will still be here when the connection returns."
-          kind="offline"
-          title="Inbox unavailable"
-        />
-      ) : null}
+  const rowFooter = () => {
+    if (inbox.loading || inbox.error) return null;
+    if (inbox.loadingMore) {
+      return (
+        <View
+          accessibilityLiveRegion="polite"
+          accessibilityRole="progressbar"
+          style={[styles.footer, { gap: spacing.sm, paddingVertical: spacing.lg }]}
+        >
+          <ActivityIndicator color={bento.blue} size="small" />
+          <AppText style={{ color: bento.muted }} variant="caption">
+            {inbox.stillSearching ? "Still searching" : "Loading older messages"}
+          </AppText>
+        </View>
+      );
+    }
+    if (inbox.loadMoreError) {
+      return (
+        <View
+          accessibilityLiveRegion="assertive"
+          style={[styles.footerColumn, { gap: spacing.sm, paddingVertical: spacing.lg }]}
+        >
+          <View style={[styles.footer, { gap: spacing.xs }]}>
+            <AppText style={{ color: bento.coral }} variant="caption">
+              Couldn&apos;t load older messages.
+            </AppText>
+          </View>
+          <BentoButton label="Try again" onPress={inbox.loadMore} tone="primary" />
+        </View>
+      );
+    }
+    if (!inbox.hasMore && items.length > 0) {
+      return (
+        <View style={[styles.footer, { paddingVertical: spacing.lg }]}>
+          <AppText style={{ color: bento.muted }} variant="caption">
+            No older messages
+          </AppText>
+        </View>
+      );
+    }
+    return null;
+  };
 
-      {/*
-       * A signed-out reader is told so, rather than told nothing has been captured. The inbox is
-       * account-owned, so "nothing captured yet" would be a claim Relay cannot make without a
-       * session to read -- and a development build lets a person reach this screen without one.
-       */}
-      {!inbox.loading && !inbox.unavailable && inbox.total === 0 && session === null ? (
-        <FeedbackState
-          action={
-            <AppButton
-              label="Sign in"
-              onPress={() => router.push({ params: { reason: "inbox" }, pathname: "/sign-in" })}
-              tone="primary"
+  const listEmpty = () => {
+    if (!showLoading && showError) {
+      return (
+        <BentoCenterState
+          actions={
+            <BentoButton
+              label="Try again"
+              onPress={
+                list === "categories"
+                  ? filteredTotalsState.reload
+                  : inbox.error
+                    ? inbox.reload
+                    : inbox.loadMore
+              }
             />
           }
-          detail="Your inbox is account-owned. Sign in to see what Relay captured, what it filed, and what it is waiting on you to decide."
-          kind="permission"
-          title="Sign in to see your inbox"
+          detail="Your messages are still on this phone."
+          icon="alert-outline"
+          title={
+            list === "categories" ? "Couldn't count your messages." : "Couldn't open your messages."
+          }
+          tone="coral"
         />
-      ) : null}
-
-      {!inbox.loading && !inbox.unavailable && inbox.total === 0 && session !== null ? (
-        <FeedbackState
-          detail="Once a connected source is captured, what matters appears here and the rest stays quietly searchable."
-          kind="empty"
-          title="Nothing captured yet"
+      );
+    }
+    if (list === "categories") {
+      if (filtered) {
+        return (
+          <BentoCenterState
+            actions={<BentoButton label="Clear filters" onPress={clearFilters} />}
+            detail="Try different filters, or clear them."
+            icon="filter-variant"
+            title="No messages match"
+            tone="blue"
+          />
+        );
+      }
+      return (
+        <BentoCenterState
+          detail="Messages filed by rules show up here."
+          icon="folder-outline"
+          title="No categories yet"
+          tone="neutral"
         />
-      ) : null}
-
-      {tab === "categories" && !inbox.loading && summaries.length === 0 ? (
-        <AppText tone="muted" variant="caption">
-          {EMPTY_DETAIL.categories}
-        </AppText>
-      ) : null}
-
-      {tab !== "categories" &&
-      !inbox.loading &&
-      !inbox.unavailable &&
-      inbox.total > 0 &&
-      items.length === 0 ? (
-        <AppText tone="muted" variant="caption">
-          {inbox.query === "" ? EMPTY_DETAIL[tab] : "Nothing here matches that search."}
-        </AppText>
-      ) : null}
-
-      {tab === "categories"
-        ? summaries.map((category) => (
-            <CategoryRow
-              category={category}
-              key={category.key}
-              onPress={() => router.push(`/inbox/category/${encodeURIComponent(category.key)}`)}
-            />
-          ))
-        : null}
-
-      {tab === "quiet" ? (
-        <QuietList items={items} labels={labels} />
-      ) : tab === "categories" ? null : (
-        threads.map((thread) => {
-          const proposal = proposals.forEvent(thread.latest.id)[0];
-          return (
-            <InboxReceiptRow
-              busy={proposal !== undefined && proposals.deciding === proposal.id}
-              key={thread.key}
-              onApprove={approve}
-              onHide={hide}
-              onOpen={openReceipt}
-              onSkip={skip}
-              proposal={proposal}
-              thread={thread}
-            />
-          );
-        })
-      )}
-
-      {/* Not on "All": the quiet captures are already in that list, so the shortcut would offer to
-          show what is on screen. */}
-      {tab === "all" || tab === "quiet" || tab === "categories" || quietCount === 0 ? null : (
-        <AppButton
-          accessibilityHint="Shows everything Relay filed without asking you"
-          label={`${String(quietCount)} filed quietly →`}
-          onPress={() => setTab("quiet")}
-          tone="secondary"
+      );
+    }
+    if (filtered) {
+      return (
+        <BentoCenterState
+          actions={<BentoButton label="Clear filters" onPress={clearFilters} />}
+          detail="Try different filters, or clear them."
+          icon="filter-variant"
+          title="No messages match"
+          tone="blue"
         />
-      )}
-    </ReceiptScreen>
-  );
-}
+      );
+    }
+    return (
+      <BentoCenterState
+        detail="New notifications show up here."
+        icon="inbox-outline"
+        title="No messages yet"
+        tone="neutral"
+      />
+    );
+  };
 
-/**
- * Quiet captures, one line per source.
- *
- * Folding a source away entirely was worse than the noise it removed: extraction derives little from
- * an ordinary notification, so almost everything is quiet, and hiding all of it left the inbox
- * looking unchanged no matter what arrived. Each source keeps its count and its newest arrival.
- */
-function QuietList({
-  items,
-  labels,
-}: {
-  items: readonly InboxItem[];
-  labels: ReadonlyMap<string, string>;
-}) {
-  const router = useRouter();
+  const listContent =
+    list === "categories" ? (
+      showLoading ? (
+        <View style={{ paddingTop: spacing.sm }}>
+          <BentoLoadingRows />
+        </View>
+      ) : showError ? (
+        <View style={styles.fill}>{listEmpty()}</View>
+      ) : categorySummaries.length === 0 ? (
+        <View style={styles.fill}>{listEmpty()}</View>
+      ) : (
+        <FlatList
+          contentContainerStyle={{
+            gap: spacing.sm,
+            paddingBottom: sizes.touchTarget,
+            paddingHorizontal: spacing.lg,
+            paddingTop: spacing.sm,
+          }}
+          data={categorySummaries}
+          keyExtractor={(item) => item.key}
+          ref={categoryListRef}
+          renderItem={renderCategory}
+          showsVerticalScrollIndicator={false}
+        />
+      )
+    ) : showLoading ? (
+      inbox.stillSearching ? (
+        <View style={styles.fill}>
+          <BentoCenterState
+            detail={
+              filtered ? "Checking the archive for a match." : "Checking the archive for messages."
+            }
+            icon="magnify"
+            title="Still searching"
+            tone="blue"
+          />
+        </View>
+      ) : (
+        <View style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.sm }}>
+          <BentoLoadingRows />
+        </View>
+      )
+    ) : rows.length === 0 ? (
+      <View style={styles.fill}>{listEmpty()}</View>
+    ) : (
+      <FlatList
+        contentContainerStyle={{
+          gap: spacing.sm,
+          paddingBottom: layout.screenBottom,
+          paddingHorizontal: spacing.lg,
+          paddingTop: spacing.sm,
+        }}
+        data={rows}
+        keyExtractor={(item) => item.key}
+        ListFooterComponent={rowFooter}
+        maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+        onEndReached={inbox.loadMore}
+        onEndReachedThreshold={0.4}
+        ref={rowListRef}
+        renderItem={renderRow}
+        showsVerticalScrollIndicator={false}
+      />
+    );
+
   return (
-    <>
-      {summariseByApp(items, labels).map((application) => (
-        <QuietSourceRow
-          application={application}
-          key={application.key}
-          onPress={() => router.push(`/inbox/app/${encodeURIComponent(application.key)}`)}
+    <View
+      style={[
+        styles.root,
+        {
+          backgroundColor: bento.canvas,
+          paddingTop: insets.top,
+        },
+      ]}
+    >
+      <BentoHeader
+        filterCount={filterCount}
+        menuOpen={menuOpen}
+        onChangeSearch={setSearchValue}
+        onDismissMenu={() => setMenuOpen(false)}
+        onOpenApplications={() => router.push("/inbox/apps")}
+        onOpenDemo={demoModeEnabled() ? () => router.push("/demo") : undefined}
+        onOpenFilter={() => setFilterOpen(true)}
+        onOpenRemoved={() => router.push("/inbox/hidden")}
+        onToggleMenu={() => setMenuOpen((open) => !open)}
+        onToggleSearch={toggleSearch}
+        searchValue={searchValue}
+        searching={searching}
+      />
+
+      <View
+        style={{
+          gap: spacing.sm,
+          paddingBottom: spacing.xs,
+          paddingHorizontal: spacing.lg,
+          paddingTop: spacing.sm,
+        }}
+      >
+        <BentoListTabs onSelect={selectList} selected={list} />
+        <BentoActiveFilters
+          filters={activeChips}
+          onClearAll={clearFilters}
+          onRemove={removeFilter}
         />
-      ))}
-    </>
+        <BentoStorageBanner onOpenStorage={openStorageSettings} storage={inbox.storage} />
+      </View>
+
+      <View style={[styles.fill, { borderRadius: radii.xl }]}>{listContent}</View>
+
+      {filterOpen ? (
+        <BentoFilterSheet
+          appOptions={appOptions}
+          categoryOptions={categoryOptions}
+          filter={filter}
+          icons={visuals.icons}
+          list={list}
+          onApply={applyFilter}
+          onClose={() => setFilterOpen(false)}
+        />
+      ) : null}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  search: { width: "100%" },
+  fill: { flex: 1 },
+  footer: { alignItems: "center", flexDirection: "row", justifyContent: "center" },
+  footerColumn: { alignItems: "center", justifyContent: "center" },
+  root: { flex: 1 },
 });

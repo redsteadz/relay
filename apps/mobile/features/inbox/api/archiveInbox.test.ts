@@ -667,16 +667,60 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
-  it("reads nothing in a demo build without opening the local store", async () => {
+  it("answers from the synthetic demo archive without opening the local store", async () => {
     demo.enabled.mockReturnValue(true);
     store.supported.mockReturnValue(true);
     store.open.mockClear();
     try {
-      const page = await listArchiveInbox({ limit: 10 });
-      expect(page.items).toEqual([]);
+      const page = await listArchiveInbox({ list: "needs-you", limit: 10 });
+      expect(page.items).toHaveLength(3);
+      expect(page.items.every((row) => row.needsYou)).toBe(true);
       expect(store.open).not.toHaveBeenCalled();
       expect(native.getArchivePage).not.toHaveBeenCalled();
     } finally {
+      demo.enabled.mockReturnValue(false);
+    }
+  });
+
+  it("answers demo totals and single-item reads, and removes or restores in the demo archive", async () => {
+    demo.enabled.mockReturnValue(true);
+    store.supported.mockReturnValue(true);
+    store.open.mockClear();
+    try {
+      const totals = await listArchiveTotals();
+      expect(totals.categories.find((category) => category.slug === "delivery")?.count).toBe(4);
+      expect(totals.categories.find((category) => category.slug === "travel")?.count).toBe(1);
+      expect(
+        totals.apps.some((app) => app.applicationId === "com.amazon.mShop.android.shopping"),
+      ).toBe(true);
+      expect(totals.apps.some((app) => app.sourceKind === "sms")).toBe(true);
+
+      const monzo = await listArchiveTotals({ applicationId: "com.monzo.android" });
+      expect(monzo.categories.find((category) => category.slug === "delivery")?.count).toBe(0);
+      expect(monzo.categories.find((category) => category.slug === "transaction")?.count).toBe(2);
+      expect(monzo.unfiledCount).toBe(0);
+      const sms = await listArchiveTotals({ sourceKind: "sms" });
+      expect(sms.categories.find((category) => category.slug === "personal")?.count).toBe(2);
+
+      const row = await getArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      expect(row?.title).toBe("Your parcel is out for delivery");
+      expect(await getArchiveInboxItem("demo-profile", "missing")).toBeNull();
+
+      await removeArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      const hidden = await listArchiveInbox({ visibility: "hidden", limit: 50 });
+      expect(hidden.items.map((entry) => entry.id)).toContain("demo-amazon-parcel");
+      const visible = await listArchiveInbox({ limit: 50 });
+      expect(visible.items.map((entry) => entry.id)).not.toContain("demo-amazon-parcel");
+      expect((await listArchiveTotals()).categories.find((c) => c.slug === "delivery")?.count).toBe(
+        3,
+      );
+
+      await restoreArchiveInboxItem("demo-profile", "demo-amazon-parcel");
+      const restored = await listArchiveInbox({ limit: 50 });
+      expect(restored.items.map((entry) => entry.id)).toContain("demo-amazon-parcel");
+      expect(store.open).not.toHaveBeenCalled();
+    } finally {
+      await restoreArchiveInboxItem("demo-profile", "demo-amazon-parcel");
       demo.enabled.mockReturnValue(false);
     }
   });
