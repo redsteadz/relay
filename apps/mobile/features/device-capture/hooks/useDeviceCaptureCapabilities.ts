@@ -7,6 +7,7 @@ import { useAuth } from "@/lib/auth-context";
 import {
   localDevelopmentAccessEnabled,
   localDiagnosticsDisabled,
+  localOnlyBuildEnabled,
   notificationCaptureMode,
 } from "@/lib/development-access";
 import { logMobileError } from "@/lib/observability";
@@ -23,6 +24,7 @@ export function useDeviceCaptureMode() {
     __DEV__,
     Constants.expoConfig?.extra?.relayBuildVariant,
     localDiagnosticsDisabled(),
+    localOnlyBuildEnabled(),
   );
   return notificationCaptureMode(session?.user.id, localDevelopmentAccess, Platform.OS);
 }

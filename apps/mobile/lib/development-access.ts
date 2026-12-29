@@ -17,12 +17,23 @@ export function localDiagnosticsDisabled(): boolean {
   return process.env.EXPO_PUBLIC_RELAY_LOCAL_DIAGNOSTICS === "disabled";
 }
 
+/**
+ * A local-only release build sets `EXPO_PUBLIC_RELAY_LOCAL_ONLY=enabled` and carries no Supabase or
+ * Relay API address (the build fails if one is set). It runs the same local mode as a debug build:
+ * no account is required and captures stay in the synthetic local tenant.
+ */
+export function localOnlyBuildEnabled(): boolean {
+  return process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY === "enabled";
+}
+
 export function localDevelopmentAccessEnabled(
   isDevelopment: boolean,
   buildVariant: unknown,
   diagnosticsDisabled = false,
+  localOnlyBuild = false,
 ): boolean {
   if (diagnosticsDisabled) return false;
+  if (localOnlyBuild) return true;
   return isDevelopment && (buildVariant === "development" || buildVariant === "sideload");
 }
 

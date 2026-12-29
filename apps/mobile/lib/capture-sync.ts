@@ -3,6 +3,7 @@ import { AppError, normalizeError } from "@relay/observability";
 
 import RelayDeviceIngress from "../modules/relay-device-ingress";
 import { drainCaptureQueue, type CaptureQueueStore } from "./capture-queue";
+import { localOnlyBuildEnabled } from "./development-access";
 import { mobileRequestId } from "./observability";
 
 function nativeStore(): CaptureQueueStore {
@@ -16,6 +17,9 @@ function nativeStore(): CaptureQueueStore {
 }
 
 export async function syncQueuedCaptures(tenantId: string, deviceId: string, accessToken: string) {
+  if (localOnlyBuildEnabled()) {
+    return { acknowledged: 0, failed: 0, pending: 0 };
+  }
   const baseUrl = process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:3000";
   return drainCaptureQueue(nativeStore(), tenantId, async (envelope: IngressEnvelope) => {
     const operationRequestId = mobileRequestId();

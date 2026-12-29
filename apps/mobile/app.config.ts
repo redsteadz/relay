@@ -60,6 +60,24 @@ const isSideload = buildVariant === buildVariants.sideload;
  */
 const isDemo = process.env.EXPO_PUBLIC_RELAY_DEMO === "enabled";
 
+const isLocalOnly = process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY === "enabled";
+
+if (isLocalOnly) {
+  const configuredServerAddresses = (
+    [
+      ["EXPO_PUBLIC_SUPABASE_URL", process.env.EXPO_PUBLIC_SUPABASE_URL],
+      ["EXPO_PUBLIC_API_URL", process.env.EXPO_PUBLIC_API_URL],
+    ] as const
+  )
+    .filter(([, value]) => value !== undefined && value.trim().length > 0)
+    .map(([name]) => name);
+  if (configuredServerAddresses.length > 0) {
+    throw new Error(
+      `Local-only builds must not set a Supabase or API address (${configuredServerAddresses.join(", ")})`,
+    );
+  }
+}
+
 const config: ExpoConfig = {
   name: isDemo ? `${app.name} Demo` : app.name,
   slug: app.slug,
@@ -97,6 +115,7 @@ const config: ExpoConfig = {
   },
   extra: {
     relayBuildVariant: buildVariant,
+    relayLocalOnly: isLocalOnly,
     eas: {
       projectId: app.projectId,
     },

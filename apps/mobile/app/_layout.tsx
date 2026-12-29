@@ -31,6 +31,7 @@ import {
   canEnterSignIn,
   localDevelopmentAccessEnabled,
   localDiagnosticsDisabled,
+  localOnlyBuildEnabled,
   notificationCaptureMode,
 } from "@/lib/development-access";
 import { syncDeviceCaptures } from "@/lib/device-capture-sync";
@@ -56,6 +57,7 @@ function AuthenticatedStack() {
     __DEV__,
     Constants.expoConfig?.extra?.relayBuildVariant,
     localDiagnosticsDisabled(),
+    localOnlyBuildEnabled(),
   );
   const captureMode = notificationCaptureMode(
     session?.user.id,

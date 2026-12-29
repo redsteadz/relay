@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: mobile
-last_verified: 2026-10-31
+last_verified: 2026-12-29
 sources:
   - https://docs.expo.dev/modules/overview/
   - https://developer.android.com/training/package-visibility/declaring
@@ -356,15 +356,15 @@ with project ID `abda47b3-6e3d-43db-94de-bea147723388`.
 | `development` | Custom client for Metro and IDE | Included        | Explicitly removed during prebuild |
 | `sideload`    | Internal permission-bearing APK | Excluded        | `READ_SMS` and `RECEIVE_SMS`       |
 
-Only a JavaScript debug runtime may enter the app without authentication. On Android, both internal
-variants use a stable synthetic tenant for this local diagnostic path. The permission-free
-`development` variant can diagnose notifications; the `sideload` variant can diagnose notifications
-and SMS after the same disclosure, sender allowlist, and Android runtime consent required outside
-diagnostics. Release sideload builds still require authentication. Local mode never invokes capture
-sync or uploads without a real session. An unauthenticated local startup preserves its encrypted
-queue for diagnostics. A real session, or any startup where local access is unavailable, deletes the
-synthetic key, queue, and source configuration before refreshing capabilities or starting
-authenticated sync. Authenticated controls therefore require a fresh disclosure and configuration.
+Only a JavaScript debug runtime, or a release build carrying the local-only flag below, may enter the
+app without authentication. On Android, both internal variants use a stable synthetic tenant for
+this local path. The permission-free `development` variant can diagnose notifications; the `sideload`
+variant can diagnose notifications and SMS after the same disclosure, sender allowlist, and Android
+runtime consent required outside diagnostics. Release sideload builds still require authentication
+unless the local-only flag is on. Local mode never invokes capture sync or uploads without a real
+session. An unauthenticated local startup preserves its encrypted queue for diagnostics. A real
+session, or any startup where local access is unavailable, deletes the synthetic key, queue, and
+source configuration before refreshing capabilities or starting authenticated sync. Authenticated controls therefore require a fresh disclosure and configuration.
 Native tenant preparation also clears a different previously configured tenant before local or
 authenticated capture begins, including after unexpected session loss. Navigation and authenticated
 sync remain blocked until native tenant preparation succeeds. Generation ordering prevents
@@ -426,6 +426,17 @@ Development and sideload build URLs are internal artifacts. Share only with name
 distribution, inspect the development manifest to confirm SMS permissions are absent and the sideload
 manifest to confirm both SMS permissions are present. Record build IDs, commit SHA, profile, package,
 and tester owner in issue #10; never record credentials or source content.
+
+### Local-Only Release Builds
+
+Set `EXPO_PUBLIC_RELAY_LOCAL_ONLY=enabled` to run the existing local mode in a release build: no
+account is required, notification and SMS capture use the stable synthetic local tenant, and capture
+sync and upload are disabled. The flag is off unless its value is exactly `enabled`; builds without
+it behave as before. `app.config.ts` fails the build when the flag is on and either
+`EXPO_PUBLIC_SUPABASE_URL` or `EXPO_PUBLIC_API_URL` is set to a non-empty value, so a local-only APK
+carries no Supabase or Relay API address. Use the `sideload` variant to keep SMS permissions; the
+permission-free `development` variant still omits them. `EXPO_PUBLIC_RELAY_LOCAL_DIAGNOSTICS=disabled`
+still forces the authenticated release path even if the local-only flag is set.
 
 Sources: [EAS profiles](https://docs.expo.dev/build/eas-json/),
 [APK builds](https://docs.expo.dev/build-reference/apk/),

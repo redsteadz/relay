@@ -13,13 +13,23 @@ const buildConstants = JSON.parse(
 );
 const { app, buildVariants, sms } = buildConstants;
 
-function expoConfig(buildVariant, type = "public") {
-  const result = spawnSync(process.execPath, [expoCli, "config", "--type", type, "--json"], {
+function expoConfigResult(buildVariant, type = "public", options = {}) {
+  const environment = {
+    ...process.env,
+    RELAY_BUILD_VARIANT: buildVariant,
+    ...(options.env ?? {}),
+  };
+  for (const name of options.unset ?? []) delete environment[name];
+  return spawnSync(process.execPath, [expoCli, "config", "--type", type, "--json"], {
     cwd: appRoot,
     encoding: "utf8",
-    env: { ...process.env, RELAY_BUILD_VARIANT: buildVariant },
+    env: environment,
     maxBuffer: 10 * 1024 * 1024,
   });
+}
+
+function expoConfig(buildVariant, type = "public", options = {}) {
+  const result = expoConfigResult(buildVariant, type, options);
   if (result.status !== 0) {
     throw new Error(`Expo config failed for ${buildVariant}: ${result.stderr.trim()}`);
   }
@@ -47,6 +57,7 @@ assert.equal(development.owner, app.owner);
 assert.deepEqual(development.android.blockedPermissions, sms.permissions);
 assert.equal(development.android.permissions, undefined);
 assert.equal(development.extra.relayBuildVariant, buildVariants.development);
+assert.equal(development.extra.relayLocalOnly, false);
 assert.equal(development.extra.eas.projectId, app.projectId);
 assert.equal(development.android.allowBackup, false);
 
@@ -55,8 +66,38 @@ assert.equal(sideload.owner, app.owner);
 assert.deepEqual(sideload.android.permissions, sms.permissions);
 assert.equal(sideload.android.blockedPermissions, undefined);
 assert.equal(sideload.extra.relayBuildVariant, buildVariants.sideload);
+assert.equal(sideload.extra.relayLocalOnly, false);
 assert.equal(sideload.extra.eas.projectId, app.projectId);
 assert.equal(sideload.android.allowBackup, false);
+
+// Local-only release builds turn on the existing local mode without a server. The build must fail
+// when either server address is set and produce an ordinary sideload APK when both are absent.
+const localOnlySideload = expoConfig(buildVariants.sideload, "public", {
+  env: { EXPO_PUBLIC_RELAY_LOCAL_ONLY: "enabled" },
+  unset: ["EXPO_PUBLIC_SUPABASE_URL", "EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_SUPABASE_ANON_KEY"],
+});
+assert.equal(localOnlySideload.extra.relayLocalOnly, true);
+assert.deepEqual(localOnlySideload.android.permissions, sms.permissions);
+assert.equal(localOnlySideload.android.blockedPermissions, undefined);
+
+for (const serverVariable of ["EXPO_PUBLIC_SUPABASE_URL", "EXPO_PUBLIC_API_URL"]) {
+  const otherServerVariable =
+    serverVariable === "EXPO_PUBLIC_SUPABASE_URL"
+      ? "EXPO_PUBLIC_API_URL"
+      : "EXPO_PUBLIC_SUPABASE_URL";
+  const rejected = expoConfigResult(buildVariants.sideload, "public", {
+    env: {
+      EXPO_PUBLIC_RELAY_LOCAL_ONLY: "enabled",
+      [serverVariable]: "https://relay.invalid",
+    },
+    unset: [otherServerVariable, "EXPO_PUBLIC_SUPABASE_ANON_KEY"],
+  });
+  assert.notEqual(rejected.status, 0);
+  assert.match(
+    `${rejected.stdout}\n${rejected.stderr}`,
+    /Local-only builds must not set a Supabase or API address/u,
+  );
+}
 
 function permissionNames(manifest) {
   return new Set((manifest["uses-permission"] ?? []).map((entry) => entry.$["android:name"]));

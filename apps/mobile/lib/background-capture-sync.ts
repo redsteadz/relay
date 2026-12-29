@@ -33,6 +33,7 @@ import { resolvePendingSilencesForTenant } from "@/features/silence/api/silenceR
 import { demoModeEnabled } from "./demo/mode";
 import { logMobileError } from "./observability";
 import { createConfiguredClient } from "./auth-configuration";
+import { localOnlyBuildEnabled } from "./development-access";
 import { syncDeviceCaptures } from "./device-capture-sync";
 
 export const BACKGROUND_CAPTURE_SYNC_TASK = "relay.background-capture-sync";
@@ -74,7 +75,7 @@ export async function backgroundSyncEnabled(): Promise<boolean> {
  * reader's attention on something that is working correctly.
  */
 export async function runBackgroundCaptureSync(): Promise<BackgroundSyncOutcome> {
-  if (!backgroundSyncSupported()) return "unsupported";
+  if (!backgroundSyncSupported() || localOnlyBuildEnabled()) return "unsupported";
 
   // Its own client, because there is no provider tree here to take one from. Safe in this context:
   // the app is not in the foreground, so its auto-refresh controller is not also rotating the
