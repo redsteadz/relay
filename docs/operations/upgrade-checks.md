@@ -65,9 +65,11 @@ development launcher, where the check cannot see the app. Both wait helpers tap 
 then `Close` on the developer menu, reopen the development-client URL if the launcher home is
 showing, and never use Back to dismiss it. Sign-out stops the run with a screenshot and UI dump
 when the expected screen (`Get started`, `Today`, or `Your data`) does not appear after one
-retry. A failed Maestro flow also fails the scenario instead of continuing to the row checks, and
-the synthetic Supabase log must contain the logout request, so `--scenario all` cannot pass with
-an incomplete sign-out.
+retry. Whenever a launch that should show `Today` misses it, even if the retry succeeds, the
+scenario saves a screenshot, UI tree, filtered and full logcat, and a copy of Metro's log under
+that scenario's `screenshots`, `ui`, and `logs` folders. A failed Maestro flow also fails the
+scenario instead of continuing to the row checks, and the synthetic Supabase log must contain the
+logout request, so `--scenario all` cannot pass with an incomplete sign-out.
 
 ## Checks
 
@@ -143,6 +145,15 @@ Expected: no data loss on a failed copy, and a later launch with free space comp
    Settings UI tree shows `Sign in to manage categories` with no `Sign out` action.
 
 Expected: signing out removes only the session; every old and new message stays on the phone.
+
+### 5. Signed-in relaunches
+
+`--scenario relaunch` upgrades and signs in the same way as the sign-out scenario, then stops and
+relaunches the signed-in app 10 times. Each launch must reach `Today` within 90 seconds. A launch
+that misses it saves `miss-relaunch-<n>` screenshot, UI tree, filtered and full logcat, and Metro
+log; any miss fails the scenario after all 10 launches have been recorded.
+
+Expected: all 10 signed-in relaunches reach `Today` within 90 seconds.
 
 ## Not Yet Covered
 
