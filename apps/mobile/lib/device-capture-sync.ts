@@ -16,8 +16,13 @@ import { registerInstallation } from "./device";
  * are checked natively, so an unconfigured or paused SMS source is a no-op.
  */
 export async function syncLocalDeviceCaptures(tenantId: string): Promise<void> {
-  await RelayDeviceIngress.syncSmsInbox(tenantId);
-  await deriveArchivedCaptures();
+  try {
+    await RelayDeviceIngress.syncSmsInbox(tenantId);
+  } finally {
+    // Sorting does not depend on the SMS read, and a failed read must not hide notifications that
+    // are already queued on the phone.
+    await deriveArchivedCaptures();
+  }
 }
 
 /** Reads enabled sources, derives what is queued, then uploads a single encrypted queue snapshot. */

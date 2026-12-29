@@ -96,10 +96,10 @@ class RelayDeviceIngressModule : Module() {
     /**
      * Fired the moment a capture lands in the queue.
      *
-     * Capture was always immediate -- `onNotificationPosted` enqueues as Android posts -- but
-     * delivery waited for a sync pass, so a notification sat in the queue until the app was opened
-     * or the fifteen-minute background task ran. With the app in front of a reader that wait was
-     * pure latency: the runtime was right there.
+     * Capture was always immediate -- `onNotificationPosted` enqueues as Android posts, and the
+     * SMS sync job enqueues texts it reads -- but delivery waited for a sync pass, so a capture sat
+     * in the queue until the app was opened or the fifteen-minute background task ran. With the
+     * app in front of a reader that wait was pure latency: the runtime was right there.
      *
      * Only useful while JavaScript is alive, which is exactly when it matters. With the app closed
      * the listener still captures and the background task still delivers; nothing depends on this

@@ -178,4 +178,21 @@ describe("syncLocalDeviceCaptures", () => {
     expect(registerInstallation).not.toHaveBeenCalled();
     expect(syncQueuedCaptures).not.toHaveBeenCalled();
   });
+
+  it("still derives when the SMS check fails, and reports the SMS error", async () => {
+    const order: string[] = [];
+    syncSmsInbox.mockImplementation(() => {
+      order.push("sms-failed");
+      return Promise.reject(new Error("synthetic sms failure"));
+    });
+    deriveArchivedCaptures.mockImplementation(() => {
+      order.push("derive");
+      return Promise.resolve({ derived: 1, notDerivable: 0, skipped: 0 });
+    });
+
+    await expect(syncLocalDeviceCaptures(localTenantId)).rejects.toThrow("synthetic sms failure");
+
+    expect(order).toEqual(["sms-failed", "derive"]);
+    expect(deriveArchivedCaptures).toHaveBeenCalledOnce();
+  });
 });

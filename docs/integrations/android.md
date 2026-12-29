@@ -318,7 +318,9 @@ shortening; the upload envelope keeps the earlier 32,768-character bound. The in
 only after the archive write and read-back succeed, so a full disk or failed save leaves the row to
 retry. The `SMS_RECEIVED` receiver never treats broadcast PDU content as a durable record; it
 schedules a short provider follow-up, which creates envelopes only after the message has a provider
-ID. Foreground and app-resume sync uses the same reader and identity path.
+ID. Foreground and app-resume sync uses the same reader and identity path. When the sync job captures at
+least one text, it emits the same capture event as the notification listener so a running app can
+show the text without leaving the screen.
 
 Every provider query and cursor iteration rechecks both permissions. A missing or revoked permission
 persistently pauses capture before returning, so restoring permission does not silently resume reads.
