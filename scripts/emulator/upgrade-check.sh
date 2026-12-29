@@ -17,6 +17,8 @@
 #            restore the failed state, free space, relaunch and verify every capture arrives once
 #   signout  upgrade normally, sign in through a synthetic Supabase endpoint, capture one more
 #            message, sign out through Settings, verify every message row survives
+#   relaunch upgrade and sign in, then stop and relaunch the signed-in app 10 times, requiring
+#            Today each time and saving screenshot and logcat if a launch misses it
 #
 # The verifier needs no slice-1 class names: it compares the before and after SQLite schemas and
 # looks for every seeded capture id in tables that did not exist before the upgrade. Run it on a
@@ -35,7 +37,7 @@ Usage: scripts/emulator/upgrade-check.sh --old-apk PATH --new-apk PATH [options]
 
   --old-apk PATH       Relay APK built from the old install (01d5139 baseline)
   --new-apk PATH       Relay APK built from the slice under test
-  --scenario NAME      normal, killed, full, signout, or all (default: all)
+  --scenario NAME      normal, killed, full, signout, relaunch, or all (default: all)
   --out DIR            Evidence directory (default: $RELAY_EMULATOR_HOME/runs/<timestamp>-upgrade)
   --no-metro           Do not start Metro or use the development-client deep link
   --settle-seconds N   Wait after the app reaches its first screen before snapshotting (default 25)
@@ -77,7 +79,7 @@ done
 [[ -n "$old_apk" && -n "$new_apk" ]] || { usage >&2; exit 2; }
 [[ -f "$old_apk" ]] || emulator_die "old APK not found: $old_apk"
 [[ -f "$new_apk" ]] || emulator_die "new APK not found: $new_apk"
-case "$scenario" in normal|killed|full|signout|all) ;; *) emulator_die "unknown scenario: $scenario" ;; esac
+case "$scenario" in normal|killed|full|signout|relaunch|all) ;; *) emulator_die "unknown scenario: $scenario" ;; esac
 
 if [[ -z "$out_dir" ]]; then
   out_dir="$RELAY_EMULATOR_RUNS_DIR/$(date -u +%Y%m%dT%H%M%SZ)-upgrade"
@@ -834,14 +836,18 @@ run_full() {
   report "full-storage recovery check passed"
 }
 
-run_signout() {
-  local sub="$RUN_DIR/signout"
-  mkdir -p "$sub"
-  local signed_in_tenant="638ce145-a77d-4c32-b798-cb398e881fc9"
-  report "scenario signout: upgrade, sign in, capture one message, sign out"
-  seed_old_install "$sub/prep" 6 0
-  upgrade_and_complete "$sub/prep" "$sub"
+capture_startup_miss() {
+  local sub="$1" label="$2"
+  capture_snapshot "$sub" "$label"
+  adbd logcat -d -v threadtime > "$sub/logs/$label-full.log" 2>&1 || true
+  if [[ -f "$RELAY_EMULATOR_LOG_DIR/metro.log" ]]; then
+    cp "$RELAY_EMULATOR_LOG_DIR/metro.log" "$sub/logs/$label-metro.log" 2>/dev/null || true
+  fi
+}
 
+prepare_signed_in_upgrade() {
+  local sub="$1"
+  local signed_in_tenant="638ce145-a77d-4c32-b798-cb398e881fc9"
   if ss -ltn "sport = :55321" 2>/dev/null | grep -q LISTEN; then
     emulator_die "port 55321 is already in use; stop the other synthetic Supabase server"
   fi
@@ -853,7 +859,7 @@ run_signout() {
   launch_app 0
   if ! wait_for_app_ready 120; then
     capture_snapshot "$sub" "fail-welcome"
-    report "sign-out run did not reach the welcome screen"
+    report "signed-in setup did not reach the welcome screen"
     return 1
   fi
   if ! run_maestro_flow "$sub/maestro/onboarding" "$here/flows/01-onboarding.yaml"; then
@@ -882,7 +888,7 @@ run_signout() {
   fi
   sleep 3
 
-  # Capture one new message under the signed-in tenant before signing out.
+  # Capture one new message under the signed-in tenant before testing later launches.
   RELAY_SYNTHETIC_TENANT="$signed_in_tenant" bash "$here/device.sh" seed-capture "$RELAY_FIXTURE_PACKAGE" >/dev/null
   local before_count after_count
   before_count="$(device_sql relay-capture.db "SELECT COUNT(*) FROM capture_queue WHERE tenant_id='$signed_in_tenant';" | tr -d '\r\n')"
@@ -910,10 +916,11 @@ run_signout() {
 
   launch_app 0
   if ! wait_for_text "Today" 60; then
+    capture_startup_miss "$sub" "miss-signed-in-launch"
     report "signed-in launch did not reach Today; retrying once"
     launch_app 0
     if ! wait_for_text "Today" 60; then
-      capture_snapshot "$sub" "fail-signed-in-launch"
+      capture_startup_miss "$sub" "fail-signed-in-launch"
       report "signed-in launch did not reach Today after retry"
       return 1
     fi
@@ -922,14 +929,26 @@ run_signout() {
   stop_app
   snapshot_dbs "$sub/before-signout"
   snapshot_prefs "$sub/before-signout"
+}
+
+run_signout() {
+  local sub="$RUN_DIR/signout"
+  mkdir -p "$sub"
+  report "scenario signout: upgrade, sign in, capture one message, sign out"
+  seed_old_install "$sub/prep" 6 0
+  upgrade_and_complete "$sub/prep" "$sub"
+  prepare_signed_in_upgrade "$sub" || return 1
+  local new_capture_id
+  new_capture_id="$(cat "$sub/post-upgrade-capture-id.txt")"
 
   ensure_metro
   launch_app 0
   if ! wait_for_text "Today" 90; then
+    capture_startup_miss "$sub" "miss-relaunch-before-signout"
     report "relaunch before sign-out did not reach Today; retrying once"
     launch_app 0
     if ! wait_for_text "Today" 90; then
-      capture_snapshot "$sub" "fail-relaunch-before-signout"
+      capture_startup_miss "$sub" "fail-relaunch-before-signout"
       report "relaunch before sign-out did not reach Today after retry"
       return 1
     fi
@@ -964,6 +983,38 @@ run_signout() {
   report "sign-out after upgrade check passed"
 }
 
+run_relaunch() {
+  local sub="$RUN_DIR/relaunch"
+  mkdir -p "$sub"
+  local relaunch_attempts=10
+  local misses=0 i
+  report "scenario relaunch: upgrade, sign in, then stop and relaunch $relaunch_attempts times"
+  seed_old_install "$sub/prep" 6 0
+  upgrade_and_complete "$sub/prep" "$sub"
+  prepare_signed_in_upgrade "$sub" || return 1
+  ensure_metro
+
+  for (( i=1; i<=relaunch_attempts; i++ )); do
+    stop_app
+    launch_app 0
+    if wait_for_text "Today" 90; then
+      report "relaunch $i/$relaunch_attempts reached Today"
+      sleep 2
+    else
+      capture_startup_miss "$sub" "miss-relaunch-$i"
+      report "relaunch $i/$relaunch_attempts did not reach Today within 90s; saved miss-relaunch-$i screenshot and logcat"
+      misses=$((misses + 1))
+    fi
+  done
+  stop_app
+  if (( misses > 0 )); then
+    report "relaunch check failed: $misses of $relaunch_attempts signed-in launches did not reach Today within 90s"
+    return 1
+  fi
+  report "relaunch check passed: $relaunch_attempts of $relaunch_attempts signed-in launches reached Today"
+  return 0
+}
+
 ensure_emulator
 clear_remote
 ensure_metro
@@ -974,6 +1025,7 @@ case "$scenario" in
   killed) run_killed ;;
   full) run_full ;;
   signout) run_signout ;;
+  relaunch) run_relaunch ;;
   all)
     run_normal || status=1
     run_killed || status=1
