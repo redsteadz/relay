@@ -218,6 +218,35 @@ describe("deriveArchivedCaptures", () => {
     expect(getArchiveMetadataPage).not.toHaveBeenCalled();
   });
 
+  it("announces rows sorted before a later page fails", async () => {
+    const loggedError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const capturedAt = 1_800_000_000_500;
+    getArchiveMetadataPage
+      .mockResolvedValueOnce(
+        page([{ ...meta("0001"), capturedAt }], {
+          beforeCapturedAt: capturedAt,
+          beforeProfileId: "profile-a",
+          beforeId: idFor("0001"),
+        }),
+      )
+      .mockRejectedValueOnce(new Error("synthetic later page failure"));
+    const changes: ArchiveChange[] = [];
+    const unsubscribe = subscribeArchiveChanges((change) => changes.push(change));
+    try {
+      await expect(deriveArchivedCaptures()).resolves.toEqual({
+        derived: 0,
+        notDerivable: 0,
+        skipped: 0,
+        oldestDerivedCapturedAt: capturedAt,
+      });
+    } finally {
+      unsubscribe();
+      loggedError.mockRestore();
+    }
+    expect(persistDerivedCapture).toHaveBeenCalledTimes(1);
+    expect(changes).toEqual([{ scope: "newer", fromCapturedAt: capturedAt }]);
+  });
+
   it("reports one incident and returns an empty pass when the archive cannot be read", async () => {
     const loggedError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     getArchiveMetadataPage.mockRejectedValue(new Error("synthetic native detail"));

@@ -16,7 +16,7 @@ export type ArchiveChange = {
   fromCapturedAt?: number;
 };
 
-export type ArchiveChangeInput = ArchiveChangeScope | ArchiveChange | undefined;
+export type ArchiveChangeInput = ArchiveChangeScope | ArchiveChange;
 
 type ArchiveChangeListener = (change: ArchiveChange) => void;
 
@@ -30,8 +30,6 @@ export function subscribeArchiveChanges(listener: ArchiveChangeListener): () => 
 }
 
 function normalizeChange(change: ArchiveChangeInput): ArchiveChange {
-  // An untagged change may have reordered or altered rows already loaded, so readers refresh fully.
-  if (change === undefined) return { scope: "all" };
   if (typeof change === "string") return { scope: change };
   return change;
 }
@@ -39,10 +37,9 @@ function normalizeChange(change: ArchiveChangeInput): ArchiveChange {
 /**
  * Announces a change. "newer" means new captures may have arrived so readers can fetch only rows
  * newer than the last one seen (optionally from a capture time when older rows were re-sorted);
- * "all" means rows already seen may have moved or been removed. Leaving the change untagged means
- * the same as "all", because an unknown change cannot safely be treated as newer rows only.
+ * "all" means rows already seen may have moved or been removed.
  */
-export function notifyArchiveChanged(change?: ArchiveChangeInput): void {
+export function notifyArchiveChanged(change: ArchiveChangeInput): void {
   const normalized = normalizeChange(change);
   for (const listener of [...listeners]) {
     try {

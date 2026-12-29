@@ -54,6 +54,7 @@ let runningPass: Promise<DerivationPassResult> | undefined;
 async function runDerivationPass(): Promise<DerivationPassResult> {
   if (!localStoreSupported()) return EMPTY_PASS;
 
+  let oldestDerivedCapturedAt: number | undefined;
   try {
     let database: LocalStore | undefined;
     const openDatabase = async (): Promise<LocalStore> => {
@@ -62,7 +63,6 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
     };
     const alreadyByProfile = new Map<string, Set<string>>();
     const result: DerivationPassResult = { ...EMPTY_PASS };
-    let oldestDerivedCapturedAt: number | undefined;
     let cursor: ArchiveCursor | null = null;
 
     while (true) {
@@ -151,7 +151,9 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
       integration: "relay-device-ingress",
       operation: "deriveArchivedCaptures",
     });
-    return EMPTY_PASS;
+    return oldestDerivedCapturedAt === undefined
+      ? EMPTY_PASS
+      : { ...EMPTY_PASS, oldestDerivedCapturedAt };
   }
 }
 

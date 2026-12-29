@@ -655,48 +655,20 @@ export function categoryOptionsFor(
   return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
 }
 
-function compareArchiveRowsDesc(
-  left: { capturedAt: number; profileId: string; id: string },
-  right: { capturedAt: number; profileId: string; id: string },
-): number {
-  if (left.capturedAt !== right.capturedAt) return right.capturedAt - left.capturedAt;
-  if (left.profileId !== right.profileId) return left.profileId < right.profileId ? 1 : -1;
-  if (left.id !== right.id) return left.id < right.id ? 1 : -1;
-  return 0;
-}
-
 /**
- * Applies a refresh to the loaded list. Incoming rows under an already loaded profile and archive id
- * replace the existing row (sorting may have filled in its category or Needs you details), and rows
- * not loaded before are inserted in archive order: newest capture first, with the same tie-break the
- * archive read uses. A row that newly matches a filter belongs between its neighbours, not at the
- * top just because it was unseen.
+ * Builds the loaded list after a refresh read rows from `fromCapturedAt` onward. The re-read rows
+ * are authoritative for that range: newly matching rows appear in archive order, refreshed rows
+ * replace what was on screen, and rows that no longer match are dropped. Loaded rows older than
+ * `fromCapturedAt` were not re-read and stay below the re-read rows.
  */
-export function mergeNewerArchiveRows(
+export function mergeRefreshedArchiveRows(
   current: readonly ArchiveInboxItem[],
-  incoming: readonly ArchiveInboxItem[],
+  refreshed: readonly ArchiveInboxItem[],
+  fromCapturedAt: number,
 ): ArchiveInboxItem[] {
-  if (incoming.length === 0) return [...current];
-  const keyOf = (item: ArchiveInboxItem) => `${item.profileId}:${item.id}`;
-  const currentKeys = new Set(current.map(keyOf));
-  const incomingByKey = new Map<string, ArchiveInboxItem>();
-  for (const item of incoming) {
-    const key = keyOf(item);
-    if (!incomingByKey.has(key)) incomingByKey.set(key, item);
-  }
-  const freshKeys = new Set<string>();
-  const fresh: ArchiveInboxItem[] = [];
-  for (const item of incoming) {
-    const key = keyOf(item);
-    if (currentKeys.has(key) || freshKeys.has(key)) continue;
-    freshKeys.add(key);
-    fresh.push(item);
-  }
-  const updated = current.map((item) => incomingByKey.get(keyOf(item)) ?? item);
-  if (fresh.length === 0) return updated;
-  return [...updated, ...fresh].sort(compareArchiveRowsDesc);
+  const older = current.filter((item) => item.capturedAt < fromCapturedAt);
+  return [...refreshed, ...older];
 }
-
 /** Appends a page, dropping any row already present under the same profile and archive id. */
 export function mergeArchiveRows(
   current: readonly ArchiveInboxItem[],

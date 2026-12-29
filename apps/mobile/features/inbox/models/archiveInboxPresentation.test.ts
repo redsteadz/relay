@@ -18,7 +18,7 @@ import {
   formatRowTime,
   hasActiveSearchOrFilter,
   mergeArchiveRows,
-  mergeNewerArchiveRows,
+  mergeRefreshedArchiveRows,
   needsYouReason,
   presentArchiveRow,
   removeActiveFilter,
@@ -452,34 +452,22 @@ describe("Bento categories, options and pages", () => {
     expect(merged.map((entry) => entry.id)).toEqual(["a", "b"]);
   });
 
-  it("prepends newer rows once and replaces rows already loaded", () => {
-    const current = [item({ id: "old", capturedAt: 1 })];
-    const newer = item({ id: "new", capturedAt: 3 });
-    const sameOld = item({ id: "old", capturedAt: 1 });
-    const merged = mergeNewerArchiveRows(current, [newer, sameOld]);
-    expect(merged.map((entry) => entry.id)).toEqual(["new", "old"]);
-    expect(mergeNewerArchiveRows(merged, [sameOld])).toEqual(merged);
-    const sorted = item({
-      id: "old",
-      capturedAt: 1,
-      category: { id: "c", name: "Deliveries", slug: "deliveries" },
-    });
-    const replaced = mergeNewerArchiveRows(current, [sorted]);
-    expect(replaced.map((entry) => entry.id)).toEqual(["old"]);
-    expect(replaced[0]?.category?.name).toBe("Deliveries");
-  });
-
-  it("inserts newly matching rows in capture order instead of at the top", () => {
+  it("uses the re-read rows for the refreshed range and keeps older loaded rows", () => {
     const newest = item({ id: "newest", capturedAt: 100 });
     const older = item({ id: "older", capturedAt: 50 });
     const middle = item({ id: "middle", capturedAt: 75 });
-    const merged = mergeNewerArchiveRows([newest, older], [newest, middle, older]);
+    const merged = mergeRefreshedArchiveRows([newest, older], [newest, middle], 60);
     expect(merged.map((entry) => entry.id)).toEqual(["newest", "middle", "older"]);
-    const oldest = item({ id: "oldest", capturedAt: 25 });
-    expect(mergeNewerArchiveRows([newest, older], [oldest]).map((entry) => entry.id)).toEqual([
-      "newest",
-      "older",
-      "oldest",
-    ]);
+    const keptOldest = mergeRefreshedArchiveRows([newest, older], [newest], 60);
+    expect(keptOldest.map((entry) => entry.id)).toEqual(["newest", "older"]);
+    const removedStale = mergeRefreshedArchiveRows([newest, older], [newest], 0);
+    expect(removedStale.map((entry) => entry.id)).toEqual(["newest"]);
+    const sorted = item({
+      id: "newest",
+      capturedAt: 100,
+      category: { id: "c", name: "Deliveries", slug: "deliveries" },
+    });
+    const replaced = mergeRefreshedArchiveRows([newest], [sorted], 50);
+    expect(replaced[0]?.category?.name).toBe("Deliveries");
   });
 });

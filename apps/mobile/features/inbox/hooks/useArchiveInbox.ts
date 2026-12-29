@@ -9,7 +9,7 @@ import { listArchiveInbox, type ArchiveInboxItem } from "../api/archiveInbox";
 import {
   archiveQueryFor,
   mergeArchiveRows,
-  mergeNewerArchiveRows,
+  mergeRefreshedArchiveRows,
   type BentoFilterState,
   type BentoInboxList,
 } from "../models/archiveInboxPresentation";
@@ -55,9 +55,7 @@ function sameCursor(left: ArchiveCursor | null, right: ArchiveCursor | null): bo
   );
 }
 
-function normalizeChange(change?: ArchiveChangeInput): ArchiveChange {
-  // An untagged change may have reordered or altered rows already loaded, so refresh fully.
-  if (change === undefined) return { scope: "all" };
+function normalizeChange(change: ArchiveChangeInput): ArchiveChange {
   if (typeof change === "string") return { scope: change };
   return change;
 }
@@ -86,8 +84,9 @@ function mergeChanges(existing: ArchiveChange, incoming: ArchiveChange): Archive
  * end of the archive. Foreground, sync and remove signals never cancel a search or an older-page
  * load that is already running: they coalesce into one refresh that runs when the current walk
  * finishes. A notification refresh reads only rows newer than the last refresh boundary and merges
- * them into the list in capture order; a sorting refresh also re-reads from the oldest sorted
- * capture and replaces existing rows. A full refresh replaces the loaded window at the same depth.
+ * builds the list from the re-read rows plus loaded rows older than the read bound, so sorting that
+ * moves a row into or out of a list is reflected in order. A full refresh replaces the loaded window
+ * at the same depth.
  */
 export function useArchiveInbox({
   list,
@@ -269,9 +268,7 @@ export function useArchiveInbox({
           await runFull();
           return;
         }
-        if (collected.length > 0) {
-          setItems(mergeNewerArchiveRows(itemsRef.current, collected));
-        }
+        setItems(mergeRefreshedArchiveRows(itemsRef.current, collected, fromCapturedAt));
         if (pageStorage !== undefined) setStorage(pageStorage);
         boundaryRef.current = startedAt;
         loadedKeyRef.current = params.filterKey;
@@ -299,7 +296,7 @@ export function useArchiveInbox({
   startRefreshRef.current = startInPlaceRefresh;
 
   const requestRefresh = useCallback(
-    (input?: ArchiveChangeInput) => {
+    (input: ArchiveChangeInput) => {
       if (!mountedRef.current) return;
       const change = normalizeChange(input);
       if (busyTokenRef.current !== null) {
