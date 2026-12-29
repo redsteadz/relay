@@ -224,7 +224,7 @@ function DeviceCaptureSync() {
         // Reading and deriving do not need an account: the archive spans every profile on the
         // phone. The signed-in path below derives inside syncDeviceCaptures before uploading.
         runInBackground(
-          deriveArchivedCaptures().finally(notifyArchiveChanged),
+          deriveArchivedCaptures().finally(() => notifyArchiveChanged("newer")),
           "background.capture_derivation_failed",
           {
             code: "CAPTURE_DERIVATION_FAILED",
@@ -235,7 +235,7 @@ function DeviceCaptureSync() {
         return;
       }
       runInBackground(
-        syncDeviceCaptures(session).finally(notifyArchiveChanged),
+        syncDeviceCaptures(session).finally(() => notifyArchiveChanged("newer")),
         "background.device_capture_sync_failed",
         {
           code: "DEVICE_CAPTURE_SYNC_FAILED",

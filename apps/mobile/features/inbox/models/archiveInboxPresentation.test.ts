@@ -452,12 +452,20 @@ describe("Bento categories, options and pages", () => {
     expect(merged.map((entry) => entry.id)).toEqual(["a", "b"]);
   });
 
-  it("prepends newer rows once and drops rows already loaded", () => {
+  it("prepends newer rows once and replaces rows already loaded", () => {
     const current = [item({ id: "old", capturedAt: 1 })];
     const newer = item({ id: "new", capturedAt: 3 });
     const sameOld = item({ id: "old", capturedAt: 1 });
     const merged = mergeNewerArchiveRows(current, [newer, sameOld]);
     expect(merged.map((entry) => entry.id)).toEqual(["new", "old"]);
     expect(mergeNewerArchiveRows(merged, [sameOld])).toEqual(merged);
+    const sorted = item({
+      id: "old",
+      capturedAt: 1,
+      category: { id: "c", name: "Deliveries", slug: "deliveries" },
+    });
+    const replaced = mergeNewerArchiveRows(current, [sorted]);
+    expect(replaced.map((entry) => entry.id)).toEqual(["old"]);
+    expect(replaced[0]?.category?.name).toBe("Deliveries");
   });
 });

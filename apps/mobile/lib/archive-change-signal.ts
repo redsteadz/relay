@@ -7,7 +7,24 @@
  */
 export type ArchiveChangeScope = "newer" | "all";
 
-type ArchiveChangeListener = (scope: ArchiveChangeScope) => void;
+export type ArchiveChange = {
+  scope: ArchiveChangeScope;
+  /**
+   * Oldest capture whose stored details may have changed. A "newer" reader re-reads from here and
+   * replaces rows it already has instead of only adding rows newer than its refresh boundary.
+   */
+  fromCapturedAt?: number;
+  /**
+   * True when rows already loaded may have changed without a known start time (for example a
+   * sorting pass that did not report one, or an untagged change). Readers re-read the loaded window,
+   * or refresh fully when nothing is loaded.
+   */
+  recheckLoaded?: boolean;
+};
+
+export type ArchiveChangeInput = ArchiveChangeScope | ArchiveChange | undefined;
+
+type ArchiveChangeListener = (change: ArchiveChange) => void;
 
 const listeners = new Set<ArchiveChangeListener>();
 
@@ -18,14 +35,22 @@ export function subscribeArchiveChanges(listener: ArchiveChangeListener): () => 
   };
 }
 
+function normalizeChange(change: ArchiveChangeInput): ArchiveChange {
+  if (change === undefined) return { scope: "newer", recheckLoaded: true };
+  if (typeof change === "string") return { scope: change };
+  return change;
+}
+
 /**
  * Announces a change. "newer" means new captures may have arrived so readers can fetch only rows
- * newer than the last one seen; "all" means rows already seen may have moved or been removed.
+ * newer than the last one seen; "all" means rows already seen may have moved or been removed. An
+ * untagged notification means rows already loaded may also have changed, so readers re-read them.
  */
-export function notifyArchiveChanged(scope: ArchiveChangeScope = "newer"): void {
+export function notifyArchiveChanged(change?: ArchiveChangeInput): void {
+  const normalized = normalizeChange(change);
   for (const listener of [...listeners]) {
     try {
-      listener(scope);
+      listener(normalized);
     } catch {
       // One reader failing to refresh must not stop the others from hearing the same signal.
     }

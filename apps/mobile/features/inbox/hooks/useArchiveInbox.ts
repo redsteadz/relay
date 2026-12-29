@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 
-import type { ArchiveChangeScope } from "@/lib/archive-change-signal";
+import type { ArchiveChange, ArchiveChangeInput } from "@/lib/archive-change-signal";
 import { subscribeArchiveChanges } from "@/lib/archive-change-signal";
 import type { ArchiveCursor, DeviceStorageStatus } from "@/modules/relay-device-ingress";
 
@@ -42,13 +42,39 @@ export type ArchiveInboxState = {
 };
 
 type PendingRefresh = {
-  cursor: ArchiveCursor | null;
   depth: number;
-  scope: ArchiveChangeScope;
+  change: ArchiveChange;
 };
 
-function rowKey(item: { profileId: string; id: string }): string {
-  return `${item.profileId}:${item.id}`;
+function sameCursor(left: ArchiveCursor | null, right: ArchiveCursor | null): boolean {
+  if (left === null || right === null) return left === right;
+  return (
+    left.beforeCapturedAt === right.beforeCapturedAt &&
+    left.beforeProfileId === right.beforeProfileId &&
+    left.beforeId === right.beforeId
+  );
+}
+
+function normalizeChange(change?: ArchiveChangeInput): ArchiveChange {
+  if (change === undefined) return { scope: "newer", recheckLoaded: true };
+  if (typeof change === "string") return { scope: change };
+  return change;
+}
+
+function mergeChanges(existing: ArchiveChange, incoming: ArchiveChange): ArchiveChange {
+  if (existing.scope === "all" || incoming.scope === "all") {
+    return { scope: "all" };
+  }
+  const fromValues = [existing.fromCapturedAt, incoming.fromCapturedAt].filter(
+    (value): value is number => value !== undefined,
+  );
+  return {
+    scope: "newer",
+    ...(fromValues.length === 0 ? {} : { fromCapturedAt: Math.min(...fromValues) }),
+    ...(existing.recheckLoaded === true || incoming.recheckLoaded === true
+      ? { recheckLoaded: true }
+      : {}),
+  };
 }
 
 /**
@@ -62,7 +88,9 @@ function rowKey(item: { profileId: string; id: string }): string {
  * end of the archive. Foreground, sync and remove signals never cancel a search or an older-page
  * load that is already running: they coalesce into one refresh that runs when the current walk
  * finishes. A notification refresh reads only rows newer than the last refresh boundary and merges
- * them into the top of the list; a full refresh replaces the loaded window at the same depth.
+ * them into the top of the list; a sorting refresh also re-reads from the oldest sorted (or oldest
+ * loaded) capture and replaces existing rows. A full refresh replaces the loaded window at the same
+ * depth.
  */
 export function useArchiveInbox({
   list,
@@ -109,9 +137,9 @@ export function useArchiveInbox({
   ].join("\u001f");
   const paramsRef = useRef({ filter, filterKey, list, query });
   paramsRef.current = { filter, filterKey, list, query };
-  const startRefreshRef = useRef<
-    (targetDepth: number, scope: ArchiveChangeScope, restoreCursor?: ArchiveCursor | null) => void
-  >(() => undefined);
+  const startRefreshRef = useRef<(targetDepth: number, change: ArchiveChange) => void>(
+    () => undefined,
+  );
   const startLoadMoreRef = useRef<() => boolean>(() => false);
 
   const releaseBusy = useCallback((token: number) => {
@@ -124,7 +152,7 @@ export function useArchiveInbox({
     const pending = pendingRefreshRef.current;
     if (pending === null) return;
     pendingRefreshRef.current = null;
-    startRefreshRef.current(pending.depth, pending.scope, pending.cursor);
+    startRefreshRef.current(pending.depth, pending.change);
   }, []);
 
   useEffect(() => {
@@ -139,18 +167,14 @@ export function useArchiveInbox({
   }, []);
 
   const startInPlaceRefresh = useCallback(
-    (targetDepth: number, scope: ArchiveChangeScope, restoreCursor?: ArchiveCursor | null) => {
+    (targetDepth: number, change: ArchiveChange) => {
       if (!mountedRef.current) return;
       if (busyTokenRef.current !== null) {
         const existing = pendingRefreshRef.current;
         if (existing === null) {
-          pendingRefreshRef.current = {
-            cursor: cursorRef.current,
-            depth: itemsRef.current.length,
-            scope,
-          };
-        } else if (scope === "all") {
-          existing.scope = "all";
+          pendingRefreshRef.current = { depth: itemsRef.current.length, change };
+        } else {
+          existing.change = mergeChanges(existing.change, change);
         }
         return;
       }
@@ -204,8 +228,19 @@ export function useArchiveInbox({
       };
 
       const runNewer = async () => {
-        const shouldTrim = targetDepth > 0 && targetDepth < itemsRef.current.length;
-        const baseItems = shouldTrim ? itemsRef.current.slice(0, targetDepth) : itemsRef.current;
+        const recheckLoaded = change.recheckLoaded === true;
+        const oldestLoaded =
+          itemsRef.current.length === 0
+            ? undefined
+            : itemsRef.current.reduce(
+                (oldest, row) => Math.min(oldest, row.capturedAt),
+                Number.POSITIVE_INFINITY,
+              );
+        if (recheckLoaded && oldestLoaded === undefined) {
+          // Nothing is loaded to re-read, so rows that now match the list may sit anywhere older.
+          await runFull();
+          return;
+        }
         const baseQuery = archiveQueryFor(
           params.list,
           params.filter,
@@ -214,12 +249,17 @@ export function useArchiveInbox({
           new Date(),
         );
         const baseFilter = baseQuery.filter ?? {};
+        const signalFrom = change.fromCapturedAt ?? (recheckLoaded ? oldestLoaded : undefined);
         const boundary = boundaryRef.current;
-        const fromCapturedAt = Math.max(baseFilter.fromCapturedAt ?? 0, boundary);
+        const fromCapturedAt = Math.max(
+          baseFilter.fromCapturedAt ?? 0,
+          signalFrom === undefined ? boundary : Math.min(boundary, signalFrom),
+        );
         const incrementalFilter = { ...baseFilter, fromCapturedAt };
         let collected: ArchiveInboxItem[] = [];
         let pageCursor: ArchiveCursor | null = null;
         let pageStorage: DeviceStorageStatus | undefined;
+        let hitCap = false;
         for (let pageCount = 0; pageCount < MAX_INCREMENTAL_PAGES; pageCount += 1) {
           if (cancelled()) return;
           const page = await listArchiveInbox({
@@ -229,27 +269,21 @@ export function useArchiveInbox({
           });
           if (cancelled()) return;
           pageStorage = page.storage;
-          if (page.items.length === 0) break;
-          const seen = new Set(baseItems.map(rowKey));
-          for (const row of collected) seen.add(rowKey(row));
-          const fresh: ArchiveInboxItem[] = [];
-          for (const item of page.items) {
-            const key = rowKey(item);
-            if (seen.has(key)) continue;
-            seen.add(key);
-            fresh.push(item);
-          }
-          collected = mergeArchiveRows(collected, fresh);
-          if (fresh.length === 0 || !page.hasMore || page.nextCursor === null) break;
+          const accepted = page.items.filter((item) => item.capturedAt >= fromCapturedAt);
+          collected = mergeArchiveRows(collected, accepted);
+          if (!page.hasMore || page.nextCursor === null) break;
+          if (sameCursor(pageCursor, page.nextCursor)) break;
           pageCursor = page.nextCursor;
+          if (pageCount === MAX_INCREMENTAL_PAGES - 1) hitCap = true;
         }
         if (cancelled()) return;
-        if (shouldTrim) {
-          setItems(mergeNewerArchiveRows(baseItems, collected));
-          cursorRef.current = restoreCursor ?? cursorRef.current;
-          hasMoreRef.current = true;
-          setHasMore(true);
-        } else if (collected.length > 0) {
+        if (hitCap) {
+          // Unread rows remain beyond the incremental cap; replace the window instead of skipping
+          // them until the next full refresh.
+          await runFull();
+          return;
+        }
+        if (collected.length > 0) {
           setItems(mergeNewerArchiveRows(itemsRef.current, collected));
         }
         if (pageStorage !== undefined) setStorage(pageStorage);
@@ -261,7 +295,7 @@ export function useArchiveInbox({
 
       const run = async () => {
         try {
-          if (scope === "newer") await runNewer();
+          if (change.scope === "newer") await runNewer();
           else await runFull();
         } catch (caught: unknown) {
           void caught;
@@ -279,22 +313,19 @@ export function useArchiveInbox({
   startRefreshRef.current = startInPlaceRefresh;
 
   const requestRefresh = useCallback(
-    (scope: ArchiveChangeScope = "newer") => {
+    (input?: ArchiveChangeInput) => {
       if (!mountedRef.current) return;
+      const change = normalizeChange(input);
       if (busyTokenRef.current !== null) {
         const existing = pendingRefreshRef.current;
         if (existing === null) {
-          pendingRefreshRef.current = {
-            cursor: cursorRef.current,
-            depth: itemsRef.current.length,
-            scope,
-          };
-        } else if (scope === "all") {
-          existing.scope = "all";
+          pendingRefreshRef.current = { depth: itemsRef.current.length, change };
+        } else {
+          existing.change = mergeChanges(existing.change, change);
         }
         return;
       }
-      startInPlaceRefresh(itemsRef.current.length, scope, cursorRef.current);
+      startInPlaceRefresh(itemsRef.current.length, change);
     },
     [startInPlaceRefresh],
   );

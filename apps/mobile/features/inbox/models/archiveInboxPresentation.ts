@@ -656,24 +656,33 @@ export function categoryOptionsFor(
 }
 
 /**
- * Adds newer rows to the top of the loaded list, dropping any row already present under the same
- * profile and archive id. Incoming rows are expected newest first from the archive read.
+ * Applies a refresh to the loaded list. Incoming rows under an already loaded profile and archive id
+ * replace the existing row in place (sorting may have filled in its category or Needs you details),
+ * and rows not loaded before are added at the top. Incoming rows are expected newest first from the
+ * archive read.
  */
 export function mergeNewerArchiveRows(
   current: readonly ArchiveInboxItem[],
   incoming: readonly ArchiveInboxItem[],
 ): ArchiveInboxItem[] {
   if (incoming.length === 0) return [...current];
-  const seen = new Set(current.map((item) => `${item.profileId}:${item.id}`));
+  const keyOf = (item: ArchiveInboxItem) => `${item.profileId}:${item.id}`;
+  const currentKeys = new Set(current.map(keyOf));
+  const incomingByKey = new Map<string, ArchiveInboxItem>();
+  for (const item of incoming) {
+    const key = keyOf(item);
+    if (!incomingByKey.has(key)) incomingByKey.set(key, item);
+  }
+  const freshKeys = new Set<string>();
   const fresh: ArchiveInboxItem[] = [];
   for (const item of incoming) {
-    const key = `${item.profileId}:${item.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const key = keyOf(item);
+    if (currentKeys.has(key) || freshKeys.has(key)) continue;
+    freshKeys.add(key);
     fresh.push(item);
   }
-  if (fresh.length === 0) return [...current];
-  return [...fresh, ...current];
+  const updated = current.map((item) => incomingByKey.get(keyOf(item)) ?? item);
+  return [...fresh, ...updated];
 }
 
 /** Appends a page, dropping any row already present under the same profile and archive id. */
