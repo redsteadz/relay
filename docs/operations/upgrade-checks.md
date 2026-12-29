@@ -83,6 +83,21 @@ logout request, so `--scenario all` cannot pass with an incomplete sign-out.
 
 Expected: every item in the table above survives; a repeat launch changes nothing.
 
+For a standalone local-only release APK, first re-sign a copy of the old `01d5139` APK with
+`~/.config/relay/android/relay-local.keystore` (`apksigner sign --ks ... --ks-key-alias
+androiddebugkey --ks-pass pass:android --key-pass pass:android`) so its signature matches the new
+build, then run:
+
+```bash
+scripts/emulator/upgrade-check.sh --old-apk OLD-LOCAL-SIGNED.apk --new-apk NEW.apk \
+  --scenario normal --no-metro --check-inbox
+```
+
+`--no-metro` launches the standalone APK with its bundled JavaScript and no mock server.
+`--check-inbox` then opens Inbox after onboarding and requires the seeded old message texts to be
+visible in the UI, not only present in the verified database; screenshots, UI trees and the list of
+visible old messages are saved under `normal/inbox-check`.
+
 ### 2. Killed during copying
 
 1. Seed captures plus the edge states, clear the fixture notifications, install the new APK and
@@ -164,5 +179,5 @@ Expected: all 10 signed-in relaunches reach `Today` within 90 seconds.
   store hold the decrypt-and-compare-text assertions.
 - The full-storage screen at `6983cae` still uses the generic "Could not prepare secure device
   capture" error; slice 3 adds the specific "Phone storage is full" copy.
-- The development APK still loads JavaScript from Metro; a release APK can be checked with
-  `--no-metro` once one exists.
+- The development APK still loads JavaScript from Metro; standalone release APKs use `--no-metro`,
+  and the local-only build also uses `--check-inbox` to confirm old messages show in Inbox.

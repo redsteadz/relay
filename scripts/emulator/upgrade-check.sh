@@ -40,6 +40,8 @@ Usage: scripts/emulator/upgrade-check.sh --old-apk PATH --new-apk PATH [options]
   --scenario NAME      normal, killed, full, signout, relaunch, or all (default: all)
   --out DIR            Evidence directory (default: $RELAY_EMULATOR_HOME/runs/<timestamp>-upgrade)
   --no-metro           Do not start Metro or use the development-client deep link
+  --check-inbox        In the normal scenario, after upgrading open Inbox and require old seeded
+                       messages to be visible in the UI (for standalone local-only APKs)
   --settle-seconds N   Wait after the app reaches its first screen before snapshotting (default 25)
   --seed-count N       Captures to seed for the killed scenario (default 30)
   --kill-attempts N    Kill attempts before giving up on catching a mid-write point (default 3)
@@ -54,6 +56,7 @@ new_apk=""
 scenario="all"
 out_dir=""
 use_metro=1
+check_inbox=0
 settle_seconds=25
 seed_count=30
 kill_attempts=3
@@ -66,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     --scenario) scenario="$2"; shift 2 ;;
     --out) out_dir="$2"; shift 2 ;;
     --no-metro) use_metro=0; shift ;;
+    --check-inbox) check_inbox=1; shift ;;
     --settle-seconds) settle_seconds="$2"; shift 2 ;;
     --seed-count) seed_count="$2"; shift 2 ;;
     --kill-attempts) kill_attempts="$2"; shift 2 ;;
@@ -641,12 +645,149 @@ upgrade_and_complete() {
   report "idempotence check passed for $sub"
 }
 
+tap_text_bottom() {
+  local value="$1" xml="${2:-}"
+  [[ -n "$xml" ]] || xml="$(dump_ui_xml)"
+  local coords
+  coords="$(python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+try:
+    root = ET.fromstring(sys.stdin.read())
+except ET.ParseError:
+    sys.exit(1)
+wanted = sys.argv[1]
+best = None
+for node in root.iter("node"):
+    if wanted not in (node.attrib.get("text", ""), node.attrib.get("content-desc", "")):
+        continue
+    match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not match:
+        continue
+    x1, y1, x2, y2 = map(int, match.groups())
+    point = ((x1 + x2) // 2, (y1 + y2) // 2)
+    if best is None or point[1] > best[1]:
+        best = point
+if best is None:
+    sys.exit(1)
+print(best[0], best[1])
+' "$value" <<<"$xml")" || return 1
+  read -r x y <<<"$coords"
+  adbd shell input tap "$x" "$y" >/dev/null 2>&1
+}
+
+visible_old_messages() {
+  local xml="$1"
+  grep -oE 'Synthetic upgrade body [1-6]|Secondary body (one|two)|Upgrade message [1-6]|Upgrade secondary (one|two)' <<<"$xml" || true
+}
+
+verify_inbox_after_upgrade() {
+  local sub="$1"
+  local evidence="$sub/inbox-check"
+  mkdir -p "$evidence"
+  report "inbox check: open Inbox after upgrade and look for old seeded messages"
+  launch_app 0
+  local start=$SECONDS xml="" first=""
+  while (( SECONDS - start < 120 )); do
+    xml="$(dump_ui_xml)"
+    if grep -qF "Get started" <<<"$xml"; then
+      first="onboarding"
+      break
+    fi
+    if grep -qF "Search the inbox" <<<"$xml"; then
+      first="inbox"
+      break
+    fi
+    if grep -qF "Today" <<<"$xml" && grep -qF "Settings" <<<"$xml"; then
+      first="tabs"
+      break
+    fi
+    sleep 2
+  done
+  if [[ -z "$first" ]]; then
+    capture_startup_miss "$evidence" "fail-open"
+    report "inbox check failed: app did not show onboarding or the tab shell within 120s"
+    return 1
+  fi
+  if [[ "$first" == "onboarding" ]]; then
+    ui_tap_labelled_node "text" "Get started" "$xml" || {
+      capture_startup_miss "$evidence" "fail-tap-get-started"
+      report "inbox check failed: could not tap Get started"
+      return 1
+    }
+    if ! wait_for_text "Set up Relay" 30; then
+      capture_startup_miss "$evidence" "fail-setup-screen"
+      report "inbox check failed: onboarding did not reach Set up Relay"
+      return 1
+    fi
+    if ! wait_for_text "Continue" 30; then
+      capture_startup_miss "$evidence" "fail-continue"
+      report "inbox check failed: onboarding did not show Continue"
+      return 1
+    fi
+    xml="$(dump_ui_xml)"
+    ui_tap_labelled_node "text" "Continue" "$xml" || {
+      capture_startup_miss "$evidence" "fail-tap-continue"
+      report "inbox check failed: could not tap Continue"
+      return 1
+    }
+    if ! wait_for_text "Today" 60; then
+      capture_startup_miss "$evidence" "fail-tabs"
+      report "inbox check failed: app did not reach the tab shell after onboarding"
+      return 1
+    fi
+  fi
+  xml="$(dump_ui_xml)"
+  tap_text_bottom "Inbox" "$xml" || {
+    capture_startup_miss "$evidence" "fail-tap-inbox"
+    report "inbox check failed: could not find the Inbox tab"
+    return 1
+  }
+  if ! wait_for_text "Search the inbox" 30; then
+    capture_startup_miss "$evidence" "fail-inbox-screen"
+    report "inbox check failed: Inbox screen did not open"
+    return 1
+  fi
+  local tries=0 top_messages="" count=""
+  while (( tries < 30 )); do
+    xml="$(dump_ui_xml)"
+    top_messages="$(visible_old_messages "$xml")"
+    count="$(grep -c . <<<"$top_messages" || true)"
+    if (( count >= 3 )); then
+      break
+    fi
+    sleep 2
+    tries=$((tries + 1))
+  done
+  capture_snapshot "$evidence" "inbox-after-upgrade"
+  # Scroll once to include older seeded rows from the bottom of the list.
+  adbd shell input swipe 540 1800 540 800 300 >/dev/null 2>&1 || true
+  sleep 2
+  local scrolled_messages
+  scrolled_messages="$(visible_old_messages "$(dump_ui_xml)")"
+  capture_snapshot "$evidence" "inbox-after-upgrade-scrolled"
+  {
+    [[ -n "$top_messages" ]] && printf '%s\n' "$top_messages"
+    [[ -n "$scrolled_messages" ]] && printf '%s\n' "$scrolled_messages"
+  } | sort -u > "$evidence/visible-old-messages.txt"
+  count="$(grep -c . "$evidence/visible-old-messages.txt" || true)"
+  if (( count < 3 )); then
+    report "inbox check failed: only $count old seeded messages visible in Inbox"
+    return 1
+  fi
+  report "inbox check passed: $count old seeded messages visible in Inbox: $(paste -sd ', ' "$evidence/visible-old-messages.txt")"
+  return 0
+}
+
 run_normal() {
   local sub="$RUN_DIR/normal"
   mkdir -p "$sub"
   report "scenario normal: seed and upgrade"
   seed_old_install "$sub/prep" 6 0
-  upgrade_and_complete "$sub/prep" "$sub"
+  upgrade_and_complete "$sub/prep" "$sub" || return 1
+  if [[ "$check_inbox" == "1" ]]; then
+    verify_inbox_after_upgrade "$sub" || return 1
+    stop_app
+  fi
 }
 
 run_killed() {
