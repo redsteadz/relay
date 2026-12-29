@@ -655,11 +655,22 @@ export function categoryOptionsFor(
   return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
 }
 
+function compareArchiveRowsDesc(
+  left: { capturedAt: number; profileId: string; id: string },
+  right: { capturedAt: number; profileId: string; id: string },
+): number {
+  if (left.capturedAt !== right.capturedAt) return right.capturedAt - left.capturedAt;
+  if (left.profileId !== right.profileId) return left.profileId < right.profileId ? 1 : -1;
+  if (left.id !== right.id) return left.id < right.id ? 1 : -1;
+  return 0;
+}
+
 /**
  * Applies a refresh to the loaded list. Incoming rows under an already loaded profile and archive id
- * replace the existing row in place (sorting may have filled in its category or Needs you details),
- * and rows not loaded before are added at the top. Incoming rows are expected newest first from the
- * archive read.
+ * replace the existing row (sorting may have filled in its category or Needs you details), and rows
+ * not loaded before are inserted in archive order: newest capture first, with the same tie-break the
+ * archive read uses. A row that newly matches a filter belongs between its neighbours, not at the
+ * top just because it was unseen.
  */
 export function mergeNewerArchiveRows(
   current: readonly ArchiveInboxItem[],
@@ -682,7 +693,8 @@ export function mergeNewerArchiveRows(
     fresh.push(item);
   }
   const updated = current.map((item) => incomingByKey.get(keyOf(item)) ?? item);
-  return [...fresh, ...updated];
+  if (fresh.length === 0) return updated;
+  return [...updated, ...fresh].sort(compareArchiveRowsDesc);
 }
 
 /** Appends a page, dropping any row already present under the same profile and archive id. */

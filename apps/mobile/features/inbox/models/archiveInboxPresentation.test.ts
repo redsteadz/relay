@@ -468,4 +468,18 @@ describe("Bento categories, options and pages", () => {
     expect(replaced.map((entry) => entry.id)).toEqual(["old"]);
     expect(replaced[0]?.category?.name).toBe("Deliveries");
   });
+
+  it("inserts newly matching rows in capture order instead of at the top", () => {
+    const newest = item({ id: "newest", capturedAt: 100 });
+    const older = item({ id: "older", capturedAt: 50 });
+    const middle = item({ id: "middle", capturedAt: 75 });
+    const merged = mergeNewerArchiveRows([newest, older], [newest, middle, older]);
+    expect(merged.map((entry) => entry.id)).toEqual(["newest", "middle", "older"]);
+    const oldest = item({ id: "oldest", capturedAt: 25 });
+    expect(mergeNewerArchiveRows([newest, older], [oldest]).map((entry) => entry.id)).toEqual([
+      "newest",
+      "older",
+      "oldest",
+    ]);
+  });
 });

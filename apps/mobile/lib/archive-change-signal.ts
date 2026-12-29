@@ -14,12 +14,6 @@ export type ArchiveChange = {
    * replaces rows it already has instead of only adding rows newer than its refresh boundary.
    */
   fromCapturedAt?: number;
-  /**
-   * True when rows already loaded may have changed without a known start time (for example a
-   * sorting pass that did not report one, or an untagged change). Readers re-read the loaded window,
-   * or refresh fully when nothing is loaded.
-   */
-  recheckLoaded?: boolean;
 };
 
 export type ArchiveChangeInput = ArchiveChangeScope | ArchiveChange | undefined;
@@ -36,15 +30,17 @@ export function subscribeArchiveChanges(listener: ArchiveChangeListener): () => 
 }
 
 function normalizeChange(change: ArchiveChangeInput): ArchiveChange {
-  if (change === undefined) return { scope: "newer", recheckLoaded: true };
+  // An untagged change may have reordered or altered rows already loaded, so readers refresh fully.
+  if (change === undefined) return { scope: "all" };
   if (typeof change === "string") return { scope: change };
   return change;
 }
 
 /**
  * Announces a change. "newer" means new captures may have arrived so readers can fetch only rows
- * newer than the last one seen; "all" means rows already seen may have moved or been removed. An
- * untagged notification means rows already loaded may also have changed, so readers re-read them.
+ * newer than the last one seen (optionally from a capture time when older rows were re-sorted);
+ * "all" means rows already seen may have moved or been removed. Leaving the change untagged means
+ * the same as "all", because an unknown change cannot safely be treated as newer rows only.
  */
 export function notifyArchiveChanged(change?: ArchiveChangeInput): void {
   const normalized = normalizeChange(change);

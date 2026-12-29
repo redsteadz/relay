@@ -56,7 +56,8 @@ function sameCursor(left: ArchiveCursor | null, right: ArchiveCursor | null): bo
 }
 
 function normalizeChange(change?: ArchiveChangeInput): ArchiveChange {
-  if (change === undefined) return { scope: "newer", recheckLoaded: true };
+  // An untagged change may have reordered or altered rows already loaded, so refresh fully.
+  if (change === undefined) return { scope: "all" };
   if (typeof change === "string") return { scope: change };
   return change;
 }
@@ -71,9 +72,6 @@ function mergeChanges(existing: ArchiveChange, incoming: ArchiveChange): Archive
   return {
     scope: "newer",
     ...(fromValues.length === 0 ? {} : { fromCapturedAt: Math.min(...fromValues) }),
-    ...(existing.recheckLoaded === true || incoming.recheckLoaded === true
-      ? { recheckLoaded: true }
-      : {}),
   };
 }
 
@@ -88,9 +86,8 @@ function mergeChanges(existing: ArchiveChange, incoming: ArchiveChange): Archive
  * end of the archive. Foreground, sync and remove signals never cancel a search or an older-page
  * load that is already running: they coalesce into one refresh that runs when the current walk
  * finishes. A notification refresh reads only rows newer than the last refresh boundary and merges
- * them into the top of the list; a sorting refresh also re-reads from the oldest sorted (or oldest
- * loaded) capture and replaces existing rows. A full refresh replaces the loaded window at the same
- * depth.
+ * them into the list in capture order; a sorting refresh also re-reads from the oldest sorted
+ * capture and replaces existing rows. A full refresh replaces the loaded window at the same depth.
  */
 export function useArchiveInbox({
   list,
@@ -152,7 +149,8 @@ export function useArchiveInbox({
     const pending = pendingRefreshRef.current;
     if (pending === null) return;
     pendingRefreshRef.current = null;
-    startRefreshRef.current(pending.depth, pending.change);
+    // An older-page load may have finished after this refresh was queued; keep that depth.
+    startRefreshRef.current(Math.max(pending.depth, itemsRef.current.length), pending.change);
   }, []);
 
   useEffect(() => {
@@ -228,19 +226,6 @@ export function useArchiveInbox({
       };
 
       const runNewer = async () => {
-        const recheckLoaded = change.recheckLoaded === true;
-        const oldestLoaded =
-          itemsRef.current.length === 0
-            ? undefined
-            : itemsRef.current.reduce(
-                (oldest, row) => Math.min(oldest, row.capturedAt),
-                Number.POSITIVE_INFINITY,
-              );
-        if (recheckLoaded && oldestLoaded === undefined) {
-          // Nothing is loaded to re-read, so rows that now match the list may sit anywhere older.
-          await runFull();
-          return;
-        }
         const baseQuery = archiveQueryFor(
           params.list,
           params.filter,
@@ -249,11 +234,12 @@ export function useArchiveInbox({
           new Date(),
         );
         const baseFilter = baseQuery.filter ?? {};
-        const signalFrom = change.fromCapturedAt ?? (recheckLoaded ? oldestLoaded : undefined);
         const boundary = boundaryRef.current;
         const fromCapturedAt = Math.max(
           baseFilter.fromCapturedAt ?? 0,
-          signalFrom === undefined ? boundary : Math.min(boundary, signalFrom),
+          change.fromCapturedAt === undefined
+            ? boundary
+            : Math.min(boundary, change.fromCapturedAt),
         );
         const incrementalFilter = { ...baseFilter, fromCapturedAt };
         let collected: ArchiveInboxItem[] = [];
