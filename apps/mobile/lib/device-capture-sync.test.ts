@@ -14,7 +14,7 @@ vi.mock("./device", () => ({ registerInstallation }));
 vi.mock("./capture-sync", () => ({ syncQueuedCaptures }));
 vi.mock("./device-derivation", () => ({ deriveArchivedCaptures }));
 
-import { syncDeviceCaptures } from "./device-capture-sync";
+import { syncDeviceCaptures, syncLocalDeviceCaptures } from "./device-capture-sync";
 
 const userId = "638ce145-a77d-4c32-b798-cb398e881fc9";
 const accessToken = "synthetic-token";
@@ -140,6 +140,41 @@ describe("syncDeviceCaptures", () => {
     expect(getCapabilities).not.toHaveBeenCalled();
     expect(syncSmsInbox).not.toHaveBeenCalled();
     expect(deriveArchivedCaptures).not.toHaveBeenCalled();
+    expect(registerInstallation).not.toHaveBeenCalled();
+    expect(syncQueuedCaptures).not.toHaveBeenCalled();
+  });
+});
+
+describe("syncLocalDeviceCaptures", () => {
+  const localTenantId = "relay-synthetic-local-development-notification-capture";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    syncSmsInbox.mockResolvedValue(0);
+    deriveArchivedCaptures.mockResolvedValue({ derived: 0, notDerivable: 0, skipped: 0 });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("checks for missed SMS in the local tenant and derives new messages on open and resume", async () => {
+    vi.stubEnv("EXPO_PUBLIC_RELAY_LOCAL_ONLY", "enabled");
+    const order: string[] = [];
+    syncSmsInbox.mockImplementation(() => {
+      order.push("sms");
+      return Promise.resolve(2);
+    });
+    deriveArchivedCaptures.mockImplementation(() => {
+      order.push("derive");
+      return Promise.resolve({ derived: 2, notDerivable: 0, skipped: 0 });
+    });
+
+    await syncLocalDeviceCaptures(localTenantId);
+
+    expect(order).toEqual(["sms", "derive"]);
+    expect(syncSmsInbox).toHaveBeenCalledWith(localTenantId);
+    expect(getCapabilities).not.toHaveBeenCalled();
     expect(registerInstallation).not.toHaveBeenCalled();
     expect(syncQueuedCaptures).not.toHaveBeenCalled();
   });

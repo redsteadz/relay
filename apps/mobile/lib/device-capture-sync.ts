@@ -7,6 +7,19 @@ import { localOnlyBuildEnabled } from "./development-access";
 import { deriveArchivedCaptures } from "./device-derivation";
 import { registerInstallation } from "./device";
 
+/**
+ * The capture pass for local mode, where no account exists.
+ *
+ * Text messages arrive in the phone's provider rather than a notification Relay is bound to, so a
+ * message that lands while Relay is stopped waits in the SMS inbox until something asks to read
+ * it. Opening the app and returning to it are those moments. The provider and its consent settings
+ * are checked natively, so an unconfigured or paused SMS source is a no-op.
+ */
+export async function syncLocalDeviceCaptures(tenantId: string): Promise<void> {
+  await RelayDeviceIngress.syncSmsInbox(tenantId);
+  await deriveArchivedCaptures();
+}
+
 /** Reads enabled sources, derives what is queued, then uploads a single encrypted queue snapshot. */
 export async function syncDeviceCaptures(session: Session): Promise<void> {
   // Nothing is queued in demo mode: a generated capture is derived on the device and lands in the
