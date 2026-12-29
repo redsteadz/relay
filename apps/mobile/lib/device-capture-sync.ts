@@ -3,6 +3,7 @@ import type { Session } from "@supabase/supabase-js";
 import RelayDeviceIngress from "../modules/relay-device-ingress";
 import { syncQueuedCaptures } from "./capture-sync";
 import { demoModeEnabled } from "./demo/mode";
+import { localOnlyBuildEnabled } from "./development-access";
 import { deriveArchivedCaptures } from "./device-derivation";
 import { registerInstallation } from "./device";
 
@@ -11,6 +12,10 @@ export async function syncDeviceCaptures(session: Session): Promise<void> {
   // Nothing is queued in demo mode: a generated capture is derived on the device and lands in the
   // local store directly, so there is no envelope to register a device for or upload.
   if (demoModeEnabled()) return;
+  // A local-only build has no server to register with or upload to. Derivation runs on its own
+  // signed-out path in the root layout, and this guard keeps `/api/ingest` unreachable even if a
+  // session were somehow passed in.
+  if (localOnlyBuildEnabled()) return;
   const capabilities = await RelayDeviceIngress.getCapabilities();
   const notificationActive =
     capabilities.notificationListener && !capabilities.notificationCapturePaused;

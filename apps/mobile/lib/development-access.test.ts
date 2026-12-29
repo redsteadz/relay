@@ -5,6 +5,7 @@ import {
   canEnterSignIn,
   localDevelopmentAccessEnabled,
   localDiagnosticsDisabled,
+  localOnlyBuildEnabled,
   notificationCaptureMode,
   notificationCaptureTenantId,
 } from "./development-access";
@@ -129,5 +130,47 @@ describe("debug-only local access", () => {
   it("does not expose synthetic cleanup identity to unsupported native adapters", () => {
     expect(notificationCaptureMode(undefined, false, "ios").cleanupTenantId).toBeUndefined();
     expect(notificationCaptureMode(undefined, false, "web").cleanupTenantId).toBeUndefined();
+  });
+});
+
+describe("local-only release builds", () => {
+  it("opens the app without an account and captures under the synthetic tenant", () => {
+    const localAccess = localDevelopmentAccessEnabled(false, "sideload", false, true);
+    expect(localAccess).toBe(true);
+    expect(canEnterApp(false, localAccess)).toBe(true);
+    expect(notificationCaptureMode(undefined, localAccess, "android")).toEqual({
+      cleanupTenantId: undefined,
+      developmentLocal: true,
+      stateKey: "development-local",
+      tenantId: "relay-synthetic-local-development-notification-capture",
+    });
+  });
+
+  it("keeps release builds authenticated when the flag is off", () => {
+    expect(localDevelopmentAccessEnabled(false, "sideload", false, false)).toBe(false);
+    expect(localDevelopmentAccessEnabled(false, "development", false, false)).toBe(false);
+    expect(canEnterApp(false, localDevelopmentAccessEnabled(false, "sideload"))).toBe(false);
+  });
+
+  it("keeps diagnostics-disabled builds on the authenticated path even with the flag on", () => {
+    const localAccess = localDevelopmentAccessEnabled(false, "sideload", true, true);
+    expect(localAccess).toBe(false);
+    expect(canEnterApp(false, localAccess)).toBe(false);
+    expect(notificationCaptureTenantId(undefined, localAccess, "android")).toBeUndefined();
+  });
+
+  it("reads only the exact enabled build value", () => {
+    const original = process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY;
+    try {
+      delete process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY;
+      expect(localOnlyBuildEnabled()).toBe(false);
+      process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY = "enabled";
+      expect(localOnlyBuildEnabled()).toBe(true);
+      process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY = "true";
+      expect(localOnlyBuildEnabled()).toBe(false);
+    } finally {
+      if (original === undefined) delete process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY;
+      else process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY = original;
+    }
   });
 });

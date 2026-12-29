@@ -1,5 +1,5 @@
 import type { Session } from "@supabase/supabase-js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const getCapabilities = vi.hoisted(() => vi.fn());
 const syncSmsInbox = vi.hoisted(() => vi.fn());
@@ -37,6 +37,10 @@ describe("syncDeviceCaptures", () => {
     syncSmsInbox.mockResolvedValue(0);
     registerInstallation.mockResolvedValue({ id: "19784902-e7a4-4f7f-b04d-e3a78c876629" });
     deriveArchivedCaptures.mockResolvedValue({ derived: 0, notDerivable: 0, skipped: 0 });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("does not read or upload without an active consented source", async () => {
@@ -120,6 +124,23 @@ describe("syncDeviceCaptures", () => {
     await expect(syncDeviceCaptures(session)).rejects.toThrow();
 
     expect(deriveArchivedCaptures).toHaveBeenCalledOnce();
+    expect(syncQueuedCaptures).not.toHaveBeenCalled();
+  });
+
+  it("does not register or upload in a local-only build, even if called with a session", async () => {
+    vi.stubEnv("EXPO_PUBLIC_RELAY_LOCAL_ONLY", "enabled");
+    getCapabilities.mockResolvedValue({
+      ...inactive,
+      notificationListener: true,
+      notificationCapturePaused: false,
+    });
+
+    await syncDeviceCaptures(session);
+
+    expect(getCapabilities).not.toHaveBeenCalled();
+    expect(syncSmsInbox).not.toHaveBeenCalled();
+    expect(deriveArchivedCaptures).not.toHaveBeenCalled();
+    expect(registerInstallation).not.toHaveBeenCalled();
     expect(syncQueuedCaptures).not.toHaveBeenCalled();
   });
 });
