@@ -434,8 +434,9 @@ and tester owner in issue #10; never record credentials or source content.
 
 Set `EXPO_PUBLIC_RELAY_LOCAL_ONLY=enabled` to run the existing local mode in a release build: no
 account is required, notification and SMS capture use the stable synthetic local tenant, and upload
-is disabled. Opening or resuming the app checks the SMS inbox for messages that arrived while Relay
-was stopped. The flag is off unless its value is exactly `enabled`; builds without
+is disabled. Opening the app lands on the Inbox instead of Today, and opening or resuming it checks
+the SMS inbox for messages that arrived while Relay was stopped. The flag is off unless its value is
+exactly `enabled`; builds without
 it behave as before. `app.config.ts` fails the build when the flag is on and either
 `EXPO_PUBLIC_SUPABASE_URL` or `EXPO_PUBLIC_API_URL` is set to a non-empty value, so a local-only APK
 carries no Supabase or Relay API address. Use the `sideload` variant to keep SMS permissions; the

@@ -26,6 +26,11 @@ export function localOnlyBuildEnabled(): boolean {
   return process.env.EXPO_PUBLIC_RELAY_LOCAL_ONLY === "enabled";
 }
 
+/** A local-only build has no account-backed Today screen, so it opens on the inbox instead. */
+export function localOnlyOpensOnInbox(localOnlyBuild: boolean, pathname: string): boolean {
+  return localOnlyBuild && pathname === "/";
+}
+
 export function localDevelopmentAccessEnabled(
   isDevelopment: boolean,
   buildVariant: unknown,
