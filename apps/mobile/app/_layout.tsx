@@ -34,7 +34,7 @@ import {
   localOnlyBuildEnabled,
   notificationCaptureMode,
 } from "@/lib/development-access";
-import { syncDeviceCaptures } from "@/lib/device-capture-sync";
+import { syncDeviceCaptures, syncLocalDeviceCaptures } from "@/lib/device-capture-sync";
 import { deriveArchivedCaptures } from "@/lib/device-derivation";
 import { openLocalStoreForLaunch } from "@/lib/local-store";
 import { openStorageSettings } from "@/lib/storage-settings";
@@ -64,6 +64,7 @@ function AuthenticatedStack() {
     localDevelopmentAccess,
     Platform.OS,
   );
+  const localCaptureTenantId = captureMode.developmentLocal ? captureMode.tenantId : undefined;
   const [preparedStateKey, setPreparedStateKey] = useState<string>();
   const [preparationFailure, setPreparationFailure] = useState<
     "storage-full" | "other" | undefined
@@ -166,7 +167,7 @@ function AuthenticatedStack() {
 
   return (
     <>
-      <DeviceCaptureSync />
+      <DeviceCaptureSync localCaptureTenantId={localCaptureTenantId} />
       <Stack screenOptions={{ headerShown: false }}>
         <Stack.Protected guard={!introduced}>
           <Stack.Screen name="onboarding" />
@@ -216,7 +217,7 @@ function AuthenticatedStack() {
  */
 const CAPTURE_SYNC_COALESCE_MS = 1_200;
 
-function DeviceCaptureSync() {
+function DeviceCaptureSync({ localCaptureTenantId }: { localCaptureTenantId: string | undefined }) {
   const { client, session } = useAuth();
 
   useEffect(() => {
@@ -224,15 +225,28 @@ function DeviceCaptureSync() {
     const sync = () => {
       if (session === null) {
         // Reading and deriving do not need an account: the archive spans every profile on the
-        // phone. The signed-in path below derives inside syncDeviceCaptures before uploading.
+        // phone. In local mode, also check the SMS inbox for messages that arrived while Relay
+        // was stopped. The signed-in path below derives inside syncDeviceCaptures before uploading.
+        const localMode = localCaptureTenantId !== undefined;
         runInBackground(
-          deriveArchivedCaptures().finally(() => notifyArchiveChanged("newer")),
-          "background.capture_derivation_failed",
-          {
-            code: "CAPTURE_DERIVATION_FAILED",
-            integration: "relay-device-ingress",
-            operation: "deriveArchivedCaptures",
-          },
+          (localMode
+            ? syncLocalDeviceCaptures(localCaptureTenantId)
+            : deriveArchivedCaptures()
+          ).finally(() => notifyArchiveChanged("newer")),
+          localMode
+            ? "background.local_device_capture_sync_failed"
+            : "background.capture_derivation_failed",
+          localMode
+            ? {
+                code: "LOCAL_DEVICE_CAPTURE_SYNC_FAILED",
+                integration: "relay-device-ingress",
+                operation: "syncLocalDeviceCaptures",
+              }
+            : {
+                code: "CAPTURE_DERIVATION_FAILED",
+                integration: "relay-device-ingress",
+                operation: "deriveArchivedCaptures",
+              },
         );
         return;
       }
@@ -313,7 +327,7 @@ function DeviceCaptureSync() {
       stopQuietSync?.();
       if (pending !== undefined) clearTimeout(pending);
     };
-  }, [client, session]);
+  }, [client, localCaptureTenantId, session]);
 
   return null;
 }

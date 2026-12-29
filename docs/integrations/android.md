@@ -318,7 +318,9 @@ shortening; the upload envelope keeps the earlier 32,768-character bound. The in
 only after the archive write and read-back succeed, so a full disk or failed save leaves the row to
 retry. The `SMS_RECEIVED` receiver never treats broadcast PDU content as a durable record; it
 schedules a short provider follow-up, which creates envelopes only after the message has a provider
-ID. Foreground and app-resume sync uses the same reader and identity path.
+ID. Foreground and app-resume sync uses the same reader and identity path. When the sync job captures at
+least one text, it emits the same capture event as the notification listener so a running app can
+show the text without leaving the screen.
 
 Every provider query and cursor iteration rechecks both permissions. A missing or revoked permission
 persistently pauses capture before returning, so restoring permission does not silently resume reads.
@@ -361,8 +363,9 @@ app without authentication. On Android, both internal variants use a stable synt
 this local path. The permission-free `development` variant can diagnose notifications; the `sideload`
 variant can diagnose notifications and SMS after the same disclosure, sender allowlist, and Android
 runtime consent required outside diagnostics. Release sideload builds still require authentication
-unless the local-only flag is on. Local mode never invokes capture sync or uploads without a real
-session. An unauthenticated local startup preserves its encrypted queue for diagnostics. A real
+unless the local-only flag is on. Local mode never uploads or registers a device without a real
+session, but on open and resume it still checks the SMS inbox for missed texts and derives local
+captures. An unauthenticated local startup preserves its encrypted queue for diagnostics. A real
 session, or any startup where local access is unavailable, deletes the synthetic key, queue, and
 source configuration before refreshing capabilities or starting authenticated sync. Authenticated controls therefore require a fresh disclosure and configuration.
 Native tenant preparation also clears a different previously configured tenant before local or
@@ -430,8 +433,10 @@ and tester owner in issue #10; never record credentials or source content.
 ### Local-Only Release Builds
 
 Set `EXPO_PUBLIC_RELAY_LOCAL_ONLY=enabled` to run the existing local mode in a release build: no
-account is required, notification and SMS capture use the stable synthetic local tenant, and capture
-sync and upload are disabled. The flag is off unless its value is exactly `enabled`; builds without
+account is required, notification and SMS capture use the stable synthetic local tenant, and upload
+is disabled. Opening the app lands on the Inbox instead of Today, and opening or resuming it checks
+the SMS inbox for messages that arrived while Relay was stopped. The flag is off unless its value is
+exactly `enabled`; builds without
 it behave as before. `app.config.ts` fails the build when the flag is on and either
 `EXPO_PUBLIC_SUPABASE_URL` or `EXPO_PUBLIC_API_URL` is set to a non-empty value, so a local-only APK
 carries no Supabase or Relay API address. Use the `sideload` variant to keep SMS permissions; the

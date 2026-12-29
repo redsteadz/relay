@@ -4,15 +4,16 @@ package com.redsteadz.relaydeviceingress
 internal const val CAPTURE_ENQUEUED_EVENT = "onCaptureEnqueued"
 
 /**
- * How the notification listener tells a running app that something arrived.
+ * How the notification listener and the SMS sync job tell a running app that something arrived.
  *
- * The listener is bound by the system and knows nothing about JavaScript; the module knows about
- * JavaScript and is never called when a notification posts. This is the one wire between them, and
- * it carries no capture content -- only that there is something new to sync, because everything
- * about the capture itself is already in the encrypted queue the sync pass reads.
+ * Those native components are bound by the system and know nothing about JavaScript; the module
+ * knows about JavaScript and is never called when a notification posts or an SMS arrives. This is
+ * the one wire between them, and it carries no capture content -- only that there is something new
+ * to sync, because everything about the capture itself is already in the encrypted queue the sync
+ * pass reads.
  *
- * `listening` is set from `OnStartObserving`/`OnStopObserving`, so a notification that arrives with
- * no subscriber costs a boolean read rather than a dispatch into a runtime that would drop it.
+ * `listening` is set from `OnStartObserving`/`OnStopObserving`, so a capture that arrives with no
+ * subscriber costs a boolean read rather than a dispatch into a runtime that would drop it.
  */
 internal object CaptureEventBridge {
   @Volatile var listening: Boolean = false

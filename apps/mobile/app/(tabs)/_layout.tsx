@@ -1,8 +1,10 @@
-import { Tabs } from "expo-router";
+import { Tabs, usePathname, useRouter } from "expo-router";
+import { useEffect, useRef } from "react";
 import { StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { RelayIcon, type RelayIconName } from "@/components/ui";
+import { localOnlyBuildEnabled, localOnlyOpensOnInbox } from "@/lib/development-access";
 import { useRelayTheme } from "@/theme";
 
 /**
@@ -26,8 +28,18 @@ const symbols: Record<string, RelayIconName> = {
 
 export default function TabsLayout() {
   const theme = useRelayTheme();
+  const router = useRouter();
+  const pathname = usePathname();
+  const launchChecked = useRef(false);
   const { colors, radii, sizes, spacing, typography } = theme.relay;
   const insets = useSafeAreaInsets();
+
+  useEffect(() => {
+    if (launchChecked.current) return;
+    launchChecked.current = true;
+    if (localOnlyOpensOnInbox(localOnlyBuildEnabled(), pathname)) router.replace("/inbox");
+  }, [pathname, router]);
+
   return (
     <Tabs
       screenOptions={({ route }) => ({

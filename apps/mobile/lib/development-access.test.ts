@@ -6,6 +6,7 @@ import {
   localDevelopmentAccessEnabled,
   localDiagnosticsDisabled,
   localOnlyBuildEnabled,
+  localOnlyOpensOnInbox,
   notificationCaptureMode,
   notificationCaptureTenantId,
 } from "./development-access";
@@ -157,6 +158,12 @@ describe("local-only release builds", () => {
     expect(localAccess).toBe(false);
     expect(canEnterApp(false, localAccess)).toBe(false);
     expect(notificationCaptureTenantId(undefined, localAccess, "android")).toBeUndefined();
+  });
+
+  it("opens on Inbox instead of Today only in local-only builds", () => {
+    expect(localOnlyOpensOnInbox(true, "/")).toBe(true);
+    expect(localOnlyOpensOnInbox(true, "/inbox")).toBe(false);
+    expect(localOnlyOpensOnInbox(false, "/")).toBe(false);
   });
 
   it("reads only the exact enabled build value", () => {
