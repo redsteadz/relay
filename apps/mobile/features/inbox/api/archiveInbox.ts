@@ -1,5 +1,6 @@
 import { AppError } from "@relay/observability";
 
+import { notifyArchiveChanged } from "@/lib/archive-change-signal";
 import {
   demoArchiveInboxPage,
   demoArchiveItem,
@@ -120,6 +121,16 @@ export type ArchiveInboxItem = {
   threadKey: string | null;
   searchText: string;
   derived: InboxItem | null;
+  /** Copies represented by this row in the current list and filter; 1 for a single message. */
+  repeatCount?: number;
+  /** Matching copies recorded Quiet. Quiet shows only when every matching copy is quiet. */
+  repeatQuietCount?: number;
+  /** Matching copies that need the person. Needs you shows with this count when any copy does. */
+  repeatNeedsYouCount?: number;
+  /** Distinct real authors across a repeated group, newest first, for group-chat rows. */
+  repeatAuthors?: readonly string[];
+  /** Opaque grouping key of the archive row, so refreshes can find the same group after a new copy. */
+  repeatKey?: string;
 };
 
 export type ArchiveInboxPage = {
@@ -267,7 +278,7 @@ async function readStorageStatus(): Promise<DeviceStorageStatus> {
 
 async function readMetadata(
   database: LocalStore,
-  archiveItems: readonly ArchiveReadItem[],
+  archiveItems: readonly { id: string; profileId: string }[],
 ): Promise<Map<string, DerivedMeta>> {
   const result = new Map<string, DerivedMeta>();
   if (archiveItems.length === 0) return result;
@@ -541,6 +552,10 @@ function itemFromArchive(
     threadKey: derived?.threadKey ?? inboxThreadKey(source) ?? null,
     searchText,
     derived,
+    repeatCount: 1,
+    repeatQuietCount: item.quiet ? 1 : 0,
+    repeatNeedsYouCount: needsYou ? 1 : 0,
+    ...(item.repeatKey === undefined ? {} : { repeatKey: item.repeatKey }),
   };
 }
 
@@ -564,100 +579,6 @@ function hasJsSideFilter(filter: ArchiveInboxFilter | undefined): boolean {
     filter.categoryId !== undefined ||
     filter.reason !== undefined ||
     filter.query !== undefined
-  );
-}
-
-type LocalFilterHint = {
-  applicationId: string | null;
-  categoryId: string | null;
-};
-
-type LocalFilterHintRow = {
-  tenant_id: string;
-  id: string;
-  profile_id: string | null;
-  archive_id: string | null;
-  application_id: string | null;
-  resolved_category_id: string | null;
-};
-
-/**
- * Local derived facts for the archive rows in one metadata page, so app and category filters can
- * decide without decrypting. A row with no `source_items` row is an unprocessed capture and gets no
- * hint; the caller keeps it as a candidate rather than dropping it.
- */
-async function readFilterHints(
-  database: LocalStore,
-  archiveItems: readonly ArchiveInboxMetadataItem[],
-): Promise<Map<string, LocalFilterHint>> {
-  const result = new Map<string, LocalFilterHint>();
-  if (archiveItems.length === 0) return result;
-  const ids = [...new Set(archiveItems.map((item) => item.id))];
-  const rows = await database.getAllAsync<LocalFilterHintRow>(
-    `SELECT si.tenant_id, si.id, si.profile_id, si.archive_id, si.application_id,
-            cat.id AS resolved_category_id
-       FROM source_items si
-       LEFT JOIN classifications c
-         ON c.tenant_id = si.tenant_id
-        AND c.source_item_id = si.id
-        AND c.superseded_at IS NULL
-       LEFT JOIN categories cat
-         ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id
-      WHERE si.archive_id IN (${placeholders(ids.length)})
-         OR si.id IN (${placeholders(ids.length)})`,
-    [...ids, ...ids],
-  );
-  for (const row of rows) {
-    const profileId = row.profile_id ?? row.tenant_id;
-    const archiveId = row.archive_id ?? row.id;
-    const hint: LocalFilterHint = {
-      applicationId: row.application_id,
-      categoryId: row.resolved_category_id ?? null,
-    };
-    result.set(compositeKey(profileId, archiveId), hint);
-    if (archiveId !== row.id) result.set(compositeKey(profileId, row.id), hint);
-  }
-  return result;
-}
-
-/**
- * The cheap half of an app or category filter, decided from local metadata before decrypting.
- *
- * A processed row whose recorded app is known can be excluded or accepted without reading its
- * envelope. A row with no local record, or one whose recorded app is empty, stays a candidate so a
- * capture not yet derived is never dropped. Category is only known from local classification, so an
- * unprocessed row counts as unfiled rather than belonging to a named category.
- */
-function passesLocalPrefilter(
-  row: ArchiveInboxMetadataItem,
-  hint: LocalFilterHint | undefined,
-  filter: ArchiveInboxFilter | undefined,
-): boolean {
-  if (filter === undefined) return true;
-  if (filter.sourceKind !== undefined && row.sourceKind !== filter.sourceKind) return false;
-  if (filter.applicationId !== undefined) {
-    const recorded = hint?.applicationId ?? null;
-    if (recorded !== null && recorded.length > 0 && recorded !== filter.applicationId) {
-      return false;
-    }
-  }
-  if (filter.categoryId !== undefined) {
-    const categoryId = hint?.categoryId ?? null;
-    if (filter.categoryId === UNFILED_CATEGORY_KEY) {
-      if (categoryId !== null) return false;
-    } else if (categoryId !== filter.categoryId) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function usesLocalMetadataScan(filter: ArchiveInboxFilter | undefined): boolean {
-  if (filter === undefined) return false;
-  return (
-    filter.applicationId !== undefined ||
-    filter.categoryId !== undefined ||
-    filter.sourceKind !== undefined
   );
 }
 
@@ -685,11 +606,15 @@ function matchesQuery(
   if (filter.reason !== undefined && item.reason !== filter.reason) return false;
   if (filter.fromCapturedAt !== undefined && item.capturedAt < filter.fromCapturedAt) return false;
   if (filter.toCapturedAt !== undefined && item.capturedAt >= filter.toCapturedAt) return false;
-  if (filter.query !== undefined) {
-    const terms = filter.query.toLowerCase().split(/\s+/u).filter(Boolean);
-    if (!terms.every((term) => item.searchText.includes(term))) return false;
+  if (filter.query !== undefined && !queryMatchesSearchText(item.searchText, filter.query)) {
+    return false;
   }
   return true;
+}
+
+function queryMatchesSearchText(searchText: string, query: string): boolean {
+  const terms = query.toLowerCase().split(/\s+/u).filter(Boolean);
+  return terms.every((term) => searchText.includes(term));
 }
 
 const placeholderSyncs = new WeakMap<LocalStore, Promise<void>>();
@@ -771,13 +696,393 @@ function emptyPage(storage: DeviceStorageStatus): ArchiveInboxPage {
   return { items: [], nextCursor: null, hasMore: false, storage };
 }
 
+type LocalDayBounds = { start: number; end: number; key: string };
+
+/** Local calendar day bounds in the phone's time zone, so grouping splits at local midnight. */
+function localDayBounds(capturedAt: number): LocalDayBounds {
+  const value = new Date(capturedAt);
+  const year = value.getFullYear();
+  const month = value.getMonth();
+  const date = value.getDate();
+  const start = new Date(year, month, date).getTime();
+  const end = new Date(year, month, date + 1).getTime();
+  return { start, end, key: `${String(year)}-${String(month + 1)}-${String(date)}` };
+}
+
+function metadataFromReadItem(item: ArchiveReadItem): ArchiveInboxMetadataItem {
+  return {
+    id: item.id,
+    profileId: item.profileId,
+    sourceKind: item.sourceKind,
+    capturedAt: item.capturedAt,
+    status: item.status,
+    quiet: item.quiet,
+    ...(item.repeatKey === undefined ? {} : { repeatKey: item.repeatKey }),
+  };
+}
+
+function isCompleteGroupRow(row: { status: string; repeatKey?: string | undefined }): boolean {
+  return row.status === "complete" && row.repeatKey !== undefined && row.repeatKey.length > 0;
+}
+
+function compareMetadataDesc(
+  left: { capturedAt: number; profileId: string; id: string },
+  right: { capturedAt: number; profileId: string; id: string },
+): number {
+  if (left.capturedAt !== right.capturedAt) return right.capturedAt - left.capturedAt;
+  if (left.profileId !== right.profileId) return left.profileId < right.profileId ? 1 : -1;
+  if (left.id !== right.id) return left.id < right.id ? 1 : -1;
+  return 0;
+}
+
+/** The same reason rules `inboxItemForEvent` applies, without decrypting the copies. */
+function derivedReason(meta: DerivedMeta): ArchiveReason | null {
+  const event = meta.event;
+  if (event === undefined) return null;
+  const hasUncertainty =
+    event.date_ambiguity !== null || meta.facts.some((fact) => fact.certainty !== "certain");
+  if (hasUncertainty) return "unsure";
+  if (event.starts_at !== null || event.due_at !== null) return "has-date";
+  return null;
+}
+
+function passesLocalPrefilterMeta(
+  meta: DerivedMeta,
+  filter: ArchiveInboxFilter | undefined,
+): boolean {
+  if (filter === undefined) return true;
+  if (filter.applicationId !== undefined) {
+    const recorded = meta.source?.application_id ?? null;
+    if (recorded !== null && recorded.length > 0 && recorded !== filter.applicationId) {
+      return false;
+    }
+  }
+  if (filter.categoryId !== undefined) {
+    const categoryId = meta.category?.id ?? null;
+    if (filter.categoryId === UNFILED_CATEGORY_KEY) {
+      if (categoryId !== null) return false;
+    } else if (categoryId !== filter.categoryId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** One copy passes the current list, visibility and per-copy filter rules using local metadata. */
+function copyMatchesFilter(
+  copy: ArchiveInboxMetadataItem,
+  meta: DerivedMeta,
+  filter: ArchiveInboxFilter | undefined,
+  list: ArchiveInboxList,
+  wantHidden: boolean,
+): boolean {
+  if (meta.hidden !== wantHidden) return false;
+  const reason = derivedReason(meta);
+  const needsYou = reason !== null;
+  if (list === "needs-you" && !needsYou) return false;
+  if (list === "quiet" && !copy.quiet) return false;
+  if (filter === undefined) return true;
+  if (filter.sourceKind !== undefined && copy.sourceKind !== filter.sourceKind) return false;
+  if (filter.applicationId !== undefined) {
+    const recorded = meta.source?.application_id ?? null;
+    if (recorded !== null && recorded.length > 0 && recorded !== filter.applicationId) {
+      return false;
+    }
+  }
+  if (filter.categoryId !== undefined) {
+    const categoryId = meta.category?.id ?? null;
+    if (filter.categoryId === UNFILED_CATEGORY_KEY) {
+      if (categoryId !== null) return false;
+    } else if (categoryId !== filter.categoryId) {
+      return false;
+    }
+  }
+  if (filter.reason !== undefined && reason !== filter.reason) return false;
+  if (filter.fromCapturedAt !== undefined && copy.capturedAt < filter.fromCapturedAt) return false;
+  if (filter.toCapturedAt !== undefined && copy.capturedAt >= filter.toCapturedAt) return false;
+  return true;
+}
+
+type GroupEval = {
+  descKey: string;
+  copies: ArchiveInboxMetadataItem[];
+  matching: ArchiveInboxMetadataItem[];
+  head: ArchiveInboxMetadataItem;
+  quietCount: number;
+  needsYouCount: number;
+  reason: ArchiveReason | null;
+  itemResolved: boolean;
+  itemMatches: boolean;
+  groupedItem?: ArchiveInboxItem;
+};
+
+type GroupReader = {
+  prefetch: (rows: readonly ArchiveInboxMetadataItem[]) => Promise<void>;
+  descKeyFor: (row: ArchiveInboxMetadataItem) => string | null;
+  isFailed: (descKey: string) => boolean;
+  localMeta: (row: ArchiveInboxMetadataItem) => DerivedMeta;
+  evaluateGroup: (row: ArchiveInboxMetadataItem) => GroupEval | null;
+  rememberRaw: (rows: readonly ArchiveReadItem[]) => void;
+  resolveGroup: (groupEval: GroupEval, item: ArchiveInboxItem) => Promise<ArchiveInboxItem | null>;
+  passesHeadItemChecks: (item: ArchiveInboxItem) => boolean;
+};
+
+function createGroupReader(
+  database: LocalStore,
+  query: ArchiveInboxQuery,
+  list: ArchiveInboxList,
+): GroupReader {
+  const filter = query.filter;
+  const wantHidden = (query.visibility ?? "visible") === "hidden";
+  const copiesByDesc = new Map<string, ArchiveInboxMetadataItem[]>();
+  const failed = new Set<string>();
+  const evalCache = new Map<string, GroupEval | null>();
+  const localMetaCache = new Map<string, DerivedMeta>();
+  const rawCache = new Map<string, ArchiveReadItem>();
+
+  const descKeyFor = (row: ArchiveInboxMetadataItem): string | null => {
+    if (!isCompleteGroupRow(row)) return null;
+    const day = localDayBounds(row.capturedAt);
+    return `${row.repeatKey ?? ""}\u0000${String(day.start)}`;
+  };
+
+  const rememberRaw = (rows: readonly ArchiveReadItem[]) => {
+    for (const row of rows) rawCache.set(compositeKey(row.profileId, row.id), row);
+  };
+
+  const loadLocalMeta = async (rows: readonly ArchiveInboxMetadataItem[]): Promise<void> => {
+    const missing = new Map<string, ArchiveInboxMetadataItem>();
+    for (const row of rows) {
+      const key = compositeKey(row.profileId, row.id);
+      if (!localMetaCache.has(key) && !missing.has(key)) missing.set(key, row);
+    }
+    if (missing.size === 0) return;
+    const metadata = await readMetadata(database, [...missing.values()]);
+    for (const [key, row] of missing) {
+      localMetaCache.set(
+        key,
+        metadata.get(compositeKey(row.profileId, row.id)) ?? { facts: [], hidden: false },
+      );
+    }
+  };
+
+  const localMeta = (row: ArchiveInboxMetadataItem): DerivedMeta =>
+    localMetaCache.get(compositeKey(row.profileId, row.id)) ?? { facts: [], hidden: false };
+
+  const prefetch = async (rows: readonly ArchiveInboxMetadataItem[]): Promise<void> => {
+    const needed = new Map<string, { repeatKey: string; dayStart: number; dayEnd: number }>();
+    for (const row of rows) {
+      if (!isCompleteGroupRow(row)) continue;
+      const descKey = descKeyFor(row);
+      if (descKey === null || copiesByDesc.has(descKey) || failed.has(descKey)) continue;
+      const day = localDayBounds(row.capturedAt);
+      needed.set(descKey, {
+        repeatKey: row.repeatKey ?? "",
+        dayStart: day.start,
+        dayEnd: day.end,
+      });
+    }
+    const metaRows: ArchiveInboxMetadataItem[] = [...rows];
+    if (needed.size > 0) {
+      const keys = [...new Set([...needed.values()].map((spec) => spec.repeatKey))];
+      const from = Math.min(...[...needed.values()].map((spec) => spec.dayStart));
+      const to = Math.max(...[...needed.values()].map((spec) => spec.dayEnd));
+      try {
+        const result = await RelayDeviceIngress.getArchiveInboxGroupMetadata(keys, from, to);
+        const byDesc = new Map<string, ArchiveInboxMetadataItem[]>();
+        for (const item of result.items) {
+          if (item.repeatKey === undefined || item.repeatKey.length === 0) continue;
+          const day = localDayBounds(item.capturedAt);
+          const descKey = `${item.repeatKey}\u0000${String(day.start)}`;
+          const existing = byDesc.get(descKey);
+          if (existing === undefined) byDesc.set(descKey, [item]);
+          else existing.push(item);
+        }
+        for (const descKey of needed.keys()) {
+          const copies = byDesc.get(descKey);
+          if (copies === undefined || copies.length === 0) {
+            failed.add(descKey);
+            continue;
+          }
+          copiesByDesc.set(descKey, copies);
+          metaRows.push(...copies);
+        }
+      } catch (error: unknown) {
+        for (const descKey of needed.keys()) failed.add(descKey);
+        logMobileError("database.archive_group_metadata_failed", error, {
+          code: "ARCHIVE_GROUP_METADATA_FAILED",
+          integration: "relay-device-ingress",
+          operation: "getArchiveInboxGroupMetadata",
+        });
+      }
+    }
+    await loadLocalMeta(metaRows);
+  };
+
+  const evaluateGroup = (row: ArchiveInboxMetadataItem): GroupEval | null => {
+    const descKey = descKeyFor(row);
+    if (descKey === null || failed.has(descKey)) return null;
+    if (evalCache.has(descKey)) return evalCache.get(descKey) ?? null;
+    const copies = (copiesByDesc.get(descKey) ?? [row])
+      .filter((copy) => copy.status === "complete")
+      .sort(compareMetadataDesc);
+    if (copies.length === 0) {
+      evalCache.set(descKey, null);
+      return null;
+    }
+    const matching: ArchiveInboxMetadataItem[] = [];
+    let quietCount = 0;
+    let needsYouCount = 0;
+    let reason: ArchiveReason | null = null;
+    for (const copy of copies) {
+      const meta = localMeta(copy);
+      if (!copyMatchesFilter(copy, meta, filter, list, wantHidden)) continue;
+      matching.push(copy);
+      if (copy.quiet) quietCount += 1;
+      const copyReason = derivedReason(meta);
+      if (copyReason !== null) {
+        needsYouCount += 1;
+        if (reason === null) reason = copyReason;
+      }
+    }
+    if (matching.length === 0) {
+      evalCache.set(descKey, null);
+      return null;
+    }
+    const head = matching[0];
+    if (head === undefined) {
+      evalCache.set(descKey, null);
+      return null;
+    }
+    const value: GroupEval = {
+      descKey,
+      copies,
+      matching,
+      head,
+      quietCount,
+      needsYouCount,
+      reason,
+      itemResolved: false,
+      itemMatches: false,
+    };
+    evalCache.set(descKey, value);
+    return value;
+  };
+
+  const passesHeadItemChecks = (item: ArchiveInboxItem): boolean => {
+    if (filter === undefined) return true;
+    if (filter.applicationId !== undefined && item.applicationId !== filter.applicationId) {
+      return false;
+    }
+    if (filter.query !== undefined && !queryMatchesSearchText(item.searchText, filter.query)) {
+      return false;
+    }
+    return true;
+  };
+
+  const resolveGroup = async (
+    evalValue: GroupEval,
+    item: ArchiveInboxItem,
+  ): Promise<ArchiveInboxItem | null> => {
+    if (evalValue.itemResolved) {
+      return evalValue.itemMatches ? (evalValue.groupedItem ?? null) : null;
+    }
+    evalValue.itemResolved = true;
+    if (!passesHeadItemChecks(item)) {
+      evalValue.itemMatches = false;
+      return null;
+    }
+    const count = evalValue.matching.length;
+    let authors: string[] | undefined;
+    if (count > 1) {
+      const names: string[] = [];
+      const addAuthor = (name: string | undefined) => {
+        const value = name?.trim();
+        if (value === undefined || value.length === 0 || value.toLowerCase() === "you") return;
+        if (!names.includes(value)) names.push(value);
+      };
+      addAuthor(item.sender);
+      if (item.conversationTitle !== undefined || item.sender === undefined) {
+        const missing = evalValue.matching.filter(
+          (copy) => !rawCache.has(compositeKey(copy.profileId, copy.id)),
+        );
+        if (missing.length > 0) {
+          try {
+            for (let index = 0; index < missing.length; index += ARCHIVE_SCAN_BATCH) {
+              const batch = missing.slice(index, index + ARCHIVE_SCAN_BATCH);
+              const rows = await RelayDeviceIngress.getArchiveItems(
+                batch.map((copy) => ({ id: copy.id, profileId: copy.profileId })),
+              );
+              rememberRaw(rows);
+            }
+          } catch (error: unknown) {
+            logMobileError("database.archive_repeat_authors_failed", error, {
+              code: "ARCHIVE_REPEAT_AUTHORS_FAILED",
+              integration: "relay-device-ingress",
+              operation: "getArchiveItems",
+            });
+          }
+        }
+        for (const copy of evalValue.matching) {
+          addAuthor(rawCache.get(compositeKey(copy.profileId, copy.id))?.sender);
+        }
+      }
+      authors = names;
+    }
+    const quiet = evalValue.quietCount === count;
+    const needsYou = evalValue.needsYouCount > 0;
+    const grouped: ArchiveInboxItem = {
+      ...item,
+      repeatCount: count,
+      repeatQuietCount: evalValue.quietCount,
+      repeatNeedsYouCount: evalValue.needsYouCount,
+      ...(authors === undefined || authors.length === 0 ? {} : { repeatAuthors: authors }),
+      quiet,
+      needsYou,
+      reason: evalValue.reason,
+    };
+    evalValue.groupedItem = grouped;
+    evalValue.itemMatches = true;
+    return grouped;
+  };
+
+  return {
+    prefetch,
+    descKeyFor,
+    isFailed: (descKey: string) => failed.has(descKey),
+    localMeta,
+    evaluateGroup,
+    rememberRaw,
+    resolveGroup,
+    passesHeadItemChecks,
+  };
+}
+
+const DECRYPT_CHUNK = 50;
+
+type PageOutcome = {
+  checked: number;
+  reachedLimit: boolean;
+  limitHead?: ArchiveInboxMetadataItem;
+  stopHasMore?: boolean;
+  capReached: boolean;
+  capRow?: ArchiveInboxMetadataItem;
+  capHasMore?: boolean;
+};
+
 /**
  * Reads one page of the archive inbox, newest first, across every account on the phone.
  *
- * Filtering scans forward from the cursor through the archive until a full page matches, the
- * message cap is reached, or the archive ends, so a filter never only applies to rows already
- * loaded by the screen. A page can be empty while `hasMore` is true when the scanned rows did not
- * match; pass `nextCursor` back to continue. Date bounds narrow the archive scan itself.
+ * Identical complete rows sharing the stored repeat key within one local calendar day are presented
+ * as one row with an exact count. Counts are computed per list and filter: All counts every copy,
+ * Quiet counts only quiet copies and Needs you counts only copies that need the reader. Quiet shows
+ * only when every represented copy is quiet; Needs you shows when any copy needs the reader.
+ *
+ * Grouping is presentation only. Every copy stays a separate archive row and is counted across raw
+ * page boundaries from native metadata without decrypting every copy. The representative is the
+ * newest matching copy; a cursor points after that copy so older copies of a returned group are
+ * skipped on later pages instead of appearing again. Unkeyed, incomplete, unreadable, too-large and
+ * derived-only rows stay single rows and are never dropped.
  */
 export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<ArchiveInboxPage> {
   const storage = await readStorageStatus();
@@ -808,78 +1113,174 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
       ...(filter?.fromCapturedAt === undefined ? {} : { fromCapturedAt: filter.fromCapturedAt }),
       ...(filter?.toCapturedAt === undefined ? {} : { toCapturedAt: filter.toCapturedAt }),
     };
-
     const quietOnly = list === "quiet";
-    const scansWholeArchive = list === "needs-you" || hasJsSideFilter(filter);
-    const metadataScan = usesLocalMetadataScan(filter);
+    const useMetadataPath = list === "needs-you" || hasJsSideFilter(filter);
+    const reader = createGroupReader(database, query, list);
+
+    const processPage = async (
+      rows: readonly ArchiveInboxMetadataItem[],
+      predecoded: ReadonlyMap<string, ArchiveReadItem> | undefined,
+      remainingScan: number,
+      pageHasMore: boolean,
+    ): Promise<PageOutcome> => {
+      const plans: Array<
+        | { row: ArchiveInboxMetadataItem; kind: "skip" }
+        | { row: ArchiveInboxMetadataItem; kind: "single" }
+        | { row: ArchiveInboxMetadataItem; kind: "group"; groupEval: GroupEval }
+      > = [];
+      for (const row of rows) {
+        const descKey = reader.descKeyFor(row);
+        if (descKey !== null && !reader.isFailed(descKey)) {
+          const groupEval = reader.evaluateGroup(row);
+          if (groupEval === null) {
+            plans.push({ row, kind: "skip" });
+            continue;
+          }
+          const headKey = compositeKey(groupEval.head.profileId, groupEval.head.id);
+          if (headKey !== compositeKey(row.profileId, row.id)) {
+            plans.push({ row, kind: "skip" });
+            continue;
+          }
+          plans.push({ row, kind: "group", groupEval });
+          continue;
+        }
+        if (!passesLocalPrefilterMeta(reader.localMeta(row), filter)) {
+          plans.push({ row, kind: "skip" });
+          continue;
+        }
+        plans.push({ row, kind: "single" });
+      }
+
+      let processed = 0;
+      for (
+        let start = 0;
+        start < plans.length && processed < remainingScan;
+        start += DECRYPT_CHUNK
+      ) {
+        const end = Math.min(
+          plans.length,
+          start + DECRYPT_CHUNK,
+          start + Math.max(0, remainingScan - processed),
+        );
+        const batch = plans.slice(start, end);
+        const rawByKey = new Map<string, ArchiveReadItem>();
+        const needDecrypt: ArchiveInboxMetadataItem[] = [];
+        for (const plan of batch) {
+          if (plan.kind === "skip") continue;
+          const key = compositeKey(plan.row.profileId, plan.row.id);
+          const pre = predecoded?.get(key);
+          if (pre !== undefined) rawByKey.set(key, pre);
+          else needDecrypt.push(plan.row);
+        }
+        if (needDecrypt.length > 0) {
+          const decoded = await RelayDeviceIngress.getArchiveItems(
+            needDecrypt.map((row) => ({ id: row.id, profileId: row.profileId })),
+          );
+          for (const raw of decoded) {
+            rawByKey.set(compositeKey(raw.profileId, raw.id), raw);
+          }
+        }
+        reader.rememberRaw([...rawByKey.values()]);
+        const enriched =
+          rawByKey.size === 0
+            ? []
+            : await enrichArchiveItems(database, [...rawByKey.values()], now);
+        const enrichedByKey = new Map(
+          enriched.map((item) => [compositeKey(item.profileId, item.id), item]),
+        );
+
+        for (let index = 0; index < batch.length; index += 1) {
+          const plan = batch[index];
+          if (plan === undefined) continue;
+          processed += 1;
+          const planIndex = start + index;
+          if (plan.kind === "single") {
+            const item = enrichedByKey.get(compositeKey(plan.row.profileId, plan.row.id));
+            if (item !== undefined && matchesQuery(item, query, list)) {
+              items.push(item);
+              if (items.length >= limit) {
+                return {
+                  checked: processed,
+                  reachedLimit: true,
+                  limitHead: plan.row,
+                  stopHasMore: planIndex < plans.length - 1 || pageHasMore,
+                  capReached: false,
+                };
+              }
+            }
+          } else if (plan.kind === "group") {
+            const item = enrichedByKey.get(compositeKey(plan.row.profileId, plan.row.id));
+            if (item !== undefined) {
+              const grouped = await reader.resolveGroup(plan.groupEval, item);
+              if (grouped !== null) {
+                items.push(grouped);
+                if (items.length >= limit) {
+                  return {
+                    checked: processed,
+                    reachedLimit: true,
+                    limitHead: plan.row,
+                    stopHasMore: planIndex < plans.length - 1 || pageHasMore,
+                    capReached: false,
+                  };
+                }
+              }
+            }
+          }
+          if (processed >= remainingScan) {
+            const moreInPage = planIndex < plans.length - 1;
+            const hasMoreAfter = moreInPage || pageHasMore;
+            return {
+              checked: processed,
+              reachedLimit: false,
+              capReached: true,
+              capRow: plan.row,
+              capHasMore: hasMoreAfter,
+            };
+          }
+        }
+      }
+      return { checked: processed, reachedLimit: false, capReached: false };
+    };
 
     while (!done) {
       const remaining = ARCHIVE_INBOX_SCAN_LIMIT - checked;
       if (remaining <= 0) {
-        // This should only be reachable if a previous page ended exactly at the cap with more rows.
         nextCursor = scanCursor;
         hasMore = scanCursor !== null;
         break;
       }
-      if (metadataScan) {
-        // App and category filters narrow from relay-local.db first, then only matching or
-        // unprocessed rows are decrypted through getArchiveItems.
-        const page = await RelayDeviceIngress.getArchiveInboxMetadataPage(
-          scanCursor,
-          Math.min(ARCHIVE_SCAN_BATCH, remaining),
-          {
-            ...dateBounds,
-            quietOnly,
-            ...(filter?.sourceKind === undefined ? {} : { sourceKind: filter.sourceKind }),
-          },
-        );
+      if (useMetadataPath) {
+        const pageLimit = Math.min(ARCHIVE_SCAN_BATCH, remaining);
+        const page = await RelayDeviceIngress.getArchiveInboxMetadataPage(scanCursor, pageLimit, {
+          ...dateBounds,
+          quietOnly,
+          ...(filter?.sourceKind === undefined ? {} : { sourceKind: filter.sourceKind }),
+        });
         if (page.items.length === 0) {
           nextCursor = null;
           hasMore = false;
           break;
         }
-        const hints = await readFilterHints(database, page.items);
-        const candidates = page.items.filter((row) =>
-          passesLocalPrefilter(row, hints.get(compositeKey(row.profileId, row.id)), filter),
-        );
-        const decoded =
-          candidates.length === 0
-            ? []
-            : await RelayDeviceIngress.getArchiveItems(
-                candidates.map((row) => ({ id: row.id, profileId: row.profileId })),
-              );
-        const enriched = await enrichArchiveItems(database, decoded, now);
-        const itemByKey = new Map(
-          enriched.map((item) => [compositeKey(item.profileId, item.id), item]),
-        );
-        for (let index = 0; index < page.items.length; index += 1) {
-          const row = page.items[index];
-          if (row === undefined) continue;
-          checked += 1;
-          const item = itemByKey.get(compositeKey(row.profileId, row.id));
-          if (item !== undefined && matchesQuery(item, query, list)) {
-            items.push(item);
-            if (items.length >= limit) {
-              nextCursor = cursorAfter(item);
-              hasMore = index < page.items.length - 1 || page.hasMore;
-              done = true;
-              break;
-            }
-          }
-          if (checked >= ARCHIVE_INBOX_SCAN_LIMIT) {
-            const moreInPage = index < page.items.length - 1;
-            if (moreInPage || page.hasMore) {
-              nextCursor = cursorAfter(row);
-              hasMore = true;
-            } else {
-              nextCursor = null;
-              hasMore = false;
-            }
-            done = true;
-            break;
-          }
+        await reader.prefetch(page.items);
+        const outcome = await processPage(page.items, undefined, remaining, page.hasMore);
+        checked += outcome.checked;
+        if (outcome.reachedLimit && outcome.limitHead !== undefined) {
+          nextCursor = cursorAfter(outcome.limitHead);
+          hasMore = outcome.stopHasMore === true;
+          done = true;
+          break;
         }
-        if (done) break;
+        if (outcome.capReached && outcome.capRow !== undefined) {
+          if (outcome.capHasMore === true) {
+            nextCursor = cursorAfter(outcome.capRow);
+            hasMore = true;
+          } else {
+            nextCursor = null;
+            hasMore = false;
+          }
+          done = true;
+          break;
+        }
         const last = page.items.at(-1);
         if (last === undefined || !page.hasMore) {
           nextCursor = null;
@@ -894,9 +1295,7 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
         }
         continue;
       }
-      const pageLimit = scansWholeArchive
-        ? Math.min(Math.max(ARCHIVE_SCAN_BATCH, limit), remaining)
-        : Math.min(limit, remaining);
+      const pageLimit = Math.min(limit, remaining);
       const page = await RelayDeviceIngress.getArchivePage(
         scanCursor,
         pageLimit,
@@ -908,37 +1307,31 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
         hasMore = false;
         break;
       }
-      const enriched = await enrichArchiveItems(database, page.items, now);
-      for (let index = 0; index < enriched.length; index += 1) {
-        const raw = page.items[index];
-        const item = enriched[index];
-        if (raw === undefined || item === undefined) continue;
-        checked += 1;
-        if (matchesQuery(item, query, list)) {
-          items.push(item);
-          if (items.length >= limit) {
-            nextCursor = cursorAfter(item);
-            hasMore = index < enriched.length - 1 || page.hasMore;
-            done = true;
-            break;
-          }
-        }
-        if (checked >= ARCHIVE_INBOX_SCAN_LIMIT) {
-          const moreInPage = index < enriched.length - 1;
-          const moreAfterPage = page.hasMore;
-          if (moreInPage || moreAfterPage) {
-            nextCursor = cursorAfter(item);
-            hasMore = true;
-          } else {
-            nextCursor = null;
-            hasMore = false;
-          }
-          done = true;
-          break;
-        }
+      const metaRows = page.items.map(metadataFromReadItem);
+      const predecoded = new Map(
+        page.items.map((item) => [compositeKey(item.profileId, item.id), item]),
+      );
+      await reader.prefetch(metaRows);
+      const outcome = await processPage(metaRows, predecoded, remaining, page.hasMore);
+      checked += outcome.checked;
+      if (outcome.reachedLimit && outcome.limitHead !== undefined) {
+        nextCursor = cursorAfter(outcome.limitHead);
+        hasMore = outcome.stopHasMore === true;
+        done = true;
+        break;
       }
-      if (done) break;
-      const last = page.items.at(-1);
+      if (outcome.capReached && outcome.capRow !== undefined) {
+        if (outcome.capHasMore === true) {
+          nextCursor = cursorAfter(outcome.capRow);
+          hasMore = true;
+        } else {
+          nextCursor = null;
+          hasMore = false;
+        }
+        done = true;
+        break;
+      }
+      const last = metaRows.at(-1);
       if (last === undefined || !page.hasMore) {
         nextCursor = null;
         hasMore = false;
@@ -946,13 +1339,13 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
       }
       scanCursor = cursorAfter(last);
       if (checked >= ARCHIVE_INBOX_SCAN_LIMIT) {
-        // The page ended exactly on the scan cap; continue from the next row on the next call.
         nextCursor = scanCursor;
         hasMore = true;
         break;
       }
     }
 
+    scheduleRepeatKeyBackfill();
     return { items, nextCursor, hasMore, storage };
   } catch (error: unknown) {
     const normalized =
@@ -973,6 +1366,111 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
     });
     throw normalized;
   }
+}
+
+/**
+ * Lists the copies represented by one grouped row, newest first.
+ *
+ * Resolves the row's repeat key and local calendar day, then returns every copy matching the same
+ * list, visibility and filter rules as the inbox (including pagination-independent counts). Nothing
+ * is capped. A single or ungrouped row returns itself when it matches.
+ */
+export async function listArchiveInboxCopies(
+  profileId: string,
+  id: string,
+  query: ArchiveInboxQuery = {},
+): Promise<ArchiveInboxItem[]> {
+  if (profileId.length === 0 || id.length === 0) return [];
+  if (demoModeEnabled()) {
+    const item = demoArchiveItem(profileId, id);
+    return item === null ? [] : [item];
+  }
+  if (!localStoreSupported()) return [];
+  try {
+    const database = await openLocalStore();
+    await ensureDerivedOnlyArchivePlaceholders(database);
+    const now = new Date().toISOString();
+    const list = query.list ?? "all";
+    const row = await RelayDeviceIngress.getArchiveItem(profileId, id);
+    if (row === null) return [];
+    const reader = createGroupReader(database, { ...query, list }, list);
+    if (row.status !== "complete" || row.repeatKey === undefined || row.repeatKey.length === 0) {
+      const items = await enrichArchiveItems(database, [row], now);
+      const item = items[0];
+      return item !== undefined && matchesQuery(item, query, list) ? [item] : [];
+    }
+    const repMeta = metadataFromReadItem(row);
+    await reader.prefetch([repMeta]);
+    const groupEval = reader.evaluateGroup(repMeta);
+    if (groupEval === null) return [];
+    const matching = groupEval.matching;
+    const rawRows: ArchiveReadItem[] = [];
+    for (let index = 0; index < matching.length; index += ARCHIVE_SCAN_BATCH) {
+      const batch = matching.slice(index, index + ARCHIVE_SCAN_BATCH);
+      const rows = await RelayDeviceIngress.getArchiveItems(
+        batch.map((copy) => ({ id: copy.id, profileId: copy.profileId })),
+      );
+      rawRows.push(...rows);
+    }
+    reader.rememberRaw(rawRows);
+    const rawByKey = new Map(rawRows.map((item) => [compositeKey(item.profileId, item.id), item]));
+    const orderedRaw: ArchiveReadItem[] = [];
+    for (const copy of matching) {
+      const raw = rawByKey.get(compositeKey(copy.profileId, copy.id));
+      if (raw !== undefined) orderedRaw.push(raw);
+    }
+    const enriched = await enrichArchiveItems(database, orderedRaw, now);
+    const headKey = compositeKey(groupEval.head.profileId, groupEval.head.id);
+    const headItem = enriched.find((item) => compositeKey(item.profileId, item.id) === headKey);
+    if (headItem === undefined || !reader.passesHeadItemChecks(headItem)) return [];
+    return enriched;
+  } catch (error: unknown) {
+    throw archiveReadError(
+      error,
+      "Archive inbox copies read failed",
+      "ARCHIVE_INBOX_COPIES_READ_FAILED",
+      "listArchiveInboxCopies",
+      "database.archive_inbox_copies_read_failed",
+    );
+  }
+}
+
+let repeatKeyBackfill: Promise<void> | undefined;
+
+/**
+ * Fills repeat_key on legacy complete rows in idle background batches.
+ *
+ * Called after an inbox read returns; it touches only repeat_key and never throws into the caller.
+ * Unkeyed rows remain single rows and are never hidden while this runs.
+ */
+export function scheduleRepeatKeyBackfill(): void {
+  if (repeatKeyBackfill !== undefined) return;
+  if (demoModeEnabled() || !localStoreSupported()) return;
+  if (typeof RelayDeviceIngress.backfillRepeatKeys !== "function") return;
+  repeatKeyBackfill = (async () => {
+    let updated = 0;
+    try {
+      let cursor: ArchiveCursor | null = null;
+      let pages = 0;
+      while (pages < 100_000) {
+        const page = await RelayDeviceIngress.backfillRepeatKeys(cursor, 50);
+        updated += page.updated;
+        pages += 1;
+        if (!page.hasMore || page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+      if (updated > 0) notifyArchiveChanged("all");
+    } catch (error: unknown) {
+      if (updated > 0) notifyArchiveChanged("all");
+      logMobileError("database.repeat_key_backfill_failed", error, {
+        code: "REPEAT_KEY_BACKFILL_FAILED",
+        integration: "relay-device-ingress",
+        operation: "backfillRepeatKeys",
+      });
+    } finally {
+      repeatKeyBackfill = undefined;
+    }
+  })();
 }
 
 function archiveReadError(

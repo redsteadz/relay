@@ -586,6 +586,33 @@ class RelayDeviceIngressModule : Module() {
       )
     }
 
+    /**
+     * Metadata for every archived copy sharing repeat keys in a captured-at window.
+     *
+     * Runs outside `NotificationCaptureStateLock`; no blob is read or decrypted. The caller splits
+     * by local calendar day and applies list and filter rules per copy.
+     */
+    AsyncFunction("getArchiveInboxGroupMetadata") {
+      repeatKeys: List<String>, fromCapturedAt: Double, toCapturedAt: Double ->
+      queue.archiveInboxGroupMetadata(repeatKeys, fromCapturedAt.toLong(), toCapturedAt.toLong())
+    }
+
+    /**
+     * Fills repeat_key on legacy complete rows in keyset batches without touching any other column.
+     *
+     * Runs outside `NotificationCaptureStateLock`; a row that cannot be decrypted or parsed is
+     * skipped and the cursor advances so a bad legacy row never blocks the pass.
+     */
+    AsyncFunction("backfillRepeatKeys") {
+      beforeCapturedAt: Double?, beforeProfileId: String?, beforeId: String?, limit: Int ->
+      queue.backfillRepeatKeys(
+        beforeCapturedAt?.toLong(),
+        beforeProfileId,
+        beforeId,
+        limit
+      )
+    }
+
     /** Count of listable archive rows across every profile, for exact unfiled totals. */
     AsyncFunction("getArchiveVisibleCount") {
       fromCapturedAt: Double?, toCapturedAt: Double?, sourceKind: String? ->

@@ -210,15 +210,11 @@ internal object NotificationEnvelopeFactory {
           null
         }
       val sender = fromPerson ?: latest.getCharSequence("sender")?.toString()
-      sender?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+      RepeatKey.realSender(sender)?.let { return it }
     }
-    val messagingPerson =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        extras.getParcelable<Person>(Notification.EXTRA_MESSAGING_PERSON)?.name?.toString()
-      } else {
-        null
-      }
-    return messagingPerson?.trim()?.takeIf { it.isNotBlank() }
+    // Android's EXTRA_MESSAGING_PERSON is the phone owner, not a message author, so it is never a
+    // sender fallback (ADR-0026 / TC-15). No message author means no sender.
+    return null
   }
 
   @Suppress("DEPRECATION")
@@ -281,10 +277,10 @@ internal object NotificationEnvelopeFactory {
     val sender = structuredSender(extras, currentMessages)
     val senders = buildList {
       currentMessages.forEach { message ->
-        message.sender?.trim()?.takeIf { it.isNotBlank() && it !in this }?.let { add(it) }
+        RepeatKey.realSender(message.sender)?.takeIf { it !in this }?.let { add(it) }
       }
       historicMessages.forEach { message ->
-        message.sender?.trim()?.takeIf { it.isNotBlank() && it !in this }?.let { add(it) }
+        RepeatKey.realSender(message.sender)?.takeIf { it !in this }?.let { add(it) }
       }
       sender?.takeIf { it !in this }?.let { add(it) }
     }

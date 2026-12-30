@@ -452,6 +452,38 @@ describe("Bento categories, options and pages", () => {
     expect(merged.map((entry) => entry.id)).toEqual(["a", "b"]);
   });
 
+  it("updates a repeated group count in place when a new copy arrives across the refresh boundary", () => {
+    const olderGroup = item({
+      id: "repeat-old",
+      capturedAt: 50,
+      repeatKey: "key-dinner",
+      repeatCount: 12,
+      repeatQuietCount: 1,
+      repeatNeedsYouCount: 0,
+      quiet: false,
+      repeatAuthors: ["Grace Hopper", "Linus"],
+    });
+    const refreshedGroup = item({
+      id: "repeat-new",
+      capturedAt: 100,
+      repeatKey: "key-dinner",
+      repeatCount: 1,
+      repeatQuietCount: 0,
+      repeatNeedsYouCount: 1,
+      needsYou: true,
+      reason: "has-date",
+    });
+    const merged = mergeRefreshedArchiveRows([olderGroup], [refreshedGroup], 60);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.id).toBe("repeat-new");
+    expect(merged[0]?.repeatCount).toBe(13);
+    expect(merged[0]?.repeatQuietCount).toBe(1);
+    expect(merged[0]?.repeatNeedsYouCount).toBe(1);
+    expect(merged[0]?.quiet).toBe(false);
+    expect(merged[0]?.needsYou).toBe(true);
+    expect(merged[0]?.repeatAuthors).toEqual(["Grace Hopper", "Linus"]);
+  });
+
   it("uses the re-read rows for the refreshed range and keeps older loaded rows", () => {
     const newest = item({ id: "newest", capturedAt: 100 });
     const older = item({ id: "older", capturedAt: 50 });

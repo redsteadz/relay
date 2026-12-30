@@ -65,6 +65,7 @@ This page is canonical map, not duplicate specification. Follow links to authori
 - [ADR-0023: Naming an application authorizes capture](../decisions/0023-naming-an-application-authorizes-capture.md)
 - [ADR-0024: Local only, and keep everything](../decisions/0024-local-only-keep-everything.md)
 - [ADR-0025: Visual-first interface, no receipts](../decisions/0025-visual-first-interface.md)
+- [ADR-0026: Inbox repeat grouping](../decisions/0026-inbox-repeat-grouping.md)
 
 ## Delivery
 
