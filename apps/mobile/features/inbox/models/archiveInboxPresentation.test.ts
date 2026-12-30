@@ -13,6 +13,7 @@ import {
   archiveAppIdentity,
   archiveRowAccessibilityLabel,
   categoryOptionsFor,
+  rowMessageDuplicatesTitle,
   categoryOptionsFromTotals,
   categoryTone,
   dateRangeFor,
@@ -482,6 +483,31 @@ describe("Bento row presentation", () => {
     );
     expect(sms.title).toBe("Sam");
     expect(archiveRowAccessibilityLabel(sms)).toBe("Sam. Dinner at 8? 11:05. Filed, Personal");
+  });
+
+  it("shows a headline-only notification once, not as both title and message", () => {
+    expect(rowMessageDuplicatesTitle("Parcel arrives today", "Parcel arrives today.")).toBe(true);
+    expect(rowMessageDuplicatesTitle("Your order has shipped", "  Your order has shipped  ")).toBe(
+      true,
+    );
+    expect(rowMessageDuplicatesTitle("Parcel arrives today", "Between 2 and 4 PM.")).toBe(false);
+    expect(rowMessageDuplicatesTitle("Ada Lovelace", "Dinner at 8?")).toBe(false);
+
+    const labels = new Map([["com.example.parcel", "ParcelPal"]]);
+    const row = presentArchiveRow(
+      item({
+        applicationId: "com.example.parcel",
+        appLabel: "ParcelPal",
+        subject: "Parcel arrives today",
+        preview: "Parcel arrives today.",
+      }),
+      { labels, now: NOW },
+    );
+    expect(row.title).toBe("Parcel arrives today");
+    expect(rowMessageDuplicatesTitle(row.title, row.message)).toBe(true);
+    expect(archiveRowAccessibilityLabel(row)).toBe(
+      "ParcelPal. Parcel arrives today. 11:05. Filed, Deliveries",
+    );
   });
 });
 

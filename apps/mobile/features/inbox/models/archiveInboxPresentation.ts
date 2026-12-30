@@ -401,6 +401,23 @@ export function archiveRowHeading(
   return author === undefined ? { title } : { title, author };
 }
 
+function normalizedRowText(value: string): string {
+  return value
+    .trim()
+    .replace(/\s+/gu, " ")
+    .replace(/[.!?…]+$/u, "")
+    .toLowerCase();
+}
+
+/**
+ * True when the message body only repeats the heading, which happens when a notification carries
+ * a headline and no separate text. The row shows the heading once instead of printing it twice.
+ */
+export function rowMessageDuplicatesTitle(title: string, message: string): boolean {
+  const heading = normalizedRowText(title);
+  return heading.length > 0 && heading === normalizedRowText(message);
+}
+
 /** The spoken name of one inbox row: app first, then who and what, then when and how it is filed. */
 export function archiveRowAccessibilityLabel(row: BentoRowView): string {
   const tagsLabel = row.tags.map((tag) => tag.label).join(", ");
@@ -408,7 +425,7 @@ export function archiveRowAccessibilityLabel(row: BentoRowView): string {
   const parts = [row.app.name, row.title, row.author, row.message, row.time, tagsLabel].filter(
     (part): part is string => {
       if (part === undefined || part.length === 0) return false;
-      const key = part.trim().toLowerCase();
+      const key = normalizedRowText(part) || part.trim().toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);
       return true;

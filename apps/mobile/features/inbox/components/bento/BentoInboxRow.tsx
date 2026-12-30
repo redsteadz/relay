@@ -6,6 +6,7 @@ import { fontFamilies, useRelayTheme } from "@/theme";
 
 import {
   archiveRowAccessibilityLabel,
+  rowMessageDuplicatesTitle,
   type BentoRowView,
 } from "../../models/archiveInboxPresentation";
 import { BentoAppIcon } from "./BentoAppIcon";
@@ -14,6 +15,8 @@ import { BentoTag } from "./BentoTag";
 
 /** A long message shows two lines until the reader expands it in place. */
 export const MESSAGE_PREVIEW_LINES = 2;
+/** Hidden measuring text stops at three lines so a huge message is never laid out in full. */
+export const MESSAGE_MEASURE_LINES = 3;
 
 type BentoInboxRowProps = {
   icons: ReadonlyMap<string, string>;
@@ -27,7 +30,8 @@ type BentoInboxRowProps = {
  *
  * The heading is the conversation, sender or headline rather than the app name; the icon still
  * names the app at a glance and the app name stays first in the screen reader label. Messages
- * longer than two lines get an in-place Show more control; the row itself still opens the detail.
+ * longer than two lines get an in-place Show more control on the tags line; the row itself still
+ * opens the detail.
  */
 export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
   const theme = useRelayTheme();
@@ -38,6 +42,10 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
   const clampedHeight = useRef(0);
   const fullHeight = useRef(0);
   const accessibilityLabel = archiveRowAccessibilityLabel(row);
+  const showMessage = !rowMessageDuplicatesTitle(row.title, row.message);
+  const hasTags = row.tags.length > 0;
+  const showToggle = showMessage && overflowing;
+  const showFooter = hasTags || showToggle;
 
   function checkOverflow(): void {
     if (clampedHeight.current <= 0 || fullHeight.current <= 0) return;
@@ -91,71 +99,81 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
               {`${row.author} wrote`}
             </AppText>
           )}
-          <View style={styles.messageWrap}>
-            <AppText
-              numberOfLines={expanded ? undefined : MESSAGE_PREVIEW_LINES}
-              onLayout={
-                expanded
-                  ? undefined
-                  : (event) => {
-                      clampedHeight.current = event.nativeEvent.layout.height;
-                      checkOverflow();
-                    }
-              }
-              style={{ color: bento.ink }}
-              variant="bodyStrong"
-            >
-              {row.message}
-            </AppText>
-            {expanded ? null : (
+          {showMessage ? (
+            <View style={styles.messageWrap}>
               <AppText
-                accessibilityElementsHidden
-                aria-hidden
-                importantForAccessibility="no-hide-descendants"
-                onLayout={(event) => {
-                  fullHeight.current = event.nativeEvent.layout.height;
-                  checkOverflow();
-                }}
-                style={[styles.measure, theme.relay.typography.bodyStrong]}
+                numberOfLines={expanded ? undefined : MESSAGE_PREVIEW_LINES}
+                onLayout={
+                  expanded
+                    ? undefined
+                    : (event) => {
+                        clampedHeight.current = event.nativeEvent.layout.height;
+                        checkOverflow();
+                      }
+                }
+                style={{ color: bento.ink }}
                 variant="bodyStrong"
               >
                 {row.message}
               </AppText>
-            )}
-          </View>
+              {expanded ? null : (
+                <AppText
+                  accessibilityElementsHidden
+                  aria-hidden
+                  importantForAccessibility="no-hide-descendants"
+                  numberOfLines={MESSAGE_MEASURE_LINES}
+                  onLayout={(event) => {
+                    fullHeight.current = event.nativeEvent.layout.height;
+                    checkOverflow();
+                  }}
+                  style={[styles.measure, theme.relay.typography.bodyStrong]}
+                  variant="bodyStrong"
+                >
+                  {row.message}
+                </AppText>
+              )}
+            </View>
+          ) : null}
           {row.note === undefined ? null : (
             <AppText style={{ color: bento.muted }} variant="caption">
               {row.note}
             </AppText>
           )}
-          {row.tags.length === 0 ? null : (
-            <View style={[styles.tags, { gap: spacing.xs, marginTop: spacing.xxs }]}>
-              {row.tags.map((tag) => (
-                <BentoTag key={tag.key} tag={tag} />
-              ))}
-            </View>
-          )}
         </View>
       </Pressable>
-      {overflowing ? (
-        <Pressable
-          accessibilityLabel={expanded ? "Show less" : "Show more"}
-          accessibilityRole="button"
-          accessibilityState={{ expanded }}
-          onPress={() => setExpanded((value) => !value)}
-          style={({ pressed }) => [
-            styles.toggle,
+      {showFooter ? (
+        <View
+          style={[
+            styles.footer,
             {
+              gap: spacing.xs,
               marginLeft: scale(sizes.bentoTile) + spacing.md,
-              minHeight: scale(sizes.touchTarget),
-              opacity: pressed ? interaction.pressedOpacity : 1,
+              marginTop: spacing.xxs,
+              minHeight: showToggle ? scale(sizes.touchTarget) : undefined,
             },
           ]}
         >
-          <AppText style={{ color: bento.blue }} variant="label">
-            {expanded ? "Show less" : "Show more"}
-          </AppText>
-        </Pressable>
+          {hasTags ? row.tags.map((tag) => <BentoTag key={tag.key} tag={tag} />) : null}
+          {showToggle ? (
+            <Pressable
+              accessibilityLabel={expanded ? "Show less" : "Show more"}
+              accessibilityRole="button"
+              accessibilityState={{ expanded }}
+              onPress={() => setExpanded((value) => !value)}
+              style={({ pressed }) => [
+                styles.toggle,
+                {
+                  minHeight: scale(sizes.touchTarget),
+                  opacity: pressed ? interaction.pressedOpacity : 1,
+                },
+              ]}
+            >
+              <AppText style={{ color: bento.blue }} variant="label">
+                {expanded ? "Show less" : "Show more"}
+              </AppText>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
@@ -163,11 +181,11 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
 
 const styles = StyleSheet.create({
   body: { flex: 1, minWidth: 0 },
+  footer: { alignItems: "center", flexDirection: "row", flexWrap: "wrap" },
   main: { alignItems: "flex-start", flexDirection: "row" },
   measure: { left: 0, opacity: 0, pointerEvents: "none", position: "absolute", right: 0, top: 0 },
   messageWrap: { position: "relative" },
-  tags: { alignItems: "center", flexDirection: "row", flexWrap: "wrap" },
-  toggle: { alignSelf: "flex-start", justifyContent: "center" },
+  toggle: { justifyContent: "center" },
   top: {
     alignItems: "baseline",
     flexDirection: "row",
