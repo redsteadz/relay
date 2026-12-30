@@ -19,6 +19,12 @@ limit and the detail screen. Every name, app, package, message and timestamp bel
 - Fictional people: Ada Lovelace, Grace Hopper, Linus, Margaret.
 - A "copy" is one stored capture. Grouping changes presentation only; every copy stays in the
   archive.
+- The grouping key is versioned and uses app or SMS, the raw group name (else sender, else
+  headline), and the full stored text, within one local calendar day. The app label is not part of
+  the key. Sender is left out of the key when there is a group name. Only complete rows group;
+  incomplete, unreadable, too-large and derived-only rows stay single rows.
+- Title priority is group name, then sender, then headline, then app name. A trailing message count
+  such as `(3 messages)` is removed from the displayed group name and from the key.
 - Check both the pure presentation/grouping tests (Vitest) and the screen (web preview or emulator)
   where the case applies.
 
@@ -78,14 +84,10 @@ captured 14:00 from `Linus` and 14:01 from `Grace Hopper`.
 
 **Expected:**
 
-- Both copies stay saved.
-- The row does not show one member's name as if both copies were from that person. If the two
-  copies are grouped (same app, title and full text), the row shows both authors (or otherwise
-  makes clear there is more than one author) and the count is exact. Expanding the count lists one
-  copy from `Linus` and one from `Grace Hopper`.
-- If the grouping key includes sender, they may appear as two rows with author `Linus` and
-  `Grace Hopper`. The key choice needs one sentence in the grouping note so this case has one
-  fixed answer.
+- Both copies stay saved and form one `×2` row titled `Weekend Trip`.
+- The row names both authors (`Linus` and `Grace Hopper`), not just one of them.
+- Expanding `×2` lists the copy from `Linus` and the copy from `Grace Hopper`, each with its own
+  author and time.
 
 ### TC-06 Notification with no title falls back without blank text
 
@@ -227,9 +229,10 @@ tomorrow evening. Add one ParcelPal message that is not Needs you and one ChatAp
 - App filter ChatApp returns the Ada group `×12` and the Grace row; date filter `Today` returns
   `×12`; combining filters does not change the count or drop matching copies.
 - Tapping the count in each list or filter state lists the same 12 copies in newest-first order.
-- If one of the twelve is recorded Quiet while the other eleven are not, the All row still
-  represents all 12; Quiet lists only the quiet copy as `×1`, and the grouped row's tags do not
-  claim all 12 are quiet. Confirm the mixed-tag display with Opal before locking this expectation.
+- Mixed tags follow the agreed rule: `Quiet` appears only when every copy is quiet, while
+  `Needs you` appears when any copy needs it together with the number of copies that need you.
+  With one of twelve quiet, All still lists `×12` with no `Quiet` tag, Quiet lists only that copy
+  as `×1`, and the copy list shows which single copy is quiet.
 
 ### TC-14 Repeated long messages group by full text and expand cleanly
 
@@ -244,3 +247,57 @@ body from TC-08, same day, plus one near-identical capture that differs at chara
   not overlap or hide each other.
 - Tapping `×12` lists twelve copies, each showing the same message and expandable; the separate
   near-identical capture is not in that list.
+
+## Approved Follow-Ups
+
+### TC-15 Your own reply is never titled `You`
+
+**Fixture:**
+
+1. ChatApp direct chat notification with no conversation title, `sender` populated from the phone
+   owner fallback (`EXTRA_MESSAGING_PERSON`, stored as `You`), headline `Ada Lovelace`, body
+   `On my way`. Current `structuredSender` sets `sender` from that fallback.
+2. The same notification with no headline and no conversation title, body `On my way`.
+3. An archive row saved before the fix with `sender = "You"`, no conversation title, headline
+   `Ada Lovelace`.
+
+**Expected:**
+
+- Row 1 title is `Ada Lovelace` (headline), not `You` or the owner's name. The body is shown.
+- Row 2 falls back to the app name `ChatApp`, not `You` or the owner's name.
+- Saved row 3 is corrected when read, without deleting or rewriting the stored message; its title
+  is `Ada Lovelace`.
+- A group chat with conversation title `Weekend Trip` still titles by `Weekend Trip`; own-reply
+  sender never appears as an author in the copy list when no real sender was captured.
+- The grouping key does not use `You` as the sender, so own replies with the same body and group
+  or headline group with matching copies as usual.
+
+### TC-16 Trailing `(3 messages)` is stripped from group names and keys
+
+**Fixture:** ChatApp group chat with sender `Linus` and body `Bringing snacks`, four copies on the
+same day with conversation titles `Weekend Trip (3 messages)`, `Weekend Trip (4 messages)`,
+`Weekend Trip (1 message)` and `Weekend Trip`. Also add one capture from group
+`Weekend Trip (3 people)` with the same body, and one capture whose conversation title is only
+`(3 messages)` with sender `Grace Hopper` and body `Bringing snacks`.
+
+**Expected:**
+
+- The four `Weekend Trip` variants display the title `Weekend Trip` and group into one `×4` row;
+  keys ignore the trailing message count. Tapping `×4` lists all four copies.
+- `Weekend Trip (3 people)` keeps its full title and does not join the `Weekend Trip` group.
+- The title `(3 messages)` strips to empty and falls back to sender `Grace Hopper` (or headline,
+  then app name); it never shows a blank or bare `(3 messages)` title.
+
+### TC-17 Headline-only notification shows the headline once
+
+**Fixture:** ParcelPal notification with headline `Parcel arrives today`, no body, no conversation
+title and no sender.
+
+**Expected:**
+
+- Row title is `Parcel arrives today`, and the message line does not repeat
+  `Parcel arrives today`. There is no duplicate line or duplicate accessibility text for the
+  headline.
+- The row's screen reader label names the app, headline, time and tags once each.
+- Opening the detail screen shows the headline once as the title; no repeated body line is
+  synthesised from it.
