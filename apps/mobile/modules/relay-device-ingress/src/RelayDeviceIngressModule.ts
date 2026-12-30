@@ -90,6 +90,8 @@ export type ArchiveReadItem = {
   sourceKind: string;
   capturedAt: number;
   applicationId?: string;
+  /** Group or conversation name Android supplied for a chat notification, when absent from upload. */
+  conversationTitle?: string;
   sender?: string;
   subject?: string;
   body?: string;

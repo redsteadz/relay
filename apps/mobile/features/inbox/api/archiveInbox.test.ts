@@ -316,6 +316,27 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
+  it("carries the saved conversation title and searches it", async () => {
+    const base = Date.parse("2026-09-27T10:00:00Z");
+    native.rows = [
+      item("group-chat", base, {
+        conversationTitle: "Weekend Trip",
+        sender: "Linus",
+        subject: "Snacks",
+        body: "Bringing snacks",
+      }),
+    ];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ limit: 10, filter: { query: "weekend trip" } });
+      expect(page.items).toHaveLength(1);
+      expect(page.items[0]?.conversationTitle).toBe("Weekend Trip");
+      expect(page.items[0]?.sender).toBe("Linus");
+    } finally {
+      close();
+    }
+  });
+
   it("joins derived category and reason so Needs you has one list with reasons", async () => {
     const base = Date.parse("2026-09-27T10:00:00Z");
     const dueEnvelope = archiveEnvelope("20000000-0000-4000-8000-000000000101");

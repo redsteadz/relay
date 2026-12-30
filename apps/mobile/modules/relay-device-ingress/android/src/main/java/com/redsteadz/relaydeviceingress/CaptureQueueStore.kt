@@ -1022,6 +1022,9 @@ internal class CaptureQueueStore(context: Context) :
           EncryptedCapture(blobs.contentCiphertext, blobs.contentNonce)
         ).toString(Charsets.UTF_8)
         val content = JSONObject(contentJson)
+        content.optString("conversationTitle").takeIf { it.isNotBlank() }?.let {
+          row["conversationTitle"] = it
+        }
         content.optString("sender").takeIf { it.isNotBlank() }?.let { row["sender"] = it }
         content.optString("subject").takeIf { it.isNotBlank() }?.let { row["subject"] = it }
         content.optString("body").takeIf { it.isNotBlank() }?.let { row["body"] = it }

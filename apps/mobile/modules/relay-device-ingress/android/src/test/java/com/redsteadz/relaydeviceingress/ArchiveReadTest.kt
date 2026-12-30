@@ -40,7 +40,8 @@ class ArchiveReadTest {
     app: String = "com.example.syntheticchat",
     sourceKind: String = "notification",
     groupKey: String? = null,
-    groupSummary: Boolean = false
+    groupSummary: Boolean = false,
+    conversationTitle: String? = null
   ) {
     val source = if (sourceKind == "sms") {
       """{"kind":"sms","externalId":"synthetic-$id"}"""
@@ -48,7 +49,12 @@ class ArchiveReadTest {
       """{"kind":"notification","externalId":"synthetic-$id","applicationId":"$app"}"""
     }
     val envelope = """{"id":"$id","occurredAt":"2026-12-28T10:00:00Z","source":$source,"subject":"Subject $id","body":"$body"}"""
-    val content = """{"subject":"Subject $id","body":"$body"}"""
+    val titleField = if (conversationTitle == null) {
+      ""
+    } else {
+      ""","conversationTitle":"$conversationTitle""""
+    }
+    val content = """{"subject":"Subject $id","body":"$body"$titleField}"""
     store.archiveCapture(
       tenantId, id, sourceKind, capturedAt, envelope, content, groupKey, groupSummary
     )
@@ -59,6 +65,20 @@ class ArchiveReadTest {
       val row = item as Map<*, *>
       Triple(row["capturedAt"] as Long, row["profileId"] as String, row["id"] as String)
     }
+
+  @Test
+  fun `reads the saved conversation title from the device content record`() {
+    archive(tenantA, "group-chat", now + 5, conversationTitle = "Weekend Trip")
+
+    val page = store.archivePage(null, null, null, 10)
+    val row = (page["items"] as List<*>).single() as Map<*, *>
+    assertEquals("Weekend Trip", row["conversationTitle"])
+    assertEquals("Weekend Trip", store.archiveItem(tenantA, "group-chat")?.get("conversationTitle"))
+    assertEquals(
+      "Weekend Trip",
+      (store.archiveItems(listOf(mapOf("profileId" to tenantA, "id" to "group-chat"))).single())["conversationTitle"]
+    )
+  }
 
   @Test
   fun `pages the archive across every account with no prepared tenant`() {

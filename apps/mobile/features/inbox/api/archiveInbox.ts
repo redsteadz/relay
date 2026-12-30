@@ -100,6 +100,7 @@ export type ArchiveInboxItem = {
   capturedAt: number;
   status: ArchiveReadStatus;
   applicationId?: string | undefined;
+  conversationTitle?: string | undefined;
   sender?: string | undefined;
   subject?: string | undefined;
   body?: string | undefined;
@@ -494,7 +495,16 @@ function itemFromArchive(
   const preview = derived?.summary ?? item.body ?? item.subject;
   const searchText =
     derived?.searchText ??
-    [title, preview, appLabel, source.applicationId, source.sender, source.subject, source.kind]
+    [
+      title,
+      preview,
+      appLabel,
+      source.applicationId,
+      item.conversationTitle,
+      source.sender,
+      source.subject,
+      source.kind,
+    ]
       .filter((part): part is string => part !== undefined && part !== "")
       .join(" ")
       .toLowerCase();
@@ -508,6 +518,7 @@ function itemFromArchive(
     ...(item.applicationId === undefined && source.applicationId === undefined
       ? {}
       : { applicationId: item.applicationId ?? source.applicationId }),
+    ...(item.conversationTitle === undefined ? {} : { conversationTitle: item.conversationTitle }),
     ...(item.sender === undefined && source.sender === undefined
       ? {}
       : { sender: item.sender ?? source.sender }),
