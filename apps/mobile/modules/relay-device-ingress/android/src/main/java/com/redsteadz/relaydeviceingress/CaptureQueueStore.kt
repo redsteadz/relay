@@ -83,7 +83,7 @@ internal const val PENDING_SILENCE_DECISION = "awaiting-model"
 internal const val SILENCE_OUTCOME_MAX_PENDING = 96
 
 internal class CaptureQueueStore(context: Context) :
-  SQLiteOpenHelper(context, "relay-capture.db", null, 6) {
+  SQLiteOpenHelper(context, "relay-capture.db", null, 7) {
   private val crypto = CaptureQueueCrypto()
 
   /**
@@ -144,6 +144,7 @@ internal class CaptureQueueStore(context: Context) :
           CHECK(completeness IN ('complete','incomplete','derived-only')),
         group_key TEXT,
         group_summary INTEGER NOT NULL DEFAULT 0,
+        repeat_key TEXT,
         PRIMARY KEY (tenant_id, envelope_id)
       )
     """.trimIndent())
@@ -158,6 +159,10 @@ internal class CaptureQueueStore(context: Context) :
     db.execSQL(
       "CREATE INDEX IF NOT EXISTS capture_archive_group " +
         "ON capture_archive(tenant_id, group_key, group_summary)"
+    )
+    db.execSQL(
+      "CREATE INDEX IF NOT EXISTS capture_archive_repeat " +
+        "ON capture_archive(repeat_key, captured_at)"
     )
     db.execSQL("""
       CREATE TABLE IF NOT EXISTS silence_outcome_history (
@@ -239,6 +244,15 @@ internal class CaptureQueueStore(context: Context) :
       db.execSQL(
         "CREATE INDEX IF NOT EXISTS capture_archive_group " +
           "ON capture_archive(tenant_id, group_key, group_summary)"
+      )
+    }
+    if (oldVersion >= 5 && oldVersion < 7) {
+      db.execSQL("ALTER TABLE capture_archive ADD COLUMN repeat_key TEXT")
+    }
+    if (oldVersion < 7) {
+      db.execSQL(
+        "CREATE INDEX IF NOT EXISTS capture_archive_repeat " +
+          "ON capture_archive(repeat_key, captured_at)"
       )
     }
   }
@@ -462,6 +476,7 @@ internal class CaptureQueueStore(context: Context) :
     val completeness: String,
     val groupKey: String?,
     val groupSummary: Boolean,
+    val repeatKey: String?,
   )
 
   /**
@@ -491,6 +506,13 @@ internal class CaptureQueueStore(context: Context) :
     val encryptedEnvelope = envelopePlaintext?.let { crypto.encrypt(tenantId, envelopeId, it) }
     val encryptedContent = contentPlaintext?.let { crypto.encrypt(tenantId, envelopeId, it) }
     val totalBytes = (envelopePlaintext?.size ?: 0) + (contentPlaintext?.size ?: 0)
+    // Only complete rows group, and a key failure must never block saving a capture.
+    val repeatKey =
+      if (envelopeJson != null && contentJson != null) {
+        runCatching { RepeatKey.compute(envelopeJson, contentJson, sourceKind) }.getOrNull()
+      } else {
+        null
+      }
 
     writableDatabase.beginTransaction()
     try {
@@ -499,7 +521,7 @@ internal class CaptureQueueStore(context: Context) :
         arrayOf(
           "source_kind", "envelope_nonce", "envelope_ciphertext",
           "content_nonce", "content_ciphertext", "completeness",
-          "group_key", "group_summary"
+          "group_key", "group_summary", "repeat_key"
         ),
         "tenant_id=? AND envelope_id=?",
         arrayOf(tenantId, envelopeId),
@@ -518,6 +540,7 @@ internal class CaptureQueueStore(context: Context) :
           completeness = cursor.getString(5),
           groupKey = if (cursor.isNull(6)) null else cursor.getString(6),
           groupSummary = cursor.getInt(7) != 0,
+          repeatKey = if (cursor.isNull(8)) null else cursor.getString(8),
         )
       }
       if (existing == null) {
@@ -542,6 +565,7 @@ internal class CaptureQueueStore(context: Context) :
           )
           if (groupKey != null) put("group_key", groupKey)
           put("group_summary", if (groupSummary) 1 else 0)
+          if (repeatKey != null) put("repeat_key", repeatKey)
         }
         writableDatabase.insertWithOnConflict(
           "capture_archive", null, values, SQLiteDatabase.CONFLICT_IGNORE
@@ -555,7 +579,8 @@ internal class CaptureQueueStore(context: Context) :
         val updateGroup =
           (groupKey != null && existing.groupKey == null) ||
             (groupSummary && !existing.groupSummary)
-        if (fillEnvelope || fillContent || updateKind || updateGroup) {
+        val updateRepeatKey = repeatKey != null && existing.repeatKey == null
+        if (fillEnvelope || fillContent || updateKind || updateGroup || updateRepeatKey) {
           val values = ContentValues().apply {
             if (fillEnvelope) {
               put("envelope_nonce", encryptedEnvelope!!.nonce)
@@ -568,6 +593,7 @@ internal class CaptureQueueStore(context: Context) :
             if (updateKind) put("source_kind", sourceKind)
             if (groupKey != null && existing.groupKey == null) put("group_key", groupKey)
             if (groupSummary) put("group_summary", 1)
+            if (updateRepeatKey) put("repeat_key", repeatKey)
             if (totalBytes > 0) put("byte_count", totalBytes)
             if (fillEnvelope || fillContent) {
               val completeness = when {
@@ -830,7 +856,8 @@ internal class CaptureQueueStore(context: Context) :
     val capturedAt: Long,
     val completeness: String,
     val byteCount: Long,
-    val quiet: Boolean
+    val quiet: Boolean,
+    val repeatKey: String? = null
   )
 
   private data class ArchiveBlobs(
@@ -885,7 +912,7 @@ internal class CaptureQueueStore(context: Context) :
     val sql = StringBuilder(
       """
       SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
-             $quietColumn
+             $quietColumn, repeat_key
         FROM capture_archive
       """.trimIndent()
     )
@@ -951,20 +978,24 @@ internal class CaptureQueueStore(context: Context) :
           capturedAt = cursor.getLong(3),
           completeness = cursor.getString(4) ?: ARCHIVE_INCOMPLETE,
           byteCount = cursor.getLong(5),
-          quiet = cursor.getInt(6) == 1
+          quiet = cursor.getInt(6) == 1,
+          repeatKey = if (cursor.isNull(7)) null else cursor.getString(7)
         )
       }
     }
     return rows to hasMore
   }
 
-  private fun baseArchiveRow(meta: ArchiveMeta): MutableMap<String, Any> =
-    mutableMapOf(
+  private fun baseArchiveRow(meta: ArchiveMeta): MutableMap<String, Any> {
+    val row: MutableMap<String, Any> = mutableMapOf(
       "id" to meta.id,
       "profileId" to meta.profileId,
       "sourceKind" to meta.sourceKind,
       "capturedAt" to meta.capturedAt
     )
+    if (meta.repeatKey != null) row["repeatKey"] = meta.repeatKey
+    return row
+  }
 
   private fun archiveReadItem(meta: ArchiveMeta): Map<String, Any> {
     val row = baseArchiveRow(meta)
@@ -1003,8 +1034,14 @@ internal class CaptureQueueStore(context: Context) :
         envelope.optString("occurredAt").takeIf { it.isNotBlank() }?.let {
           row["occurredAt"] = it
         }
-        envelope.optString("sender").takeIf { it.isNotBlank() }?.let { row["sender"] = it }
-        envelope.optString("subject").takeIf { it.isNotBlank() }?.let { row["subject"] = it }
+        val envelopeAttributes = envelope.optJSONObject("attributes")
+        (
+          RepeatKey.realSender(envelope.optString("sender"))
+            ?: RepeatKey.realSender(envelopeAttributes?.optString("sender"))
+          )?.let { row["sender"] = it }
+        RepeatKey.stripMessageCount(envelope.optString("subject")).takeIf { it.isNotEmpty() }?.let {
+          row["subject"] = it
+        }
         envelope.optString("body").takeIf { it.isNotBlank() }?.let { row["body"] = it }
       } catch (error: Exception) {
         if (isTooLargeError(error)) {
@@ -1022,11 +1059,22 @@ internal class CaptureQueueStore(context: Context) :
           EncryptedCapture(blobs.contentCiphertext, blobs.contentNonce)
         ).toString(Charsets.UTF_8)
         val content = JSONObject(contentJson)
-        content.optString("conversationTitle").takeIf { it.isNotBlank() }?.let {
-          row["conversationTitle"] = it
+        RepeatKey.stripMessageCount(content.optString("conversationTitle"))
+          .takeIf { it.isNotEmpty() }?.let { row["conversationTitle"] = it }
+        if (content.has("sender")) {
+          val rawSender = content.optString("sender")
+          if (rawSender.isNotBlank()) {
+            val sender = RepeatKey.realSender(rawSender)
+            if (sender == null) row.remove("sender") else row["sender"] = sender
+          }
         }
-        content.optString("sender").takeIf { it.isNotBlank() }?.let { row["sender"] = it }
-        content.optString("subject").takeIf { it.isNotBlank() }?.let { row["subject"] = it }
+        if (content.has("subject")) {
+          val rawSubject = content.optString("subject")
+          if (rawSubject.isNotBlank()) {
+            val subject = RepeatKey.stripMessageCount(rawSubject)
+            if (subject.isEmpty()) row.remove("subject") else row["subject"] = subject
+          }
+        }
         content.optString("body").takeIf { it.isNotBlank() }?.let { row["body"] = it }
       } catch (error: Exception) {
         if (isTooLargeError(error)) {
@@ -1048,7 +1096,7 @@ internal class CaptureQueueStore(context: Context) :
     readableDatabase.rawQuery(
       """
       SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
-             $ARCHIVE_QUIET_SQL AS quiet
+             $ARCHIVE_QUIET_SQL AS quiet, repeat_key
         FROM capture_archive
        WHERE tenant_id = ? AND envelope_id = ?
       """.trimIndent(),
@@ -1062,7 +1110,8 @@ internal class CaptureQueueStore(context: Context) :
         capturedAt = cursor.getLong(3),
         completeness = cursor.getString(4) ?: ARCHIVE_INCOMPLETE,
         byteCount = cursor.getLong(5),
-        quiet = cursor.getInt(6) == 1
+        quiet = cursor.getInt(6) == 1,
+        repeatKey = if (cursor.isNull(7)) null else cursor.getString(7)
       )
     }
 
@@ -1128,18 +1177,170 @@ internal class CaptureQueueStore(context: Context) :
       quietOnly = quietOnly,
       sourceKind = sourceKind
     )
-    val rows = metadata.map { meta ->
-      val row = baseArchiveRow(meta)
-      row["quiet"] = meta.quiet
-      row["status"] = when {
-        meta.completeness == ARCHIVE_DERIVED_ONLY -> ARCHIVE_DERIVED_ONLY
-        meta.byteCount > ARCHIVE_READ_MAX_BYTES -> ARCHIVE_TOO_LARGE
-        meta.completeness == ARCHIVE_COMPLETE -> ARCHIVE_COMPLETE
-        else -> ARCHIVE_INCOMPLETE
-      }
-      row
-    }
+    val rows = metadata.map(::inboxMetadataRow)
     return mapOf("items" to rows, "hasMore" to hasMore)
+  }
+
+  private fun inboxMetadataRow(meta: ArchiveMeta): MutableMap<String, Any> {
+    val row = baseArchiveRow(meta)
+    row["quiet"] = meta.quiet
+    row["status"] = when {
+      meta.completeness == ARCHIVE_DERIVED_ONLY -> ARCHIVE_DERIVED_ONLY
+      meta.byteCount > ARCHIVE_READ_MAX_BYTES -> ARCHIVE_TOO_LARGE
+      meta.completeness == ARCHIVE_COMPLETE -> ARCHIVE_COMPLETE
+      else -> ARCHIVE_INCOMPLETE
+    }
+    return row
+  }
+
+  /**
+   * Every archived copy sharing the given repeat keys within a captured-at range, as metadata.
+   *
+   * Returns only rows inside the window and never decrypts. The caller groups by repeat key and
+   * local calendar day and applies its list and filter rules per copy.
+   */
+  fun archiveInboxGroupMetadata(
+    repeatKeys: List<String>,
+    fromCapturedAt: Long,
+    toCapturedAt: Long
+  ): Map<String, Any> {
+    val keys = repeatKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (keys.isEmpty() || toCapturedAt <= fromCapturedAt) return mapOf("items" to emptyList<Any>())
+    val rows = mutableListOf<Map<String, Any>>()
+    for (chunk in keys.chunked(400)) {
+      val placeholders = chunk.joinToString(",") { "?" }
+      val args = (chunk + listOf(fromCapturedAt.toString(), toCapturedAt.toString())).toTypedArray()
+      val sql = """
+        SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, byte_count,
+               $ARCHIVE_QUIET_SQL AS quiet, repeat_key
+          FROM capture_archive
+         WHERE repeat_key IN ($placeholders)
+           AND captured_at >= ? AND captured_at < ?
+           AND NOT (
+             group_summary = 1
+             AND group_key IS NOT NULL
+             AND EXISTS (
+               SELECT 1 FROM capture_archive child
+                WHERE child.tenant_id = capture_archive.tenant_id
+                  AND child.group_key = capture_archive.group_key
+                  AND child.group_summary = 0
+             )
+           )
+         ORDER BY captured_at DESC, tenant_id DESC, envelope_id DESC
+      """.trimIndent()
+      readableDatabase.rawQuery(sql, args).use { cursor ->
+        while (cursor.moveToNext()) {
+          rows += inboxMetadataRow(
+            ArchiveMeta(
+              id = cursor.getString(0),
+              profileId = cursor.getString(1),
+              sourceKind = cursor.getString(2).orEmpty(),
+              capturedAt = cursor.getLong(3),
+              completeness = cursor.getString(4) ?: ARCHIVE_INCOMPLETE,
+              byteCount = cursor.getLong(5),
+              quiet = cursor.getInt(6) == 1,
+              repeatKey = if (cursor.isNull(7)) null else cursor.getString(7)
+            )
+          )
+        }
+      }
+    }
+    return mapOf("items" to rows)
+  }
+
+  /**
+   * Backfills repeat_key on legacy complete rows, one keyset page at a time.
+   *
+   * Only the nullable repeat_key column is written; no blob, content, row or quiet state is touched.
+   * A row that fails to decrypt or parse still advances the cursor and stays ungrouped rather than
+   * blocking the pass or disappearing.
+   */
+  fun backfillRepeatKeys(
+    beforeCapturedAt: Long?,
+    beforeProfileId: String?,
+    beforeId: String?,
+    limit: Int
+  ): Map<String, Any> {
+    val bounded = limit.coerceIn(1, 200)
+    val conditions = mutableListOf(
+      "repeat_key IS NULL",
+      "completeness = '$ARCHIVE_COMPLETE'",
+      "envelope_ciphertext IS NOT NULL",
+      "content_ciphertext IS NOT NULL",
+      "byte_count <= ?"
+    )
+    val args = mutableListOf(ARCHIVE_READ_MAX_BYTES.toString())
+    if (beforeCapturedAt != null && beforeProfileId != null && beforeId != null) {
+      conditions +=
+        "(captured_at < ? OR (captured_at = ? AND " +
+          "(tenant_id < ? OR (tenant_id = ? AND envelope_id < ?))))"
+      args += beforeCapturedAt.toString()
+      args += beforeCapturedAt.toString()
+      args += beforeProfileId
+      args += beforeProfileId
+      args += beforeId
+    }
+    val fetched = mutableListOf<Triple<Long, String, String>>()
+    readableDatabase.rawQuery(
+      """
+      SELECT captured_at, tenant_id, envelope_id
+        FROM capture_archive
+       WHERE ${conditions.joinToString(" AND ")}
+       ORDER BY captured_at DESC, tenant_id DESC, envelope_id DESC
+       LIMIT ?
+      """.trimIndent(),
+      (args + (bounded + 1).toString()).toTypedArray()
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        fetched += Triple(cursor.getLong(0), cursor.getString(1), cursor.getString(2))
+      }
+    }
+    val hasMore = fetched.size > bounded
+    val page = fetched.take(bounded)
+    var updated = 0
+    for ((_, tenantId, envelopeId) in page) {
+      try {
+        val blobs = readArchiveBlobs(tenantId, envelopeId) ?: continue
+        if (
+          blobs.envelopeNonce == null || blobs.envelopeCiphertext == null ||
+            blobs.contentNonce == null || blobs.contentCiphertext == null
+        ) {
+          continue
+        }
+        val envelopeJson = crypto.decrypt(
+          tenantId,
+          envelopeId,
+          EncryptedCapture(blobs.envelopeCiphertext, blobs.envelopeNonce)
+        ).toString(Charsets.UTF_8)
+        val contentJson = crypto.decrypt(
+          tenantId,
+          envelopeId,
+          EncryptedCapture(blobs.contentCiphertext, blobs.contentNonce)
+        ).toString(Charsets.UTF_8)
+        val kind = JSONObject(contentJson).optString("sourceKind").ifBlank { "notification" }
+        val key = RepeatKey.compute(envelopeJson, contentJson, kind) ?: continue
+        writableDatabase.execSQL(
+          "UPDATE capture_archive SET repeat_key = ? " +
+            "WHERE tenant_id = ? AND envelope_id = ? AND repeat_key IS NULL",
+          arrayOf(key, tenantId, envelopeId)
+        )
+        updated += 1
+      } catch (_: Exception) {
+        // Leave this row ungrouped and keep scanning; a bad legacy row must not block the rest.
+      }
+    }
+    val last = page.lastOrNull()
+    val result = mutableMapOf<String, Any>(
+      "processed" to page.size,
+      "updated" to updated,
+      "hasMore" to hasMore
+    )
+    if (last != null && hasMore) {
+      result["nextBeforeCapturedAt"] = last.first
+      result["nextBeforeProfileId"] = last.second
+      result["nextBeforeId"] = last.third
+    }
+    return result
   }
 
   /**

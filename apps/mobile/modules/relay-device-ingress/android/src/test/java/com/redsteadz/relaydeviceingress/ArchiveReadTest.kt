@@ -425,6 +425,8 @@ class ArchiveReadTest {
         "getArchiveItem",
         "getArchiveItems",
         "getArchiveInboxMetadataPage",
+        "getArchiveInboxGroupMetadata",
+        "backfillRepeatKeys",
         "getArchiveVisibleCount",
         "getArchiveHiddenSummaryKeys"
       )

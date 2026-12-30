@@ -27,6 +27,7 @@ import NativeRelayDeviceIngress, {
   type ArchivePage,
   type ArchiveReadItem,
   type ArchiveReadStatus,
+  type RepeatKeyBackfillPage,
   type CaptureEnqueuedEvent,
   type DerivedArchivePlaceholder,
   type DeviceStorageStatus,
@@ -52,6 +53,7 @@ export type {
   ArchivePage,
   ArchiveReadItem,
   ArchiveReadStatus,
+  RepeatKeyBackfillPage,
   CaptureEnqueuedEvent,
   DerivedArchivePlaceholder,
   DeviceStorageStatus,
@@ -398,6 +400,70 @@ const RelayDeviceIngress = {
               beforeId: last.id,
             }
           : null,
+    };
+  },
+  /**
+   * Metadata for every archived copy sharing repeat keys inside a captured-at window.
+   *
+   * Metadata only: no blob is read or decrypted, and the caller groups by key and local day.
+   */
+  async getArchiveInboxGroupMetadata(
+    repeatKeys: readonly string[],
+    fromCapturedAt: number,
+    toCapturedAt: number,
+  ): Promise<{ items: ArchiveInboxMetadataItem[] }> {
+    if (repeatKeys.length === 0 || demoModeEnabled()) return { items: [] };
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return { items: [] };
+    if (typeof NativeRelayDeviceIngress.getArchiveInboxGroupMetadata !== "function") {
+      return { items: [] };
+    }
+    return NativeRelayDeviceIngress.getArchiveInboxGroupMetadata(
+      [...repeatKeys],
+      fromCapturedAt,
+      toCapturedAt,
+    );
+  },
+  /**
+   * Backfills the opaque repeat key on legacy complete rows in small keyset pages.
+   *
+   * Only `repeat_key` is written. A row that cannot be parsed or decrypted is skipped by the
+   * native cursor, never deleted or rewritten.
+   */
+  async backfillRepeatKeys(
+    cursor: ArchiveCursor | null,
+    limit = 50,
+  ): Promise<RepeatKeyBackfillPage> {
+    if (demoModeEnabled()) {
+      return { processed: 0, updated: 0, hasMore: false, nextCursor: null };
+    }
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { processed: 0, updated: 0, hasMore: false, nextCursor: null };
+    }
+    if (typeof NativeRelayDeviceIngress.backfillRepeatKeys !== "function") {
+      return { processed: 0, updated: 0, hasMore: false, nextCursor: null };
+    }
+    const page = await NativeRelayDeviceIngress.backfillRepeatKeys(
+      cursor?.beforeCapturedAt ?? null,
+      cursor?.beforeProfileId ?? null,
+      cursor?.beforeId ?? null,
+      limit,
+    );
+    const nextCursor =
+      page.hasMore &&
+      page.nextBeforeCapturedAt !== undefined &&
+      page.nextBeforeProfileId !== undefined &&
+      page.nextBeforeId !== undefined
+        ? {
+            beforeCapturedAt: page.nextBeforeCapturedAt,
+            beforeProfileId: page.nextBeforeProfileId,
+            beforeId: page.nextBeforeId,
+          }
+        : null;
+    return {
+      processed: page.processed,
+      updated: page.updated,
+      hasMore: page.hasMore,
+      nextCursor,
     };
   },
   /** Count of listable archive rows across every profile, for exact unfiled totals. */

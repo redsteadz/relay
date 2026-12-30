@@ -41,6 +41,8 @@ internal class FakeAndroidKeyStoreProvider :
   init {
     put("KeyStore.AndroidKeyStore", FakeKeyStoreSpi::class.java.name)
     put("KeyGenerator.AES", FakeKeyGeneratorSpi::class.java.name)
+    put("KeyGenerator.HmacSHA256", FakeHmacKeyGeneratorSpi::class.java.name)
+    put("KeyGenerator.HMAC_SHA256", FakeHmacKeyGeneratorSpi::class.java.name)
   }
 }
 
@@ -92,6 +94,32 @@ internal class FakeKeyStoreSpi : KeyStoreSpi() {
   override fun engineStore(stream: OutputStream?, password: CharArray?) {}
 
   override fun engineLoad(stream: InputStream?, password: CharArray?) {}
+}
+
+internal class FakeHmacKeyGeneratorSpi : KeyGeneratorSpi() {
+  private var alias: String? = null
+  private var keySize: Int = 256
+
+  override fun engineInit(random: SecureRandom?) {}
+
+  override fun engineInit(params: AlgorithmParameterSpec?, random: SecureRandom?) {
+    val spec = params as? KeyGenParameterSpec
+    alias = spec?.keystoreAlias
+    keySize = spec?.keySize ?: 256
+  }
+
+  override fun engineInit(keysize: Int, random: SecureRandom?) {
+    alias = null
+    keySize = keysize
+  }
+
+  override fun engineGenerateKey(): SecretKey {
+    val bytes = ByteArray(keySize / 8)
+    SecureRandom().nextBytes(bytes)
+    val key = javax.crypto.spec.SecretKeySpec(bytes, "HmacSHA256")
+    alias?.let { FakeAndroidKeyStoreKeys.keys[it] = key }
+    return key
+  }
 }
 
 internal class FakeKeyGeneratorSpi : KeyGeneratorSpi() {

@@ -21,6 +21,8 @@ vi.mock("expo-crypto", () => {
 const native = vi.hoisted(() => ({
   getArchivePage: vi.fn(),
   getArchiveInboxMetadataPage: vi.fn(),
+  getArchiveInboxGroupMetadata: vi.fn(),
+  backfillRepeatKeys: vi.fn(),
   getArchiveItems: vi.fn(),
   getArchiveItem: vi.fn(),
   getArchiveEnvelopes: vi.fn(),
@@ -48,6 +50,7 @@ const {
   ARCHIVE_INBOX_SCAN_LIMIT,
   getArchiveInboxItem,
   listArchiveInbox,
+  listArchiveInboxCopies,
   listArchiveTotals,
   removeArchiveInboxItem,
   restoreArchiveInboxItem,
@@ -199,6 +202,28 @@ beforeEach(() => {
     capturedAt: row.capturedAt,
     status: row.status,
     quiet: row.quiet,
+    ...(row.repeatKey === undefined ? {} : { repeatKey: row.repeatKey }),
+  });
+  native.getArchiveInboxGroupMetadata.mockImplementation(
+    (keys: string[], fromCapturedAt: number, toCapturedAt: number) =>
+      Promise.resolve({
+        items: [...native.rows]
+          .filter(
+            (row) =>
+              row.repeatKey !== undefined &&
+              keys.includes(row.repeatKey) &&
+              row.capturedAt >= fromCapturedAt &&
+              row.capturedAt < toCapturedAt,
+          )
+          .sort(compareDesc)
+          .map(metadataFor),
+      }),
+  );
+  native.backfillRepeatKeys.mockResolvedValue({
+    processed: 0,
+    updated: 0,
+    hasMore: false,
+    nextCursor: null,
   });
   native.getArchivePage.mockImplementation(
     (
@@ -1272,6 +1297,372 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(native.getArchiveItems.mock.calls[0]?.[0]).toEqual([
         { profileId: TENANT, id: hiddenId },
       ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("groups twelve identical copies into one row with an exact count and keeps every copy", async () => {
+    const base = new Date(2026, 11, 31, 10, 0, 0).getTime();
+    native.rows = Array.from({ length: 12 }, (_, index) =>
+      item(`repeat-${String(index)}`, base + index * 60_000, {
+        repeatKey: "key-ada-dinner",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+        body: "Are we still on for 7? I booked the window table.",
+      }),
+    );
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ list: "all", limit: 50 });
+      expect(page.items).toHaveLength(1);
+      const row = page.items[0];
+      expect(row?.id).toBe("repeat-11");
+      expect(row?.sender).toBe("Ada Lovelace");
+      expect(row?.repeatCount).toBe(12);
+      expect(row?.repeatQuietCount).toBe(0);
+      expect(row?.repeatNeedsYouCount).toBe(0);
+      expect(native.rows).toHaveLength(12);
+
+      const copies = await listArchiveInboxCopies(row?.profileId ?? "", row?.id ?? "");
+      expect(copies).toHaveLength(12);
+      expect(copies.map((copy) => copy.id)).toEqual(
+        Array.from({ length: 12 }, (_, index) => `repeat-${String(11 - index)}`),
+      );
+      expect(copies.every((copy) => copy.repeatCount === 1)).toBe(true);
+
+      native.rows.push(
+        item("repeat-12", base + 12 * 60_000, {
+          repeatKey: "key-ada-dinner",
+          sender: "Ada Lovelace",
+          subject: "Dinner?",
+          body: "Are we still on for 7? I booked the window table.",
+        }),
+      );
+      const refreshed = await listArchiveInbox({ list: "all", limit: 50 });
+      expect(refreshed.items).toHaveLength(1);
+      expect(refreshed.items[0]?.repeatCount).toBe(13);
+      expect(
+        (await listArchiveInboxCopies(row?.profileId ?? "", refreshed.items[0]?.id ?? "")).length,
+      ).toBe(13);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps one group count across page boundaries and never repeats the group", async () => {
+    const base = new Date(2026, 11, 31, 12, 0, 0).getTime();
+    const unique = Array.from({ length: 2 }, (_, index) =>
+      item(`unique-${String(index)}`, base + (2 - index) * 60_000, {
+        applicationId: "com.example.parcel",
+        sender: "ParcelPal",
+        subject: "Parcel",
+        body: `Parcel ${String(index)}`,
+      }),
+    );
+    const copies = Array.from({ length: 4 }, (_, index) =>
+      item(`copy-${String(index)}`, base - 10 * 60_000 + index * 60_000, {
+        repeatKey: "key-page-group",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+        body: "Dinner",
+      }),
+    );
+    // Oldest last in the array order: copies are older than the unique rows.
+    copies.reverse();
+    native.rows = [...unique, ...copies];
+    const { close } = localStore();
+    try {
+      const first = await listArchiveInbox({ limit: 2 });
+      expect(first.items.map((row) => row.id)).toEqual(["unique-0", "unique-1"]);
+      expect(first.hasMore).toBe(true);
+      expect(first.nextCursor).not.toBeNull();
+
+      const second = await listArchiveInbox({ cursor: first.nextCursor, limit: 2 });
+      expect(second.items).toHaveLength(1);
+      expect(second.items[0]?.repeatCount).toBe(4);
+      expect(second.items[0]?.id).toBe("copy-3");
+      expect(second.hasMore).toBe(false);
+      expect(new Set([...first.items, ...second.items].map((row) => row.id)).size).toBe(3);
+      expect((await listArchiveInboxCopies(TENANT, "copy-3")).length).toBe(4);
+    } finally {
+      close();
+    }
+  });
+
+  it("shows the full group count on page one when older copies cross a raw page boundary", async () => {
+    const base = new Date(2026, 11, 31, 12, 40, 0).getTime();
+    const unique = Array.from({ length: 41 }, (_, index) =>
+      item(`parcel-${String(index).padStart(2, "0")}`, base - index * 60_000, {
+        applicationId: "com.example.parcel",
+        sender: "ParcelPal",
+        subject: "Parcel",
+        body: `Parcel ${String(index)}`,
+      }),
+    );
+    const copies = Array.from({ length: 12 }, (_, index) =>
+      item(`chat-${String(index).padStart(2, "0")}`, base - 90 * 60_000 - index * 60_000, {
+        repeatKey: "key-boundary",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+        body: "Table for two at 7",
+      }),
+    );
+    copies.reverse();
+    native.rows = [...unique, ...copies];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ limit: 50 });
+      expect(page.items).toHaveLength(42);
+      const group = page.items.find((row) => row.repeatCount === 12);
+      expect(group?.repeatCount).toBe(12);
+      expect(group?.subject).toBe("Dinner?");
+      expect(page.hasMore).toBe(false);
+      expect(page.items.filter((row) => row.subject === "Dinner?")).toHaveLength(1);
+      expect((await listArchiveInboxCopies(TENANT, group?.id ?? "")).length).toBe(12);
+    } finally {
+      close();
+    }
+  });
+
+  it("splits identical copies at local midnight rather than UTC midnight", async () => {
+    const beforeOne = new Date(2026, 11, 29, 23, 58, 0, 0).getTime();
+    const beforeTwo = new Date(2026, 11, 29, 23, 59, 0, 0).getTime();
+    const beforeLast = new Date(2026, 11, 29, 23, 59, 59, 999).getTime();
+    const afterMidnight = new Date(2026, 11, 30, 0, 0, 0, 0).getTime();
+    const group = (id: string, capturedAt: number) =>
+      item(id, capturedAt, {
+        repeatKey: "key-midnight",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+        body: "Are we still on for 7?",
+      });
+    native.rows = [
+      group("after", afterMidnight),
+      group("before-last", beforeLast),
+      group("before-two", beforeTwo),
+      group("before-one", beforeOne),
+    ];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ limit: 10 });
+      expect(page.items).toHaveLength(2);
+      const after = page.items.find((row) => row.id === "after");
+      const before = page.items.find((row) => row.id === "before-last");
+      expect(after?.repeatCount).toBe(1);
+      expect(before?.repeatCount).toBe(3);
+      expect((await listArchiveInboxCopies(TENANT, "before-last")).map((row) => row.id)).toEqual([
+        "before-last",
+        "before-two",
+        "before-one",
+      ]);
+      expect((await listArchiveInboxCopies(TENANT, "after")).map((row) => row.id)).toEqual([
+        "after",
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("applies grouping in All, Needs you, search, app and date filters with per-list counts", async () => {
+    const base = new Date(2026, 11, 31, 10, 0, 0).getTime();
+    const dayStart = new Date(2026, 11, 31, 0, 0, 0).getTime();
+    const dayEnd = new Date(2027, 0, 1, 0, 0, 0).getTime();
+    const chatEnvelope = (id: string): IngressEnvelope => ({
+      ...archiveEnvelope(id, "Dinner?"),
+      source: {
+        kind: "notification",
+        externalId: `synthetic-${id}`,
+        applicationId: "com.example.chatapp",
+      },
+      sender: "Ada Lovelace",
+      body: "Table for two at 7",
+    });
+    const ids = Array.from(
+      { length: 12 },
+      (_, index) => `20000000-0000-4000-8000-0000000010${String(index).padStart(2, "0")}`,
+    );
+    const graceId = "20000000-0000-4000-8000-000000001099";
+    native.rows = [
+      ...ids.map((id, index) =>
+        item(id, base + index * 1_000, {
+          repeatKey: "key-needs",
+          sender: "Ada Lovelace",
+          subject: "Dinner?",
+          body: "Table for two at 7",
+          applicationId: "com.example.chatapp",
+        }),
+      ),
+      item("parcel-row", base + 30_000, {
+        applicationId: "com.example.parcel",
+        sender: "ParcelPal",
+        subject: "Parcel",
+        body: "Parcel on the way",
+      }),
+      item(graceId, base + 20_000, {
+        repeatKey: "key-grace-other",
+        sender: "Grace Hopper",
+        subject: "Lunch",
+        body: "See you at noon",
+        applicationId: "com.example.chatapp",
+      }),
+    ];
+    const { close, database } = localStore();
+    try {
+      for (const id of ids) {
+        const envelope = chatEnvelope(id);
+        await persistDerivedCapture(
+          database,
+          TENANT,
+          envelope,
+          derivationFor(envelope),
+          new Date(base).toISOString(),
+        );
+      }
+      await database.runAsync("UPDATE relay_events SET due_at = ? WHERE tenant_id = ?", [
+        "2027-01-01T17:00:00.000Z",
+        TENANT,
+      ]);
+
+      const all = await listArchiveInbox({ list: "all", limit: 50 });
+      expect(all.items).toHaveLength(3);
+      const allGroup = all.items.find((row) => row.repeatCount === 12);
+      expect(allGroup?.id).toBe(ids[11]);
+      expect(allGroup?.needsYou).toBe(true);
+      expect(allGroup?.repeatNeedsYouCount).toBe(12);
+
+      const needsYou = await listArchiveInbox({ list: "needs-you", limit: 50 });
+      expect(needsYou.items).toHaveLength(1);
+      expect(needsYou.items[0]?.repeatCount).toBe(12);
+      expect(needsYou.items[0]?.repeatNeedsYouCount).toBe(12);
+
+      const searchAda = await listArchiveInbox({ filter: { query: "Ada" }, limit: 50 });
+      expect(searchAda.items).toHaveLength(1);
+      expect(searchAda.items[0]?.repeatCount).toBe(12);
+      const searchDinner = await listArchiveInbox({ filter: { query: "Dinner" }, limit: 50 });
+      expect(searchDinner.items).toHaveLength(1);
+      expect(searchDinner.items[0]?.repeatCount).toBe(12);
+      const searchParcel = await listArchiveInbox({ filter: { query: "Parcel" }, limit: 50 });
+      expect(searchParcel.items.map((row) => row.id)).toEqual(["parcel-row"]);
+
+      const appFilter = await listArchiveInbox({
+        filter: { applicationId: "com.example.chatapp" },
+        limit: 50,
+      });
+      expect(appFilter.items).toHaveLength(2);
+      expect(appFilter.items.find((row) => row.repeatCount === 12)?.repeatCount).toBe(12);
+      expect(appFilter.items.some((row) => row.id === graceId)).toBe(true);
+
+      const today = await listArchiveInbox({
+        filter: { fromCapturedAt: dayStart, toCapturedAt: dayEnd },
+        limit: 50,
+      });
+      expect(today.items.find((row) => row.repeatCount === 12)?.repeatCount).toBe(12);
+
+      const copies = await listArchiveInboxCopies(TENANT, ids[11], {
+        list: "needs-you",
+        limit: 50,
+      });
+      expect(copies).toHaveLength(12);
+      expect(copies.map((copy) => copy.id)).toEqual([...ids].reverse());
+    } finally {
+      close();
+    }
+  });
+
+  it("shows Quiet only when every copy is quiet and counts quiet copies separately", async () => {
+    const base = new Date(2026, 11, 31, 10, 0, 0).getTime();
+    native.rows = Array.from({ length: 12 }, (_, index) =>
+      item(`quiet-mix-${String(index)}`, base + index * 1_000, {
+        repeatKey: "key-mixed-quiet",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+        body: "Table for two at 7",
+        quiet: index === 5,
+      }),
+    );
+    const { close } = localStore();
+    try {
+      const all = await listArchiveInbox({ list: "all", limit: 50 });
+      expect(all.items).toHaveLength(1);
+      expect(all.items[0]?.repeatCount).toBe(12);
+      expect(all.items[0]?.repeatQuietCount).toBe(1);
+      expect(all.items[0]?.quiet).toBe(false);
+
+      const quiet = await listArchiveInbox({ list: "quiet", limit: 50 });
+      expect(quiet.items).toHaveLength(1);
+      expect(quiet.items[0]?.repeatCount).toBe(1);
+      expect(quiet.items[0]?.id).toBe("quiet-mix-5");
+      expect(quiet.items[0]?.quiet).toBe(true);
+
+      const copies = await listArchiveInboxCopies(TENANT, "quiet-mix-5", {
+        list: "quiet",
+        limit: 50,
+      });
+      expect(copies.map((copy) => copy.id)).toEqual(["quiet-mix-5"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("groups identical group-chat text from two authors and names both in the row and copies", async () => {
+    const base = new Date(2026, 11, 31, 14, 0, 0).getTime();
+    native.rows = [
+      item("from-grace", base + 60_000, {
+        repeatKey: "key-group-authors",
+        conversationTitle: "Weekend Trip",
+        sender: "Grace Hopper",
+        subject: "Weekend Trip",
+        body: "On my way",
+      }),
+      item("from-linus", base, {
+        repeatKey: "key-group-authors",
+        conversationTitle: "Weekend Trip",
+        sender: "Linus",
+        subject: "Weekend Trip",
+        body: "On my way",
+      }),
+    ];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ limit: 10 });
+      expect(page.items).toHaveLength(1);
+      expect(page.items[0]?.repeatCount).toBe(2);
+      expect(page.items[0]?.conversationTitle).toBe("Weekend Trip");
+      expect(page.items[0]?.repeatAuthors).toEqual(["Grace Hopper", "Linus"]);
+      const copies = await listArchiveInboxCopies(TENANT, "from-grace");
+      expect(copies.map((copy) => copy.sender)).toEqual(["Grace Hopper", "Linus"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps unkeyed and incomplete rows single and never merges them away", async () => {
+    const base = new Date(2026, 11, 31, 10, 0, 0).getTime();
+    native.rows = [
+      item("incomplete-1", base + 2_000, {
+        repeatKey: "key-not-complete",
+        status: "incomplete",
+        sender: "Ada",
+        body: "Same",
+      }),
+      item("incomplete-2", base + 1_000, {
+        repeatKey: "key-not-complete",
+        status: "incomplete",
+        sender: "Ada",
+        body: "Same",
+      }),
+      item("unkeyed-1", base, { sender: "Ada", body: "Same" }),
+    ];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({ limit: 10 });
+      expect(page.items.map((row) => row.id)).toEqual([
+        "incomplete-1",
+        "incomplete-2",
+        "unkeyed-1",
+      ]);
+      expect(page.items.every((row) => row.repeatCount === 1)).toBe(true);
     } finally {
       close();
     }

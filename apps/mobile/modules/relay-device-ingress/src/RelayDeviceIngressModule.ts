@@ -99,6 +99,8 @@ export type ArchiveReadItem = {
   status: ArchiveReadStatus;
   /** True only when a recorded quiet decision for this row was dismissed or snoozed. */
   quiet: boolean;
+  /** Opaque versioned grouping key for identical complete rows; absent until captured or backfilled. */
+  repeatKey?: string;
 };
 
 export type ArchiveCursor = {
@@ -136,6 +138,15 @@ export type ArchiveInboxMetadataItem = {
   capturedAt: number;
   status: ArchiveReadStatus;
   quiet: boolean;
+  repeatKey?: string;
+};
+
+/** One page of repeat-key backfill work on legacy rows; only repeat_key is written. */
+export type RepeatKeyBackfillPage = {
+  processed: number;
+  updated: number;
+  hasMore: boolean;
+  nextCursor: ArchiveCursor | null;
 };
 
 /** One archive row whose envelope should be decrypted for the derivation pass. */
@@ -276,6 +287,26 @@ type RelayDeviceIngressNativeModule = {
     quietOnly: boolean,
     sourceKind: string | null,
   ): Promise<{ items: ArchiveInboxMetadataItem[]; hasMore: boolean }>;
+  /** Metadata for every archived copy sharing repeat keys inside a captured-at window. */
+  getArchiveInboxGroupMetadata(
+    repeatKeys: string[],
+    fromCapturedAt: number,
+    toCapturedAt: number,
+  ): Promise<{ items: ArchiveInboxMetadataItem[] }>;
+  /** Backfills repeat_key on legacy complete rows, keyset-paged; writes no other column. */
+  backfillRepeatKeys(
+    beforeCapturedAt: number | null,
+    beforeProfileId: string | null,
+    beforeId: string | null,
+    limit: number,
+  ): Promise<{
+    processed: number;
+    updated: number;
+    hasMore: boolean;
+    nextBeforeCapturedAt?: number;
+    nextBeforeProfileId?: string;
+    nextBeforeId?: string;
+  }>;
   /** Count of listable archive rows across every profile, for exact unfiled totals. */
   getArchiveVisibleCount(
     fromCapturedAt: number | null,

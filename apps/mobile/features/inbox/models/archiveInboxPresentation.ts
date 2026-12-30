@@ -732,11 +732,61 @@ export function categoryOptionsFor(
   return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
 }
 
+function localDayForMerge(capturedAt: number): string {
+  const value = new Date(capturedAt);
+  return `${String(value.getFullYear())}-${String(value.getMonth())}-${String(value.getDate())}`;
+}
+
+function repeatGroupIdentity(item: ArchiveInboxItem): string | undefined {
+  if (item.repeatKey === undefined || item.repeatKey.length === 0) return undefined;
+  return `${item.repeatKey}\u0000${localDayForMerge(item.capturedAt)}`;
+}
+
+function combineRefreshedGroup(
+  refreshed: ArchiveInboxItem,
+  olderMatches: readonly ArchiveInboxItem[],
+): ArchiveInboxItem {
+  let count = refreshed.repeatCount ?? 1;
+  let quietCount =
+    refreshed.repeatQuietCount ?? (refreshed.quiet ? (refreshed.repeatCount ?? 1) : 0);
+  let needsYouCount =
+    refreshed.repeatNeedsYouCount ?? (refreshed.needsYou ? (refreshed.repeatCount ?? 1) : 0);
+  const authors: string[] = [...(refreshed.repeatAuthors ?? [])];
+  const addAuthor = (name: string | undefined) => {
+    const value = name?.trim();
+    if (value === undefined || value.length === 0 || value.toLowerCase() === "you") return;
+    if (!authors.includes(value)) authors.push(value);
+  };
+  addAuthor(refreshed.sender);
+  for (const older of olderMatches) {
+    const olderCount = older.repeatCount ?? 1;
+    count += olderCount;
+    quietCount += older.repeatQuietCount ?? (older.quiet ? olderCount : 0);
+    needsYouCount += older.repeatNeedsYouCount ?? (older.needsYou ? olderCount : 0);
+    for (const author of older.repeatAuthors ?? []) addAuthor(author);
+    addAuthor(older.sender);
+  }
+  return {
+    ...refreshed,
+    repeatCount: count,
+    repeatQuietCount: quietCount,
+    repeatNeedsYouCount: needsYouCount,
+    quiet: count > 0 && quietCount === count,
+    needsYou: needsYouCount > 0,
+    reason: refreshed.reason ?? olderMatches[0]?.reason ?? null,
+    ...(authors.length === 0 ? {} : { repeatAuthors: authors }),
+  };
+}
+
 /**
  * Builds the loaded list after a refresh read rows from `fromCapturedAt` onward. The re-read rows
  * are authoritative for that range: newly matching rows appear in archive order, refreshed rows
  * replace what was on screen, and rows that no longer match are dropped. Loaded rows older than
  * `fromCapturedAt` were not re-read and stay below the re-read rows.
+ *
+ * A repeated group can straddle the refresh boundary: its new copy is re-read while older copies
+ * stay loaded. Counts from the two ranges are combined under the same repeat key and local day so
+ * the group updates in place instead of appearing twice or shrinking to the new copies alone.
  */
 export function mergeRefreshedArchiveRows(
   current: readonly ArchiveInboxItem[],
@@ -744,7 +794,28 @@ export function mergeRefreshedArchiveRows(
   fromCapturedAt: number,
 ): ArchiveInboxItem[] {
   const older = current.filter((item) => item.capturedAt < fromCapturedAt);
-  return [...refreshed, ...older];
+  if (refreshed.length === 0 || older.length === 0) return [...refreshed, ...older];
+  const olderByIdentity = new Map<string, ArchiveInboxItem[]>();
+  const remainingOlder: ArchiveInboxItem[] = [];
+  for (const item of older) {
+    const identity = repeatGroupIdentity(item);
+    if (identity === undefined) {
+      remainingOlder.push(item);
+      continue;
+    }
+    const matches = olderByIdentity.get(identity);
+    if (matches === undefined) olderByIdentity.set(identity, [item]);
+    else matches.push(item);
+  }
+  const combined = refreshed.map((item) => {
+    const identity = repeatGroupIdentity(item);
+    const matches = identity === undefined ? undefined : olderByIdentity.get(identity);
+    if (matches === undefined) return item;
+    olderByIdentity.delete(identity as string);
+    return combineRefreshedGroup(item, matches);
+  });
+  for (const matches of olderByIdentity.values()) remainingOlder.push(...matches);
+  return [...combined, ...remainingOlder];
 }
 /** Appends a page, dropping any row already present under the same profile and archive id. */
 export function mergeArchiveRows(

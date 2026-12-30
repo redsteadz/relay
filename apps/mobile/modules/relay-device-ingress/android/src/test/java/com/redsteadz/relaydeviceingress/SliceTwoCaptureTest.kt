@@ -140,6 +140,43 @@ class SliceTwoCaptureTest {
   }
 
   @Test
+  fun `phone owner messaging person is never saved as the sender`() {
+    val postedAt = 1_800_000_000_000L
+    val notification = Notification().apply {
+      extras = Bundle().apply {
+        putCharSequence(Notification.EXTRA_TITLE, "Ada Lovelace")
+        putCharSequence(Notification.EXTRA_TEXT, "On my way")
+        putParcelable(
+          Notification.EXTRA_MESSAGING_PERSON,
+          Person.Builder().setName("You").build()
+        )
+      }
+    }
+    val capture = NotificationEnvelopeFactory.create(posted(notification, postedAt), postedAt + 1_000L)
+    val content = JSONObject(capture.content)
+    assertFalse(content.has("sender"))
+    val envelope = JSONObject(capture.json)
+    assertFalse(envelope.getJSONObject("attributes").has("sender"))
+
+    val ownMessage = Bundle().apply {
+      putCharSequence("sender", "You")
+      putCharSequence("text", "On my way")
+      putLong("time", postedAt)
+    }
+    val withOwnMessage = Notification().apply {
+      extras = Bundle().apply {
+        putCharSequence(Notification.EXTRA_TITLE, "Ada Lovelace")
+        putCharSequence(Notification.EXTRA_TEXT, "On my way")
+        putParcelableArray(Notification.EXTRA_MESSAGES, arrayOf(ownMessage))
+      }
+    }
+    assertFalse(
+      JSONObject(NotificationEnvelopeFactory.create(posted(withOwnMessage, postedAt), postedAt + 1_000L).content)
+        .has("sender")
+    )
+  }
+
+  @Test
   fun `identity changes with expanded text, conversation history, group metadata and post time`() {
     val postedAt = 1_800_000_000_000L
     val base = posted(baseNotification("Title", "Short"), postedAt, keyId = 1)
