@@ -13,7 +13,9 @@ import { BentoHeader } from "@/features/inbox/components/bento/BentoHeader";
 import { BentoInboxRow } from "@/features/inbox/components/bento/BentoInboxRow";
 import { BentoListTabs } from "@/features/inbox/components/bento/BentoListTabs";
 import { BentoLoadingRows } from "@/features/inbox/components/bento/BentoLoadingRows";
+import { BentoRepeatSheet } from "@/features/inbox/components/bento/BentoRepeatSheet";
 import { BentoStorageBanner } from "@/features/inbox/components/bento/BentoStorageBanner";
+import type { ArchiveInboxItem, ArchiveInboxQuery } from "@/features/inbox/api/archiveInbox";
 import { useArchiveTotals, useArchiveVisuals } from "@/features/inbox/hooks/useArchiveVisuals";
 import { useArchiveInbox } from "@/features/inbox/hooks/useArchiveInbox";
 import {
@@ -21,6 +23,7 @@ import {
   activeFilterCount,
   applicationOptionsFor,
   applicationOptionsFromTotals,
+  archiveQueryFor,
   archiveTotalsFilterFor,
   categoryNameMatchesQuery,
   categoryOptionsFor,
@@ -64,6 +67,10 @@ export default function InboxScreen() {
   const [searching, setSearching] = useState(false);
   const [searchValue, setSearchValue] = useState("");
   const [query, setQuery] = useState("");
+  const [copiesTarget, setCopiesTarget] = useState<{
+    query: ArchiveInboxQuery;
+    row: BentoRowView;
+  } | null>(null);
 
   useEffect(() => {
     if (searchValue === query) return;
@@ -230,6 +237,27 @@ export default function InboxScreen() {
     [router],
   );
 
+  const openCopies = useCallback(
+    (row: BentoRowView) => {
+      setCopiesTarget({
+        query: archiveQueryFor(list, filter, archiveQuery, null, new Date()),
+        row,
+      });
+    },
+    [archiveQuery, filter, list],
+  );
+
+  const openCopy = useCallback(
+    (copy: ArchiveInboxItem) => {
+      setCopiesTarget(null);
+      router.push({
+        pathname: "/inbox/[id]",
+        params: { id: copy.id, profileId: copy.profileId },
+      });
+    },
+    [router],
+  );
+
   const filtered = hasActiveSearchOrFilter(filter, query, list) || searchValue.trim().length > 0;
   const showLoading =
     list === "categories"
@@ -243,10 +271,20 @@ export default function InboxScreen() {
 
   const renderRow = useCallback(
     ({ item }: { item: BentoRowView }) => (
-      <BentoInboxRow icons={visuals.icons} onPress={() => openRow(item)} row={item} />
+      <BentoInboxRow
+        icons={visuals.icons}
+        onPress={() => openRow(item)}
+        onShowCopies={openCopies}
+        row={item}
+      />
     ),
-    [openRow, visuals.icons],
+    [openCopies, openRow, visuals.icons],
   );
+
+  const copiesRow =
+    copiesTarget === null
+      ? null
+      : (rows.find((row) => row.key === copiesTarget.row.key) ?? copiesTarget.row);
 
   const renderCategory = useCallback(
     ({ item }: { item: BentoCategorySummary }) => (
@@ -482,6 +520,17 @@ export default function InboxScreen() {
           list={list}
           onApply={applyFilter}
           onClose={() => setFilterOpen(false)}
+        />
+      ) : null}
+
+      {copiesTarget !== null && copiesRow !== null ? (
+        <BentoRepeatSheet
+          labels={visuals.labels}
+          onClose={() => setCopiesTarget(null)}
+          onOpenCopy={openCopy}
+          query={copiesTarget.query}
+          row={copiesRow}
+          smsPackage={visuals.smsPackage}
         />
       ) : null}
     </View>

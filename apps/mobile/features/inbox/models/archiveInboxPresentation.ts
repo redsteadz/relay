@@ -357,7 +357,7 @@ export type BentoRowView = {
   app: BentoAppIdentity;
   /** The row heading: group name, sender, headline, then app name. */
   title: string;
-  /** Who wrote a group chat message when the group name is the heading. */
+  /** Who wrote a group chat message when the group name is the heading, or every author of a repeat group. */
   author?: string | undefined;
   message: string;
   time: string;
@@ -366,6 +366,12 @@ export type BentoRowView = {
   eventId?: string | undefined;
   unreadable: boolean;
   skeleton: false;
+  /** Copies represented by this row in the current list and filter; 1 for a single message. */
+  repeatCount: number;
+  /** Distinct real authors across a repeated group, newest first. */
+  repeatAuthors?: readonly string[] | undefined;
+  /** Opaque grouping key of the archive row, so a refreshed group can be followed. */
+  repeatKey?: string | undefined;
 };
 
 function cleanRowLabel(value: string | undefined): string | undefined {
@@ -418,19 +424,34 @@ export function rowMessageDuplicatesTitle(title: string, message: string): boole
   return heading.length > 0 && heading === normalizedRowText(message);
 }
 
+/** Joins author names the way the row speaks them: "Linus and Grace", "Ada, Grace and Linus". */
+export function formatAuthorList(authors: readonly string[]): string {
+  const names = authors.map((name) => name.trim()).filter((name) => name.length > 0);
+  if (names.length <= 1) return names[0] ?? "";
+  if (names.length === 2) return `${names[0] ?? ""} and ${names[1] ?? ""}`;
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1) ?? ""}`;
+}
+
 /** The spoken name of one inbox row: app first, then who and what, then when and how it is filed. */
 export function archiveRowAccessibilityLabel(row: BentoRowView): string {
   const tagsLabel = row.tags.map((tag) => tag.label).join(", ");
+  const copiesLabel = row.repeatCount > 1 ? `${String(row.repeatCount)} copies` : "";
   const seen = new Set<string>();
-  const parts = [row.app.name, row.title, row.author, row.message, row.time, tagsLabel].filter(
-    (part): part is string => {
-      if (part === undefined || part.length === 0) return false;
-      const key = normalizedRowText(part) || part.trim().toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    },
-  );
+  const parts = [
+    row.app.name,
+    row.title,
+    row.author,
+    row.message,
+    copiesLabel,
+    row.time,
+    tagsLabel,
+  ].filter((part): part is string => {
+    if (part === undefined || part.length === 0) return false;
+    const key = normalizedRowText(part) || part.trim().toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   return parts.reduce(
     (label, part) =>
       label.length === 0 ? part : `${label}${/[.!?…]$/u.test(label) ? " " : ". "}${part}`,
@@ -444,6 +465,11 @@ export function presentArchiveRow(
 ): BentoRowView {
   const app = archiveAppIdentity(item, options.labels, options.smsPackage);
   const heading = archiveRowHeading(item, app.name);
+  const repeatCount = item.repeatCount !== undefined && item.repeatCount > 0 ? item.repeatCount : 1;
+  const repeatAuthors = (item.repeatAuthors ?? [])
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0 && name.toLowerCase() !== "you");
+  const author = repeatAuthors.length > 1 ? formatAuthorList(repeatAuthors) : heading.author;
   const tags: BentoRowTag[] = [];
   if (item.needsYou) {
     tags.push({ key: "needs-you", label: "Needs you", tone: "coral", icon: "bell-outline" });
@@ -522,7 +548,7 @@ export function presentArchiveRow(
     archiveId: item.id,
     app,
     title: heading.title,
-    ...(heading.author === undefined ? {} : { author: heading.author }),
+    ...(author === undefined ? {} : { author }),
     message,
     time: formatRowTime(item.capturedAt, options.now),
     tags,
@@ -530,6 +556,9 @@ export function presentArchiveRow(
     ...(eventId === undefined ? {} : { eventId }),
     unreadable: item.status === "unreadable",
     skeleton: false,
+    repeatCount,
+    ...(repeatAuthors.length === 0 ? {} : { repeatAuthors }),
+    ...(item.repeatKey === undefined ? {} : { repeatKey: item.repeatKey }),
   };
 }
 

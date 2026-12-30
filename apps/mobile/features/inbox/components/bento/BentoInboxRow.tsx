@@ -1,4 +1,3 @@
-import { useRef, useState } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 
 import { AppText } from "@/components/ui";
@@ -12,15 +11,16 @@ import {
 import { BentoAppIcon } from "./BentoAppIcon";
 import { useBentoScale } from "./bentoScale";
 import { BentoTag } from "./BentoTag";
-
-/** A long message shows two lines until the reader expands it in place. */
-export const MESSAGE_PREVIEW_LINES = 2;
-/** Hidden measuring text stops at three lines so a huge message is never laid out in full. */
-export const MESSAGE_MEASURE_LINES = 3;
+import {
+  MESSAGE_MEASURE_LINES,
+  MESSAGE_PREVIEW_LINES,
+  useClampedMessage,
+} from "./useClampedMessage";
 
 type BentoInboxRowProps = {
   icons: ReadonlyMap<string, string>;
   onPress?: (() => void) | undefined;
+  onShowCopies?: ((row: BentoRowView) => void) | undefined;
   row: BentoRowView;
 };
 
@@ -33,24 +33,17 @@ type BentoInboxRowProps = {
  * longer than two lines get an in-place Show more control on the tags line; the row itself still
  * opens the detail.
  */
-export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
+export function BentoInboxRow({ icons, onPress, onShowCopies, row }: BentoInboxRowProps) {
   const theme = useRelayTheme();
   const { bento, borders, interaction, radii, sizes, spacing } = theme.relay;
   const scale = useBentoScale();
-  const [expanded, setExpanded] = useState(false);
-  const [overflowing, setOverflowing] = useState(false);
-  const clampedHeight = useRef(0);
-  const fullHeight = useRef(0);
+  const { expanded, overflowing, toggle, onClampedLayout, onMeasureLayout } = useClampedMessage();
   const accessibilityLabel = archiveRowAccessibilityLabel(row);
   const showMessage = !rowMessageDuplicatesTitle(row.title, row.message);
   const hasTags = row.tags.length > 0;
+  const showCount = row.repeatCount > 1 && onShowCopies !== undefined;
   const showToggle = showMessage && overflowing;
-  const showFooter = hasTags || showToggle;
-
-  function checkOverflow(): void {
-    if (clampedHeight.current <= 0 || fullHeight.current <= 0) return;
-    setOverflowing(fullHeight.current > clampedHeight.current + 1);
-  }
+  const showFooter = hasTags || showCount || showToggle;
 
   return (
     <View
@@ -92,7 +85,6 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
           </View>
           {row.author === undefined ? null : (
             <AppText
-              numberOfLines={1}
               style={{ color: bento.muted, fontFamily: fontFamilies.bodyStrong }}
               variant="caption"
             >
@@ -103,14 +95,7 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
             <View style={styles.messageWrap}>
               <AppText
                 numberOfLines={expanded ? undefined : MESSAGE_PREVIEW_LINES}
-                onLayout={
-                  expanded
-                    ? undefined
-                    : (event) => {
-                        clampedHeight.current = event.nativeEvent.layout.height;
-                        checkOverflow();
-                      }
-                }
+                onLayout={expanded ? undefined : onClampedLayout}
                 style={{ color: bento.ink }}
                 variant="bodyStrong"
               >
@@ -122,10 +107,7 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
                   aria-hidden
                   importantForAccessibility="no-hide-descendants"
                   numberOfLines={MESSAGE_MEASURE_LINES}
-                  onLayout={(event) => {
-                    fullHeight.current = event.nativeEvent.layout.height;
-                    checkOverflow();
-                  }}
+                  onLayout={onMeasureLayout}
                   style={[styles.measure, theme.relay.typography.bodyStrong]}
                   variant="bodyStrong"
                 >
@@ -149,17 +131,56 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
               gap: spacing.xs,
               marginLeft: scale(sizes.bentoTile) + spacing.md,
               marginTop: spacing.xxs,
-              minHeight: showToggle ? scale(sizes.touchTarget) : undefined,
+              minHeight: showToggle || showCount ? scale(sizes.touchTarget) : undefined,
             },
           ]}
         >
+          {showCount ? (
+            <Pressable
+              accessibilityHint="Shows every copy in this group"
+              accessibilityLabel={`${String(row.repeatCount)} copies, show copies`}
+              accessibilityRole="button"
+              onPress={() => onShowCopies?.(row)}
+              style={({ pressed }) => [
+                styles.countTarget,
+                {
+                  minHeight: scale(sizes.touchTarget),
+                  minWidth: scale(sizes.touchTarget),
+                  opacity: pressed ? interaction.pressedOpacity : 1,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.countPill,
+                  {
+                    backgroundColor: bento.blue,
+                    borderRadius: radii.pill,
+                    minHeight: scale(24),
+                    paddingHorizontal: spacing.sm,
+                  },
+                ]}
+              >
+                <AppText
+                  style={{
+                    color: bento.blueInk,
+                    fontFamily: fontFamilies.bodyStrong,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                  variant="caption"
+                >
+                  {`×${String(row.repeatCount)}`}
+                </AppText>
+              </View>
+            </Pressable>
+          ) : null}
           {hasTags ? row.tags.map((tag) => <BentoTag key={tag.key} tag={tag} />) : null}
           {showToggle ? (
             <Pressable
               accessibilityLabel={expanded ? "Show less" : "Show more"}
               accessibilityRole="button"
               accessibilityState={{ expanded }}
-              onPress={() => setExpanded((value) => !value)}
+              onPress={toggle}
               style={({ pressed }) => [
                 styles.toggle,
                 {
@@ -181,6 +202,8 @@ export function BentoInboxRow({ icons, onPress, row }: BentoInboxRowProps) {
 
 const styles = StyleSheet.create({
   body: { flex: 1, minWidth: 0 },
+  countPill: { alignItems: "center", justifyContent: "center" },
+  countTarget: { alignItems: "center", justifyContent: "center" },
   footer: { alignItems: "center", flexDirection: "row", flexWrap: "wrap" },
   main: { alignItems: "flex-start", flexDirection: "row" },
   measure: { left: 0, opacity: 0, pointerEvents: "none", position: "absolute", right: 0, top: 0 },

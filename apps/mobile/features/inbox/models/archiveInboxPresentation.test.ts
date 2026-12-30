@@ -17,6 +17,7 @@ import {
   categoryOptionsFromTotals,
   categoryTone,
   dateRangeFor,
+  formatAuthorList,
   formatRowTime,
   hasActiveSearchOrFilter,
   mergeArchiveRows,
@@ -508,6 +509,64 @@ describe("Bento row presentation", () => {
     expect(archiveRowAccessibilityLabel(row)).toBe(
       "ParcelPal. Parcel arrives today. 11:05. Filed, Deliveries",
     );
+  });
+
+  it("names every author and count on a repeated group row", () => {
+    expect(formatAuthorList(["Linus"])).toBe("Linus");
+    expect(formatAuthorList(["Linus", "Grace Hopper"])).toBe("Linus and Grace Hopper");
+    expect(formatAuthorList(["Ada", "Grace", "Linus"])).toBe("Ada, Grace and Linus");
+
+    const labels = new Map([["com.example.chatapp", "ChatApp"]]);
+    const grouped = presentArchiveRow(
+      item({
+        applicationId: "com.example.chatapp",
+        appLabel: "ChatApp",
+        conversationTitle: "Weekend Trip",
+        sender: "Linus",
+        subject: "Weekend Trip",
+        preview: "On my way",
+        repeatCount: 2,
+        repeatQuietCount: 0,
+        repeatNeedsYouCount: 0,
+        repeatAuthors: ["Grace Hopper", "Linus"],
+        repeatKey: "v1-key",
+        category: { id: "cat-travel", name: "Travel", slug: "travel" },
+      }),
+      { labels, now: NOW },
+    );
+    expect(grouped.title).toBe("Weekend Trip");
+    expect(grouped.author).toBe("Grace Hopper and Linus");
+    expect(grouped.repeatCount).toBe(2);
+    expect(grouped.repeatAuthors).toEqual(["Grace Hopper", "Linus"]);
+    expect(grouped.repeatKey).toBe("v1-key");
+    expect(archiveRowAccessibilityLabel(grouped)).toBe(
+      "ChatApp. Weekend Trip. Grace Hopper and Linus. On my way. 2 copies. 11:05. Filed, Travel",
+    );
+
+    const direct = presentArchiveRow(
+      item({
+        applicationId: "com.example.chatapp",
+        appLabel: "ChatApp",
+        conversationTitle: "Ada Lovelace",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+        preview: "Are we still on for 7?",
+        repeatCount: 12,
+        repeatAuthors: ["Ada Lovelace"],
+        repeatKey: "v1-dinner",
+      }),
+      { labels, now: NOW },
+    );
+    expect(direct.title).toBe("Ada Lovelace");
+    expect(direct.author).toBeUndefined();
+    expect(direct.repeatCount).toBe(12);
+    expect(archiveRowAccessibilityLabel(direct)).toBe(
+      "ChatApp. Ada Lovelace. Are we still on for 7? 12 copies. 11:05. Filed, Deliveries",
+    );
+
+    const single = presentArchiveRow(item(), { labels, now: NOW });
+    expect(single.repeatCount).toBe(1);
+    expect(single.repeatAuthors).toBeUndefined();
   });
 });
 
