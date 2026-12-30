@@ -355,6 +355,10 @@ export type BentoRowView = {
   profileId: string;
   archiveId: string;
   app: BentoAppIdentity;
+  /** The row heading: group name, sender, headline, then app name. */
+  title: string;
+  /** Who wrote a group chat message when the group name is the heading. */
+  author?: string | undefined;
   message: string;
   time: string;
   tags: readonly BentoRowTag[];
@@ -364,11 +368,65 @@ export type BentoRowView = {
   skeleton: false;
 };
 
+function cleanRowLabel(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || isPackageId(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
+ * The heading for one inbox row.
+ *
+ * The app name is never the first answer when the capture knows who or what the message is about:
+ * a conversation or group name wins over the sender, who wins over the notification headline, and
+ * the app name is the last fallback. A group chat keeps the group as its heading and carries the
+ * author separately so the message still says who wrote it.
+ */
+export function archiveRowHeading(
+  item: Pick<ArchiveInboxItem, "conversationTitle" | "sender" | "subject" | "derived">,
+  appName: string,
+): { title: string; author?: string | undefined } {
+  const app = appName.trim().length > 0 ? appName.trim() : "Unknown app";
+  const conversation = cleanRowLabel(item.conversationTitle);
+  const sender = cleanRowLabel(item.sender);
+  const headline = cleanRowLabel(item.subject) ?? cleanRowLabel(item.derived?.title);
+  const title = conversation ?? sender ?? headline ?? app;
+  const author =
+    conversation !== undefined &&
+    sender !== undefined &&
+    sender.toLowerCase() !== conversation.toLowerCase()
+      ? sender
+      : undefined;
+  return author === undefined ? { title } : { title, author };
+}
+
+/** The spoken name of one inbox row: app first, then who and what, then when and how it is filed. */
+export function archiveRowAccessibilityLabel(row: BentoRowView): string {
+  const tagsLabel = row.tags.map((tag) => tag.label).join(", ");
+  const seen = new Set<string>();
+  const parts = [row.app.name, row.title, row.author, row.message, row.time, tagsLabel].filter(
+    (part): part is string => {
+      if (part === undefined || part.length === 0) return false;
+      const key = part.trim().toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    },
+  );
+  return parts.reduce(
+    (label, part) =>
+      label.length === 0 ? part : `${label}${/[.!?…]$/u.test(label) ? " " : ". "}${part}`,
+    "",
+  );
+}
+
 export function presentArchiveRow(
   item: ArchiveInboxItem,
   options: { now: Date; labels: ReadonlyMap<string, string>; smsPackage?: string | undefined },
 ): BentoRowView {
   const app = archiveAppIdentity(item, options.labels, options.smsPackage);
+  const heading = archiveRowHeading(item, app.name);
   const tags: BentoRowTag[] = [];
   if (item.needsYou) {
     tags.push({ key: "needs-you", label: "Needs you", tone: "coral", icon: "bell-outline" });
@@ -446,6 +504,8 @@ export function presentArchiveRow(
     profileId: item.profileId,
     archiveId: item.id,
     app,
+    title: heading.title,
+    ...(heading.author === undefined ? {} : { author: heading.author }),
     message,
     time: formatRowTime(item.capturedAt, options.now),
     tags,

@@ -11,6 +11,7 @@ import {
   categoryNameMatchesQuery,
   archiveQueryFor,
   archiveAppIdentity,
+  archiveRowAccessibilityLabel,
   categoryOptionsFor,
   categoryOptionsFromTotals,
   categoryTone,
@@ -312,6 +313,175 @@ describe("Bento row presentation", () => {
     expect(tooLarge.message).toBe("Saved, too large to display.");
     expect(tooLarge.tags.map((tag) => tag.label)).toEqual(["Too large"]);
     expect(tooLarge.unreadable).toBe(false);
+  });
+
+  it("titles a row with the group, sender or headline before the app name", () => {
+    const labels = new Map([["com.example.chatapp", "ChatApp"]]);
+    const chat = {
+      applicationId: "com.example.chatapp",
+      appLabel: "ChatApp",
+      title: "Dinner?",
+      preview: "Are we still on for 7? I booked the window table.",
+    };
+
+    const direct = presentArchiveRow(
+      item({
+        ...chat,
+        conversationTitle: "Ada Lovelace",
+        sender: "Ada Lovelace",
+        subject: "Dinner?",
+      }),
+      { labels, now: NOW },
+    );
+    expect(direct.title).toBe("Ada Lovelace");
+    expect(direct.author).toBeUndefined();
+    expect(direct.message).toBe("Are we still on for 7? I booked the window table.");
+    expect(direct.app.name).toBe("ChatApp");
+
+    const sender = presentArchiveRow(
+      item({
+        ...chat,
+        sender: "Grace Hopper",
+        subject: "Lunch",
+        preview: "See you at noon in the cafe.",
+      }),
+      { labels, now: NOW },
+    );
+    expect(sender.title).toBe("Grace Hopper");
+    expect(sender.author).toBeUndefined();
+    expect(sender.message).toBe("See you at noon in the cafe.");
+
+    const headline = presentArchiveRow(
+      item({
+        ...chat,
+        applicationId: "com.example.parcel",
+        appLabel: "ParcelPal",
+        subject: "Parcel arrives today",
+        preview: "Between 2 and 4 PM.",
+      }),
+      { labels, now: NOW },
+    );
+    expect(headline.title).toBe("Parcel arrives today");
+    expect(headline.message).toBe("Between 2 and 4 PM.");
+
+    const appOnly = presentArchiveRow(
+      item({
+        ...chat,
+        applicationId: "com.example.parcel",
+        appLabel: "ParcelPal",
+        title: "ParcelPal",
+        preview: "Your parcel is at the door.",
+      }),
+      { labels, now: NOW },
+    );
+    expect(appOnly.title).toBe("ParcelPal");
+    expect(appOnly.message).toBe("Your parcel is at the door.");
+  });
+
+  it("names the group and its author for group chat messages", () => {
+    const labels = new Map([["com.example.chatapp", "ChatApp"]]);
+    const group = (sender: string, body: string) =>
+      presentArchiveRow(
+        item({
+          applicationId: "com.example.chatapp",
+          appLabel: "ChatApp",
+          conversationTitle: "Weekend Trip",
+          sender,
+          subject: "Weekend Trip",
+          title: "Weekend Trip",
+          preview: body,
+        }),
+        { labels, now: NOW },
+      );
+
+    const linus = group("Linus", "Bringing snacks");
+    expect(linus.title).toBe("Weekend Trip");
+    expect(linus.author).toBe("Linus");
+    expect(linus.message).toBe("Bringing snacks");
+
+    const grace = group("Grace Hopper", "I have the map");
+    expect(grace.title).toBe("Weekend Trip");
+    expect(grace.author).toBe("Grace Hopper");
+
+    const label = archiveRowAccessibilityLabel(linus);
+    expect(label).toBe("ChatApp. Weekend Trip. Linus. Bringing snacks. 11:05. Filed, Deliveries");
+  });
+
+  it("treats blank and package-shaped headings as absent", () => {
+    const labels = new Map([["com.example.chatapp", "ChatApp"]]);
+    const blank = presentArchiveRow(
+      item({
+        applicationId: "com.example.chatapp",
+        appLabel: "ChatApp",
+        conversationTitle: "   ",
+        sender: "  ",
+        subject: "\t ",
+        preview: "Still here",
+      }),
+      { labels, now: NOW },
+    );
+    expect(blank.title).toBe("ChatApp");
+    expect(blank.author).toBeUndefined();
+
+    const packageID = presentArchiveRow(
+      item({
+        applicationId: "com.example.chatapp",
+        appLabel: "ChatApp",
+        sender: "com.example.chatapp",
+        subject: undefined,
+        preview: "Still here",
+      }),
+      { labels, now: NOW },
+    );
+    expect(packageID.title).toBe("ChatApp");
+    expect(packageID.author).toBeUndefined();
+
+    const unknown = presentArchiveRow(
+      item({
+        status: "derived-only",
+        category: null,
+        applicationId: undefined,
+        appLabel: "",
+        title: "Dinner with Sam",
+        preview: undefined,
+      }),
+      { labels, now: NOW },
+    );
+    expect(unknown.title).toBe("Unknown app");
+    expect(unknown.note).toBe("Facts kept: Dinner with Sam");
+  });
+
+  it("includes the app name first in the screen reader label", () => {
+    const labels = new Map([["com.example.monzo", "Monzo"]]);
+    const row = presentArchiveRow(
+      item({
+        applicationId: "com.example.monzo",
+        appLabel: "Monzo",
+        subject: "Payment",
+        preview: "Payment of $24.50 completed.",
+        quiet: true,
+        category: { id: "cat-tx", name: "Transactions", slug: "transaction" },
+      }),
+      { labels, now: NOW },
+    );
+    expect(row.title).toBe("Payment");
+    expect(archiveRowAccessibilityLabel(row)).toBe(
+      "Monzo. Payment. Payment of $24.50 completed. 11:05. Quiet, Transactions",
+    );
+
+    const sms = presentArchiveRow(
+      item({
+        sourceKind: "sms",
+        applicationId: undefined,
+        appLabel: "Messages",
+        sender: "Sam",
+        preview: "Dinner at 8?",
+        category: { id: "cat-personal", name: "Personal", slug: "personal" },
+      }),
+      { labels, now: NOW, smsPackage: "com.google.android.apps.messaging" },
+    );
+    expect(sms.title).toBe("Sam");
+    expect(archiveRowAccessibilityLabel(sms)).toBe("Sam. Dinner at 8? 11:05. Filed, Personal");
   });
 });
 
