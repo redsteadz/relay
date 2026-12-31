@@ -10,6 +10,7 @@ import android.content.pm.PackageInfo
 import android.provider.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -135,5 +136,19 @@ class SourceAppLauncherTest {
       mapOf("status" to "unavailable", "reason" to "launch-failed"),
       SourceAppLauncher.open(refusing, "notification", "com.example.brokenlauncher")
     )
+  }
+
+  @Test
+  fun `lets a SecurityException from a refused launch reach the JS wrapper`() {
+    installLauncher("com.example.blockedlauncher")
+    val refusing = object : ContextWrapper(context) {
+      override fun startActivity(intent: Intent?) {
+        throw SecurityException("synthetic permission denied")
+      }
+    }
+
+    assertThrows(SecurityException::class.java) {
+      SourceAppLauncher.open(refusing, "notification", "com.example.blockedlauncher")
+    }
   }
 }

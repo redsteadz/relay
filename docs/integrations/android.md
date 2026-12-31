@@ -114,10 +114,11 @@ from the phone's package manager for package names, and `getDefaultSmsPackageNam
 SMS app package through `Telephony.Sms.getDefaultSmsPackage` for the Texts icon; both stay on the
 device and uninstalled packages are omitted for a letter tile. `resolveSourceApp` checks whether the
 app that sent a message can be opened (the notification package, or the default SMS app for texts)
-without starting it, and `openSourceApp` starts its launcher screen; most missing apps, packages
-with no launch screen, unsupported source kinds and launch failures return `unavailable` with a
-reason instead of throwing, so the message screen can hide or explain the button. Nothing about the
-message or package is logged with the launch call.
+without starting it, and `openSourceApp` starts its launcher screen; missing apps, packages with no
+launch screen, unsupported source kinds and an activity that disappeared return `unavailable` with
+a reason, so the message screen can hide or explain the button. Other platform exceptions such as
+`SecurityException` propagate from the native module to the JavaScript wrapper, which logs them and
+returns `launch-failed`. Nothing about the message or package is logged with the launch call.
 
 The legacy upload queue is still read in batches of 50 per pass, oldest first, so a large backlog
 does not load all at once; acknowledged rows leave the queue and the next pass continues with the

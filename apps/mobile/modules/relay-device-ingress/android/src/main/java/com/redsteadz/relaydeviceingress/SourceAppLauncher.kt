@@ -10,9 +10,10 @@ import java.util.Locale
 /**
  * Opens the app that sent a message, or says clearly why it cannot.
  *
- * The result is data, not an exception: an uninstalled app or a package with no launcher activity
- * is an ordinary state for an archived message, and the message screen hides the button for it.
- * Nothing is logged with message content or identifiers here; the module only returns a reason.
+ * A missing package, a package with no launcher activity and a disappeared activity are ordinary
+ * states for an archived message, so they come back as data the message screen can act on. Other
+ * platform exceptions are left to propagate to the JavaScript wrapper, which logs them and reports
+ * `launch-failed`. Nothing is logged with message content or identifiers here.
  */
 internal object SourceAppLauncher {
   const val REASON_UNSUPPORTED_SOURCE = "unsupported-source"
@@ -36,16 +37,10 @@ internal object SourceAppLauncher {
       true
     } catch (_: PackageManager.NameNotFoundException) {
       false
-    } catch (_: RuntimeException) {
-      false
     }
     if (!installed) return Resolution(null, REASON_MISSING_APP)
 
-    val launchIntent = try {
-      packageManager.getLaunchIntentForPackage(packageName)
-    } catch (_: RuntimeException) {
-      null
-    }
+    val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
     if (launchIntent == null) return Resolution(null, REASON_NO_LAUNCH_SCREEN)
     return Resolution(packageName, null)
   }
@@ -73,11 +68,7 @@ internal object SourceAppLauncher {
         "reason" to (resolution.reason ?: REASON_MISSING_APP)
       )
     }
-    val launchIntent = try {
-      context.packageManager.getLaunchIntentForPackage(packageName)
-    } catch (_: RuntimeException) {
-      null
-    }
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
     if (launchIntent == null) {
       return mapOf("status" to "unavailable", "reason" to REASON_NO_LAUNCH_SCREEN)
     }
@@ -86,8 +77,6 @@ internal object SourceAppLauncher {
       context.startActivity(launchIntent)
       mapOf("status" to "opened", "packageName" to packageName)
     } catch (_: ActivityNotFoundException) {
-      mapOf("status" to "unavailable", "reason" to REASON_LAUNCH_FAILED)
-    } catch (_: RuntimeException) {
       mapOf("status" to "unavailable", "reason" to REASON_LAUNCH_FAILED)
     }
   }
