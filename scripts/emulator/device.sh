@@ -21,6 +21,7 @@ Usage: scripts/emulator/device.sh <command> [args]
   seed-capture [package ...]           seed synthetic local tenant for the fixture app
   notify [--id N] [--title TEXT] [--text TEXT] [--big-text TEXT] [--long CHARS]
          [--lines "one\ntwo"] [--summary TEXT] [--sub-text TEXT] [--ongoing]
+         [--conversation TITLE] [--sender NAME] [--no-title] [--no-text]
   clear-notifications [--id N]
   snapshot <run-dir> <step>
   ui                                  print current UI hierarchy
@@ -189,6 +190,10 @@ case "$command" in
     summary=""
     sub_text=""
     ongoing=0
+    conversation=""
+    sender=""
+    no_title=0
+    no_text=0
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --id) id="$2"; shift 2 ;;
@@ -200,6 +205,10 @@ case "$command" in
         --summary) summary="$2"; shift 2 ;;
         --sub-text) sub_text="$2"; shift 2 ;;
         --ongoing) ongoing=1; shift ;;
+        --conversation) conversation="$2"; shift 2 ;;
+        --sender) sender="$2"; shift 2 ;;
+        --no-title) no_title=1; shift ;;
+        --no-text) no_text=1; shift ;;
         *) emulator_die "unknown notify option: $1" ;;
       esac
     done
@@ -212,6 +221,10 @@ case "$command" in
     [[ -n "$lines" ]] && broadcast+=(--es "linesB64" "$(printf '%s' "$lines" | base64 -w0)")
     [[ -n "$summary" ]] && broadcast+=(--es "summaryTextB64" "$(printf '%s' "$summary" | base64 -w0)")
     [[ -n "$sub_text" ]] && broadcast+=(--es "subTextB64" "$(printf '%s' "$sub_text" | base64 -w0)")
+    [[ -n "$conversation" ]] && broadcast+=(--es "conversationTitleB64" "$(printf '%s' "$conversation" | base64 -w0)")
+    [[ -n "$sender" ]] && broadcast+=(--es "senderB64" "$(printf '%s' "$sender" | base64 -w0)")
+    [[ "$no_title" == "1" ]] && broadcast+=(--ez noTitle true)
+    [[ "$no_text" == "1" ]] && broadcast+=(--ez noText true)
     [[ "$ongoing" == "1" ]] && broadcast+=(--ez ongoing true)
     adbd shell am broadcast "${broadcast[@]}" | tail -1
     ;;

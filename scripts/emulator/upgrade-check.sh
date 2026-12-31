@@ -624,8 +624,13 @@ upgrade_and_complete() {
   sleep "$timeout"
   stop_app
   snapshot_dbs "$sub/post-1"
+  local verify_expect="complete"
+  if sqlite3 "$prep_dir/pre-dbs/relay-capture.db" \
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_archive';" 2>/dev/null | grep -qx 1; then
+    verify_expect="archive"
+  fi
   if ! python3 "$here/verify-upgrade.py" --pre "$prep_dir/pre-dbs" --post "$sub/post-1" \
-      --manifest "$prep_dir/manifest.json" --expect complete > "$sub/verify-complete.log" 2>&1; then
+      --manifest "$prep_dir/manifest.json" --expect "$verify_expect" > "$sub/verify-complete.log" 2>&1; then
     report "complete verification failed for $sub; see $sub/verify-complete.log"
     cat "$sub/verify-complete.log" >> "$RUN_DIR/run.log"
     return 1
@@ -677,7 +682,7 @@ print(best[0], best[1])
 
 visible_old_messages() {
   local xml="$1"
-  grep -oE 'Synthetic upgrade body [1-6]|Secondary body (one|two)|Upgrade message [1-6]|Upgrade secondary (one|two)' <<<"$xml" || true
+  grep -oE 'Synthetic upgrade body [1-5]|Expanded body for upgrade message 6|Secondary body (one|two)' <<<"$xml" || true
 }
 
 verify_inbox_after_upgrade() {
@@ -747,11 +752,14 @@ verify_inbox_after_upgrade() {
     report "inbox check failed: Inbox screen did not open"
     return 1
   fi
-  local tries=0 top_messages="" count=""
+  local tries=0 top_messages="" count="" legacy_grouped=0
   while (( tries < 30 )); do
     xml="$(dump_ui_xml)"
     top_messages="$(visible_old_messages "$xml")"
     count="$(grep -c . <<<"$top_messages" || true)"
+    if grep -qF "2 copies" <<<"$xml"; then
+      legacy_grouped=1
+    fi
     if (( count >= 3 )); then
       break
     fi
@@ -759,22 +767,69 @@ verify_inbox_after_upgrade() {
     tries=$((tries + 1))
   done
   capture_snapshot "$evidence" "inbox-after-upgrade"
-  # Scroll once to include older seeded rows from the bottom of the list.
-  adbd shell input swipe 540 1800 540 800 300 >/dev/null 2>&1 || true
-  sleep 2
-  local scrolled_messages
-  scrolled_messages="$(visible_old_messages "$(dump_ui_xml)")"
-  capture_snapshot "$evidence" "inbox-after-upgrade-scrolled"
-  {
-    [[ -n "$top_messages" ]] && printf '%s\n' "$top_messages"
-    [[ -n "$scrolled_messages" ]] && printf '%s\n' "$scrolled_messages"
-  } | sort -u > "$evidence/visible-old-messages.txt"
+  : > "$evidence/all-seen-messages.txt"
+  [[ -n "$top_messages" ]] && printf '%s\n' "$top_messages" >> "$evidence/all-seen-messages.txt"
+  # Scroll through the list until every seeded message has been seen or the list stops yielding
+  # new rows. New inbox rows can be taller than the old design, so one swipe is not enough.
+  local scroll_index=0 stale_rounds=0 previous_count count=0
+  while (( scroll_index < 15 )); do
+    previous_count="$(sort -u "$evidence/all-seen-messages.txt" | grep -c . || true)"
+    adbd shell input swipe 540 1650 540 1150 800 >/dev/null 2>&1 || true
+    sleep 2
+    scroll_index=$((scroll_index + 1))
+    local xml_now
+    xml_now="$(dump_ui_xml)"
+    if grep -qF "2 copies" <<<"$xml_now"; then
+      legacy_grouped=1
+    fi
+    local seen_now
+    seen_now="$(visible_old_messages "$xml_now")"
+    [[ -n "$seen_now" ]] && printf '%s\n' "$seen_now" >> "$evidence/all-seen-messages.txt"
+    if [[ -n "$seen_now" ]]; then
+      capture_snapshot "$evidence" "inbox-after-upgrade-scroll-$scroll_index"
+    fi
+    sort -u "$evidence/all-seen-messages.txt" -o "$evidence/all-seen-messages.txt"
+    count="$(grep -c . "$evidence/all-seen-messages.txt" || true)"
+    if (( count >= 8 )); then
+      break
+    fi
+    if (( count == previous_count )); then
+      stale_rounds=$((stale_rounds + 1))
+      if (( stale_rounds >= 3 )); then
+        break
+      fi
+    else
+      stale_rounds=0
+    fi
+  done
+  cp "$evidence/all-seen-messages.txt" "$evidence/visible-old-messages.txt"
   count="$(grep -c . "$evidence/visible-old-messages.txt" || true)"
-  if (( count < 3 )); then
-    report "inbox check failed: only $count old seeded messages visible in Inbox"
+  local expected=(
+    "Synthetic upgrade body 1"
+    "Synthetic upgrade body 2"
+    "Synthetic upgrade body 3"
+    "Synthetic upgrade body 4"
+    "Synthetic upgrade body 5"
+    "Expanded body for upgrade message 6"
+    "Secondary body one"
+    "Secondary body two"
+  )
+  local missing=()
+  local item
+  for item in "${expected[@]}"; do
+    if ! grep -qxF -- "$item" "$evidence/visible-old-messages.txt"; then
+      missing+=("$item")
+    fi
+  done
+  if (( ${#missing[@]} > 0 )); then
+    report "inbox check failed: ${#missing[@]} of 8 old seeded message bodies missing from Inbox: ${missing[*]}; seen: $(paste -sd ', ' "$evidence/visible-old-messages.txt")"
     return 1
   fi
-  report "inbox check passed: $count old seeded messages visible in Inbox: $(paste -sd ', ' "$evidence/visible-old-messages.txt")"
+  if [[ "$legacy_grouped" != "1" ]]; then
+    report "inbox check failed: identical legacy archive rows did not group after repeat_key backfill"
+    return 1
+  fi
+  report "inbox check passed: all 8 old seeded message bodies visible in Inbox and identical legacy rows grouped: $(paste -sd ', ' "$evidence/visible-old-messages.txt")"
   return 0
 }
 
