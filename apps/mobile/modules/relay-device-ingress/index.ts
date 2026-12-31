@@ -501,7 +501,7 @@ const RelayDeviceIngress = {
   async getStorageStatus(): Promise<DeviceStorageStatus> {
     if (demoModeEnabled()) return demoDeviceIngress.getStorageStatus();
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
-      return { freeBytes: 0, lowSpace: false, writeReserveBytes: 0 };
+      return { freeBytes: 0, lowSpace: false, relayBytes: 0, writeReserveBytes: 0 };
     }
     return NativeRelayDeviceIngress.getStorageStatus();
   },

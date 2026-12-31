@@ -201,6 +201,8 @@ export type DeviceStorageStatus = {
   freeBytes: number;
   lowSpace: boolean;
   writeReserveBytes: number;
+  /** Bytes held by Relay's own databases and their sidecars on this phone. */
+  relayBytes: number;
 };
 
 /** What the listener reports the moment a capture lands in the queue. Never capture content. */

@@ -3,9 +3,9 @@ import { useEffect, useRef } from "react";
 import { StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { RelayIcon, type RelayIconName } from "@/components/ui";
+import { AppText, RelayIcon, type RelayIconName } from "@/components/ui";
 import { localOnlyBuildEnabled, localOnlyOpensOnInbox } from "@/lib/development-access";
-import { useRelayTheme } from "@/theme";
+import { fontFamilies, useRelayTheme } from "@/theme";
 
 /**
  * The five places a person can be.
@@ -26,12 +26,20 @@ const symbols: Record<string, RelayIconName> = {
   settings: "settings",
 };
 
+const titles: Record<string, string> = {
+  automations: "Rules",
+  connections: "Sources",
+  inbox: "Inbox",
+  index: "Today",
+  settings: "Settings",
+};
+
 export default function TabsLayout() {
   const theme = useRelayTheme();
   const router = useRouter();
   const pathname = usePathname();
   const launchChecked = useRef(false);
-  const { colors, radii, sizes, spacing, typography } = theme.relay;
+  const { bento, radii, sizes, spacing } = theme.relay;
   const insets = useSafeAreaInsets();
 
   useEffect(() => {
@@ -44,12 +52,23 @@ export default function TabsLayout() {
     <Tabs
       screenOptions={({ route }) => ({
         headerShown: false,
-        tabBarActiveTintColor: colors.accent,
-        tabBarInactiveTintColor: colors.textMuted,
-        tabBarLabelStyle: typography.caption,
+        tabBarActiveTintColor: bento.ink,
+        tabBarInactiveTintColor: bento.muted,
+        tabBarLabel: ({ color, focused }) => (
+          <AppText
+            style={{
+              color,
+              fontFamily: focused ? fontFamilies.bodyStrong : fontFamilies.bodyMedium,
+              textAlign: "center",
+            }}
+            variant="caption"
+          >
+            {titles[route.name] ?? ""}
+          </AppText>
+        ),
         tabBarStyle: {
-          backgroundColor: colors.background,
-          borderTopColor: colors.borderSubtle,
+          backgroundColor: bento.canvas,
+          borderTopColor: bento.line,
           borderTopWidth: theme.relay.borders.hairline,
           elevation: theme.relay.elevation.flat,
           height: sizes.navigationBar + insets.bottom,
@@ -61,15 +80,15 @@ export default function TabsLayout() {
             style={[
               styles.indicator,
               {
-                backgroundColor: focused ? colors.accentSubtle : "transparent",
-                borderRadius: radii.pill,
-                paddingHorizontal: spacing.lg,
+                backgroundColor: focused ? bento.blue : "transparent",
+                borderRadius: radii.md,
+                paddingHorizontal: spacing.sm,
                 paddingVertical: spacing.xxs,
               },
             ]}
           >
             <RelayIcon
-              color={focused ? colors.accent : colors.textMuted}
+              color={focused ? bento.blueInk : bento.muted}
               name={symbols[route.name] ?? "inbox"}
               size={sizes.icon.lg}
             />

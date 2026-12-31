@@ -272,7 +272,7 @@ async function readStorageStatus(): Promise<DeviceStorageStatus> {
       integration: "relay-device-ingress",
       operation: "getStorageStatus",
     });
-    return { freeBytes: 0, lowSpace: false, writeReserveBytes: 0 };
+    return { freeBytes: 0, lowSpace: false, relayBytes: 0, writeReserveBytes: 0 };
   }
 }
 

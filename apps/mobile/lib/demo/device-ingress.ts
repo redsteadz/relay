@@ -40,6 +40,7 @@ import type {
 } from "../../modules/relay-device-ingress/src/RelayDeviceIngressModule";
 import { CAPTURE_QUEUE_MAX_AGE_MS, type QueuedCapture } from "../capture-queue";
 import { normalizeNotificationAppChoices } from "../notification-capture";
+import { demoArchiveIsCleared } from "./archive";
 import { demoAppIcons } from "./archiveIcons";
 import { demoUuid } from "./ids";
 import { demoDatabase } from "./store";
@@ -733,6 +734,7 @@ export const demoDeviceIngress: DemoDeviceIngress = {
     Promise.resolve({
       freeBytes: 8 * 1024 * 1024 * 1024,
       lowSpace: false,
+      relayBytes: demoArchiveIsCleared() ? 0 : 420 * 1024 * 1024,
       writeReserveBytes: 64 * 1024 * 1024,
     }),
   configureNotificationSilence: demoConfigureNotificationSilence,
