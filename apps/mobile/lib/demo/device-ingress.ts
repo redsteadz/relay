@@ -34,6 +34,9 @@ import type {
   NotificationCapturePreview,
   SelectableNotificationApp,
   SmsCapturePreview,
+  SourceAppOpenResult,
+  SourceAppResolution,
+  SourceAppTarget,
 } from "../../modules/relay-device-ingress/src/RelayDeviceIngressModule";
 import { CAPTURE_QUEUE_MAX_AGE_MS, type QueuedCapture } from "../capture-queue";
 import { normalizeNotificationAppChoices } from "../notification-capture";
@@ -646,6 +649,8 @@ export type DemoDeviceIngress = {
   getApplicationIcons(packageNames: readonly string[]): Promise<Record<string, string>>;
   getCapabilities(): Promise<DemoNativeCapabilities>;
   getDefaultSmsPackageName(): Promise<string | undefined>;
+  resolveSourceApp(target: SourceAppTarget): Promise<SourceAppResolution>;
+  openSourceApp(target: SourceAppTarget): Promise<SourceAppOpenResult>;
   getNotificationCapturePreviews(
     tenantId: string,
     now?: number,
@@ -683,6 +688,21 @@ export type DemoDeviceIngress = {
   syncSmsInbox(tenantId: string): Promise<number>;
 };
 
+function demoResolveSourceApp(target: SourceAppTarget): SourceAppResolution {
+  const sourceKind = target.sourceKind.trim().toLowerCase();
+  if (sourceKind === "sms") {
+    return { status: "available", packageName: "com.google.android.apps.messaging" };
+  }
+  if (sourceKind !== "notification") {
+    return { status: "unavailable", reason: "unsupported-source" };
+  }
+  const packageName = target.applicationId?.trim();
+  if (packageName === undefined || packageName.length === 0) {
+    return { status: "unavailable", reason: "missing-app" };
+  }
+  return { status: "available", packageName };
+}
+
 export const demoDeviceIngress: DemoDeviceIngress = {
   acknowledgeCapture: demoAcknowledgeCapture,
   clearCaptureQueue: demoClearCaptureQueue,
@@ -697,6 +717,12 @@ export const demoDeviceIngress: DemoDeviceIngress = {
   getApplicationIcons: (packageNames) => Promise.resolve(demoAppIcons(packageNames)),
   getCapabilities: demoCapabilities,
   getDefaultSmsPackageName: () => Promise.resolve("com.google.android.apps.messaging"),
+  resolveSourceApp: (target) => Promise.resolve(demoResolveSourceApp(target)),
+  openSourceApp: (target) => {
+    const resolved = demoResolveSourceApp(target);
+    if (resolved.status === "unavailable") return Promise.resolve(resolved);
+    return Promise.resolve({ status: "opened", packageName: resolved.packageName });
+  },
   getNotificationCapturePreviews: () => demoNotificationPreviews(),
   getReadyCaptures: demoReadyCaptures,
   getRetainedCaptureContent: (_, envelopeIds) => demoRetainedContent(envelopeIds),

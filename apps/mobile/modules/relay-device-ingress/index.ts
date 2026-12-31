@@ -16,6 +16,7 @@ import buildConstants from "../../config/build.constants.json";
 import { demoDeviceIngress } from "../../lib/demo/device-ingress";
 import { demoModeEnabled } from "../../lib/demo/mode";
 import { normalizeNotificationAppChoices } from "../../lib/notification-capture";
+import { logMobileError } from "../../lib/observability";
 import { DEVICE_STORAGE_FULL_CODE, isStorageFullError } from "./errors";
 import NativeRelayDeviceIngress, {
   type ArchiveCursor,
@@ -38,6 +39,10 @@ import NativeRelayDeviceIngress, {
   type SelectableNotificationApp,
   type SmsCapturePreview,
   type SmsSenderChoice,
+  type SourceAppOpenResult,
+  type SourceAppResolution,
+  type SourceAppTarget,
+  type SourceAppUnavailableReason,
 } from "./src/RelayDeviceIngressModule";
 
 export { DEVICE_STORAGE_FULL_CODE, isStorageFullError } from "./errors";
@@ -62,6 +67,10 @@ export type {
   SelectableNotificationApp,
   SmsCapturePreview,
   SmsSenderChoice,
+  SourceAppOpenResult,
+  SourceAppResolution,
+  SourceAppTarget,
+  SourceAppUnavailableReason,
 };
 
 const buildVariants = buildConstants.buildVariants as Record<RelayBuildVariant, RelayBuildVariant>;
@@ -508,6 +517,52 @@ const RelayDeviceIngress = {
     if (demoModeEnabled()) return demoDeviceIngress.getDefaultSmsPackageName();
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return undefined;
     return (await NativeRelayDeviceIngress.getDefaultSmsPackageName()) ?? undefined;
+  },
+  /**
+   * Whether the app that sent a message can be opened, without opening it.
+   *
+   * Notification messages resolve to the app's package; texts resolve to the phone's default SMS
+   * app. Missing apps and packages with no launch screen come back as `unavailable` so the message
+   * screen can hide the button rather than fail when tapped.
+   */
+  async resolveSourceApp(target: SourceAppTarget): Promise<SourceAppResolution> {
+    if (demoModeEnabled()) return demoDeviceIngress.resolveSourceApp(target);
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { status: "unavailable", reason: "unsupported-platform" };
+    }
+    try {
+      return await NativeRelayDeviceIngress.resolveSourceApp(
+        target.sourceKind,
+        target.applicationId ?? null,
+      );
+    } catch (error: unknown) {
+      logMobileError("device.resolve_source_app_failed", error, {
+        code: "SOURCE_APP_RESOLVE_FAILED",
+        integration: "relay-device-ingress",
+        operation: "resolveSourceApp",
+      });
+      return { status: "unavailable", reason: "launch-failed" };
+    }
+  },
+  /** Opens the app that sent a message, or says clearly why it could not. */
+  async openSourceApp(target: SourceAppTarget): Promise<SourceAppOpenResult> {
+    if (demoModeEnabled()) return demoDeviceIngress.openSourceApp(target);
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) {
+      return { status: "unavailable", reason: "unsupported-platform" };
+    }
+    try {
+      return await NativeRelayDeviceIngress.openSourceApp(
+        target.sourceKind,
+        target.applicationId ?? null,
+      );
+    } catch (error: unknown) {
+      logMobileError("device.open_source_app_failed", error, {
+        code: "SOURCE_APP_OPEN_FAILED",
+        integration: "relay-device-ingress",
+        operation: "openSourceApp",
+      });
+      return { status: "unavailable", reason: "launch-failed" };
+    }
   },
   /**
    * Opens Android's own notification settings for one application.
