@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  FlatList,
   Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   useWindowDimensions,
   View,
@@ -71,7 +71,7 @@ export function BentoRepeatSheet({
   const { height } = useWindowDimensions();
   const [state, setState] = useState<CopiesState>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
-  const now = new Date();
+  const [now] = useState(() => new Date());
   const mixedAuthors = (row.repeatAuthors?.length ?? 0) > 1;
 
   useEffect(() => {
@@ -146,56 +146,60 @@ export function BentoRepeatSheet({
             </Pressable>
           </View>
 
-          <ScrollView
-            contentContainerStyle={{ gap: spacing.sm, paddingTop: spacing.md }}
-            style={{ flexShrink: 1 }}
-          >
-            {state.status === "loading" ? (
-              <View
-                accessibilityLabel="Loading copies"
-                accessibilityLiveRegion="polite"
-                accessibilityRole="progressbar"
-                style={[styles.center, { gap: spacing.sm, paddingVertical: spacing.xl }]}
-              >
-                <ActivityIndicator color={bento.blue} size="small" />
-                <AppText style={{ color: bento.muted }} variant="caption">
-                  Loading copies
-                </AppText>
-              </View>
-            ) : state.status === "error" ? (
-              <View
-                accessibilityLiveRegion="assertive"
-                style={[styles.center, { gap: spacing.sm, paddingVertical: spacing.xl }]}
-              >
-                <AppText style={{ color: bento.coral }} variant="caption">
-                  Couldn&apos;t load copies.
-                </AppText>
-                <BentoButton
-                  label="Try again"
-                  onPress={() => setAttempt((value) => value + 1)}
-                  tone="primary"
-                />
-              </View>
-            ) : state.copies.length === 0 ? (
-              <View style={[styles.center, { paddingVertical: spacing.xl }]}>
-                <AppText style={{ color: bento.muted }} variant="caption">
-                  No copies match this view.
-                </AppText>
-              </View>
-            ) : (
-              state.copies.map((copy) => (
+          {state.status === "loading" ? (
+            <View
+              accessibilityLabel="Loading copies"
+              accessibilityLiveRegion="polite"
+              accessibilityRole="progressbar"
+              style={[styles.center, { gap: spacing.sm, paddingVertical: spacing.xl }]}
+            >
+              <ActivityIndicator color={bento.blue} size="small" />
+              <AppText style={{ color: bento.muted }} variant="caption">
+                Loading copies
+              </AppText>
+            </View>
+          ) : state.status === "error" ? (
+            <View
+              accessibilityLiveRegion="assertive"
+              style={[styles.center, { gap: spacing.sm, paddingVertical: spacing.xl }]}
+            >
+              <AppText style={{ color: bento.coral }} variant="caption">
+                Couldn&apos;t load copies.
+              </AppText>
+              <BentoButton
+                label="Try again"
+                onPress={() => setAttempt((value) => value + 1)}
+                tone="primary"
+              />
+            </View>
+          ) : state.copies.length === 0 ? (
+            <View style={[styles.center, { paddingVertical: spacing.xl }]}>
+              <AppText style={{ color: bento.muted }} variant="caption">
+                No copies match this view.
+              </AppText>
+            </View>
+          ) : (
+            <FlatList
+              contentContainerStyle={{ gap: spacing.sm, paddingTop: spacing.md }}
+              data={state.copies}
+              initialNumToRender={10}
+              keyExtractor={(copy) => `${copy.profileId}:${copy.id}`}
+              maxToRenderPerBatch={10}
+              renderItem={({ item }) => (
                 <BentoCopyRow
-                  key={`${copy.profileId}:${copy.id}`}
-                  copy={copy}
+                  copy={item}
                   labels={labels}
                   mixedAuthors={mixedAuthors}
                   now={now}
-                  onPress={() => onOpenCopy(copy)}
+                  onPress={() => onOpenCopy(item)}
                   smsPackage={smsPackage}
                 />
-              ))
-            )}
-          </ScrollView>
+              )}
+              showsVerticalScrollIndicator={false}
+              style={{ flexShrink: 1 }}
+              windowSize={7}
+            />
+          )}
         </View>
       </View>
     </Modal>
