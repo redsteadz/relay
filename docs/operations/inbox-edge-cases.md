@@ -319,3 +319,29 @@ on the same day: `Linus` at 14:00 and `Grace Hopper` at 14:01, so Grace's copy i
 - Combining the `Linus` search with app filter ChatApp, date filter `Today`, or `Needs you` when
   any copy needs you keeps the count and the copy list equal; the row never shows a count that
   differs from the copies shown after tapping it.
+
+## Running On The Emulator
+
+`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,midnight,page,unknown] [--out DIR] [--stop]`
+starts the emulator and Metro when needed, installs the development APK and the notification fixture,
+clears Relay between groups, and drives `scripts/emulator/inbox-check.py` with the device clock and
+timezone set to `Asia/Karachi` (PKT). Evidence is written to `DIR` (`checks.log`, `RESULT`, and
+screenshots, UI trees, filtered and full logcat on failures or launches that miss Inbox).
+
+The `titles` group covers TC-01..06, TC-15, TC-16 and TC-17; `longtext` covers TC-07, TC-08, TC-09
+and TC-14; `repeats` covers TC-05, TC-10, TC-13 and TC-18 including the thirteenth live arrival and
+the copy sheet counts; `midnight` covers TC-11; `page` covers TC-12 with 41 newer unique rows and a
+12-copy group across the 50-row page boundary; `unknown` covers the uninstalled-package fallback in
+TC-06. The fixture app label is `Relay Notification Fixture` in place of the fictional ChatApp and
+ParcelPal labels, but title, sender, conversation, `You` filtering and `(N messages)` stripping are
+tested through real notifications and the real encrypted archive.
+
+Not exercised on the emulator by this script: mixed Quiet and Needs you tags (no rule or model
+derivation fixture is configured), custom date ranges (the UI exposes Today, This week and This
+month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows that
+have no whole capture to post, the stored `sender = "You"` legacy-row repair (new captures never
+store `You`, so the read repair stays covered by the Kotlin/JS tests), and the redesigned detail
+screen, which waits on the colour pick. The UI accessibility tree caps very long text attributes
+near 1,000 characters, so for the 10,000 and 40,000 character bodies the emulator check proves the
+archive byte count holds the whole body and the row expands height with Show more/Show less rather
+than asserting the final character in the UI tree; the 300-newline body's final `end` is visible.

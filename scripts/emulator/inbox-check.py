@@ -1,0 +1,1467 @@
+#!/usr/bin/env python3
+"""Drive synthetic inbox cases on the Android emulator and record evidence.
+
+The wrapper scripts/emulator/inbox-check.sh starts the emulator and Metro, installs the APK and
+the notification fixture, then calls this script. Every check below is synthetic and uses the
+real notification listener, the real encrypted capture archive and the real inbox UI.
+
+Run from a checkout whose JavaScript Metro serves. Output goes to --out: checks.log, RESULT and,
+on a failure or a startup miss, a screenshot, UI tree, filtered logcat and full logcat.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SERIAL = os.environ.get("RELAY_ANDROID_SERIAL", "emulator-5554")
+PACKAGE = os.environ.get("RELAY_APP_PACKAGE", "com.redsteadz.relay")
+FIXTURE_PACKAGE = os.environ.get("RELAY_FIXTURE_PACKAGE", "com.redsteadz.notificationfixture")
+TENANT = os.environ.get(
+    "RELAY_SYNTHETIC_TENANT", "relay-synthetic-local-development-notification-capture"
+)
+METRO_PORT = os.environ.get("RELAY_METRO_PORT", "8088")
+FIXTURE_LABEL = "Relay Notification Fixture"
+KARACHI = timezone(timedelta(hours=5))
+
+
+def local_pkt(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=KARACHI).timestamp())
+
+
+def parse_bounds(node: ET.Element) -> tuple[int, int, int, int] | None:
+    match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not match:
+        return None
+    return tuple(int(value) for value in match.groups())  # type: ignore[return-value]
+
+
+class CheckFailure(Exception):
+    pass
+
+
+class InboxRunner:
+    def __init__(self, out_dir: Path, device_sh: Path) -> None:
+        self.out = out_dir
+        self.device_sh = device_sh
+        self.lines: list[str] = []
+        self.failures: list[str] = []
+        self.current_group = "setup"
+        self.out.mkdir(parents=True, exist_ok=True)
+
+    # ---- process and adb helpers -------------------------------------------------------------
+    def adb(self, *args: str, timeout: int = 90, stdin: str | None = None) -> str:
+        result = subprocess.run(
+            ["adb", "-s", SERIAL, *args],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"adb {' '.join(args[:2])} failed ({result.returncode}): "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+        return result.stdout
+
+    def adb_quiet(self, *args: str, timeout: int = 90) -> str:
+        try:
+            return self.adb(*args, timeout=timeout)
+        except Exception:
+            return ""
+
+    def shell(self, command: str, timeout: int = 90) -> str:
+        return self.adb("shell", command, timeout=timeout)
+
+    def device(self, *args: str, timeout: int = 90) -> str:
+        result = subprocess.run(
+            ["bash", str(self.device_sh), *args],
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"device.sh {' '.join(args)} failed: {result.stderr.strip() or result.stdout.strip()}"
+            )
+        return result.stdout
+
+    def log(self, line: str) -> None:
+        self.lines.append(line)
+        with (self.out / "checks.log").open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        print(line, flush=True)
+
+    def pass_check(self, name: str, detail: str) -> None:
+        self.log(f"PASS {name}: {detail}")
+
+    def fail_check(self, name: str, detail: str) -> None:
+        self.failures.append(f"{name}: {detail}")
+        self.log(f"FAIL {name}: {detail}")
+
+    def require(self, condition: bool, name: str, detail: str) -> None:
+        if condition:
+            self.pass_check(name, detail)
+        else:
+            raise CheckFailure(f"{name}: {detail}")
+
+    def check(self, condition: bool, name: str, detail: str) -> None:
+        if condition:
+            self.pass_check(name, detail)
+        else:
+            self.fail_check(name, detail)
+
+    # ---- evidence ----------------------------------------------------------------------------
+    def snapshot(self, name: str, *, include_full_logcat: bool = False) -> Path:
+        directory = self.out / "evidence" / self.current_group
+        (directory / "screenshots").mkdir(parents=True, exist_ok=True)
+        (directory / "ui").mkdir(parents=True, exist_ok=True)
+        (directory / "logs").mkdir(parents=True, exist_ok=True)
+        png = directory / "screenshots" / f"{name}.png"
+        with png.open("wb") as handle:
+            result = subprocess.run(
+                ["adb", "-s", SERIAL, "exec-out", "screencap", "-p"],
+                stdout=handle,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            if result.returncode != 0:
+                pass
+        xml = self.dump_xml()
+        (directory / "ui" / f"{name}.xml").write_text(xml, encoding="utf-8")
+        filtered = self.adb_quiet(
+            "logcat", "-d", "-v", "threadtime", "RelayNotificationCapture:V",
+            "ReactNativeJS:V", "ReactNative:V", "AndroidRuntime:V", "*:S",
+        )
+        (directory / "logs" / f"{name}-filtered.log").write_text(filtered, encoding="utf-8")
+        if include_full_logcat:
+            full_path = directory / "logs" / f"{name}-full.log"
+            try:
+                with full_path.open("wb") as handle:
+                    subprocess.run(
+                        ["adb", "-s", SERIAL, "logcat", "-d", "-v", "threadtime"],
+                        stdout=handle,
+                        stderr=subprocess.DEVNULL,
+                        timeout=120,
+                    )
+            except Exception:
+                pass
+        return directory
+
+    # ---- UI ----------------------------------------------------------------------------------
+    def dump_xml(self) -> str:
+        for _ in range(4):
+            self.adb_quiet("shell", "uiautomator dump /sdcard/relay-emulator-ui.xml", timeout=45)
+            xml = self.adb_quiet("exec-out", "cat /sdcard/relay-emulator-ui.xml", timeout=45)
+            self.adb_quiet("shell", "rm -f /sdcard/relay-emulator-ui.xml")
+            if xml.strip().startswith("<?xml"):
+                return xml
+            time.sleep(0.6)
+        return ""
+
+    @staticmethod
+    def nodes(xml: str) -> list[ET.Element]:
+        if not xml.strip():
+            return []
+        try:
+            root = ET.fromstring(xml)
+        except ET.ParseError:
+            return []
+        return list(root.iter("node"))
+
+    def texts(self, xml: str) -> list[str]:
+        found: list[str] = []
+        for node in self.nodes(xml):
+            for attr in ("text", "content-desc"):
+                value = node.attrib.get(attr, "")
+                if value:
+                    found.append(value)
+        return found
+
+    def find_node(
+        self,
+        xml: str,
+        *,
+        text: str | None = None,
+        desc: str | None = None,
+        contains: str | None = None,
+        bottom_only: bool = False,
+    ) -> ET.Element | None:
+        for node in self.nodes(xml):
+            bounds = parse_bounds(node)
+            if bounds is None:
+                continue
+            if bottom_only and bounds[1] < 1900:
+                continue
+            if text is not None and node.attrib.get("text") != text:
+                continue
+            if desc is not None and node.attrib.get("content-desc") != desc:
+                continue
+            if contains is not None and contains not in (
+                node.attrib.get("text", "") + "\n" + node.attrib.get("content-desc", "")
+            ):
+                continue
+            return node
+        return None
+
+    def tap_node(self, node: ET.Element) -> None:
+        bounds = parse_bounds(node)
+        if bounds is None:
+            raise CheckFailure("node has no bounds")
+        x = (bounds[0] + bounds[2]) // 2
+        y = (bounds[1] + bounds[3]) // 2
+        self.shell(f"input tap {x} {y}")
+        time.sleep(0.7)
+
+    def tap_desc(self, desc: str, xml: str | None = None, *, contains: bool = False) -> bool:
+        xml = xml if xml is not None else self.dump_xml()
+        node = self.find_node(xml, desc=None if contains else desc, contains=desc if contains else None)
+        if node is None:
+            # Fall back to a node whose content-desc equals desc only (contains can hit rows too).
+            for candidate in self.nodes(xml):
+                if candidate.attrib.get("content-desc") == desc:
+                    node = candidate
+                    break
+        if node is None:
+            return False
+        self.tap_node(node)
+        return True
+
+    def tap_text(self, text: str, xml: str | None = None, *, bottom_only: bool = False) -> bool:
+        xml = xml if xml is not None else self.dump_xml()
+        node = self.find_node(xml, text=text, bottom_only=bottom_only)
+        if node is None and bottom_only:
+            node = self.find_node(xml, desc=text, bottom_only=True)
+        if node is None:
+            return False
+        self.tap_node(node)
+        return True
+
+    def tap_tab(self, label: str) -> bool:
+        xml = self.dump_xml()
+        node = self.find_node(xml, desc=label, bottom_only=True)
+        if node is None:
+            node = self.find_node(xml, text=label, bottom_only=True)
+        if node is None:
+            return False
+        self.tap_node(node)
+        return True
+
+    def swipe(self, direction: str, duration: int = 800) -> None:
+        # Short, slow swipes overlap the previous viewport so no row is skipped by fling inertia.
+        if direction == "up":  # reveal older content lower in the list
+            self.shell(f"input swipe 540 1650 540 1150 {duration}")
+        elif direction == "down":  # return toward the top
+            self.shell(f"input swipe 540 1150 540 1650 {duration}")
+        elif direction == "sheet_up":
+            self.shell(f"input swipe 540 1750 540 1250 {duration}")
+        elif direction == "sheet_down":
+            self.shell(f"input swipe 540 1250 540 1750 {duration}")
+        time.sleep(0.7)
+
+    def wait_until(self, predicate, timeout: float, interval: float = 0.7, overlay: bool = True):
+        deadline = time.time() + timeout
+        last_xml = ""
+        while time.time() < deadline:
+            last_xml = self.dump_xml()
+            if overlay and self.handle_dev_overlay(last_xml):
+                time.sleep(0.7)
+                continue
+            if "Get started" in last_xml:
+                self.tap_text("Get started", last_xml)
+                time.sleep(0.8)
+                continue
+            result = predicate(last_xml)
+            if result:
+                return result
+            time.sleep(interval)
+        return None
+
+    def handle_dev_overlay(self, xml: str) -> bool:
+        if "This is the developer menu" in xml and self.find_node(xml, text="Continue") is not None:
+            self.tap_text("Continue", xml)
+            return True
+        if "Open React Native dev menu" in xml or "Toggle performance monitor" in xml:
+            if self.find_node(xml, desc="Close") is not None:
+                self.tap_desc("Close", xml)
+                return True
+        if "DEVELOPMENT SERVERS" in xml and "Relay" in xml:
+            self.launch_dev_url()
+            return True
+        return False
+
+    # ---- clock, capture database -------------------------------------------------------------
+    def set_clock(self, epoch: int) -> None:
+        self.shell("settings put global auto_time 0")
+        self.shell(f"date -u -s @{epoch}")
+        time.sleep(0.3)
+
+    def set_timezone(self) -> None:
+        self.shell("setprop persist.sys.timezone Asia/Karachi")
+        self.shell("cmd alarm set-timezone Asia/Karachi")
+        time.sleep(0.4)
+        output = self.shell("date")
+        if "PKT" not in output and "+05" not in output:
+            raise CheckFailure(f"timezone did not become Asia/Karachi: {output.strip()}")
+        self.pass_check("timezone", "device timezone is Asia/Karachi (PKT +05)")
+
+    def db_rows(self) -> list[dict[str, str]]:
+        sql = (
+            "SELECT envelope_id, tenant_id, source_kind, captured_at, completeness, "
+            "group_summary, COALESCE(repeat_key, ''), byte_count FROM capture_archive "
+            "ORDER BY captured_at, rowid;\n"
+        )
+        result = subprocess.run(
+            ["adb", "-s", SERIAL, "shell", f"run-as {PACKAGE} sqlite3 databases/relay-capture.db"],
+            input=sql,
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+        rows: list[dict[str, str]] = []
+        for line in result.stdout.splitlines():
+            parts = line.split("|")
+            if len(parts) != 8:
+                continue
+            rows.append(
+                {
+                    "id": parts[0],
+                    "tenant": parts[1],
+                    "kind": parts[2],
+                    "captured_at": parts[3],
+                    "completeness": parts[4],
+                    "group_summary": parts[5],
+                    "repeat_key": parts[6],
+                    "byte_count": parts[7],
+                }
+            )
+        return rows
+
+    def new_ids(self, before: set[str]) -> list[dict[str, str]]:
+        return [row for row in self.db_rows() if row["id"] not in before]
+
+    def post(
+        self,
+        *,
+        ident: int,
+        text: str | None = None,
+        big_text: str | None = None,
+        title: str | None = None,
+        conversation: str | None = None,
+        sender: str | None = None,
+        no_title: bool = False,
+        no_text: bool = False,
+        clear_after: bool = True,
+    ) -> list[dict[str, str]]:
+        before = {row["id"] for row in self.db_rows()}
+        args = ["notify", "--id", str(ident)]
+        if no_title:
+            args.append("--no-title")
+        else:
+            args += ["--title", title if title is not None else "Fixture notification"]
+        if no_text:
+            args.append("--no-text")
+        elif text is not None:
+            args += ["--text", text]
+        if big_text is not None:
+            args += ["--big-text", big_text]
+        if conversation is not None:
+            args += ["--conversation", conversation]
+        if sender is not None:
+            args += ["--sender", sender]
+        self.device(*args)
+        deadline = time.time() + 20
+        created: list[dict[str, str]] = []
+        while time.time() < deadline:
+            created = self.new_ids(before)
+            if created:
+                time.sleep(0.4)
+                created = self.new_ids(before)
+                if created:
+                    break
+            time.sleep(0.25)
+        if not created:
+            raise CheckFailure(f"notification {ident} was not archived")
+        if clear_after:
+            self.device("clear-notifications", timeout=30)
+        return created
+
+    # ---- app lifecycle -----------------------------------------------------------------------
+    def wake_screen(self) -> None:
+        self.adb_quiet("shell", "settings put system screen_off_timeout 2147483647")
+        self.adb_quiet("shell", "settings put global stay_on_while_plugged_in 7")
+        self.adb_quiet("shell", "svc power stayon true")
+        self.adb_quiet("shell", "input keyevent KEYCODE_WAKEUP")
+        time.sleep(0.5)
+        self.adb_quiet("shell", "wm dismiss-keyguard")
+        time.sleep(0.5)
+
+    def launch_dev_url(self) -> None:
+        self.adb_quiet("reverse", f"tcp:{METRO_PORT}", f"tcp:{METRO_PORT}")
+        self.wake_screen()
+        self.last_launch = ""
+        try:
+            self.last_launch = self.adb(
+                "shell",
+                "am start -a android.intent.action.VIEW "
+                f"-d 'exp+relay://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A{METRO_PORT}' "
+                f"'{PACKAGE}'",
+                timeout=30,
+            ).strip()
+        except Exception as error:  # noqa: BLE001 - include adb launch failure in evidence
+            self.last_launch = f"launch error: {error!r}"
+
+    def wait_inbox_ready(self, timeout: float = 60) -> str:
+        def ready(xml: str):
+            return xml if ("Search the inbox" in xml and "All" in xml) else None
+
+        xml = self.wait_until(ready, timeout)
+        if not xml:
+            self.snapshot("startup-miss-inbox", include_full_logcat=True)
+            raise CheckFailure("Inbox did not open (screenshot, UI tree and logs saved)")
+        return xml
+
+    def _finish_launch_to_inbox(self) -> None:
+        def first_screen(xml: str):
+            if "Get started" in xml:
+                return "onboarding"
+            if "Set up Relay" in xml:
+                return "setup"
+            if "Today" in xml and "Inbox" in xml:
+                return "tabs"
+            if "Search the inbox" in xml:
+                return "inbox"
+            return None
+
+        state = self.wait_until(first_screen, 75)
+        if state is None:
+            self.snapshot("startup-miss-first-screen", include_full_logcat=True)
+            raise CheckFailure(
+                "app did not show onboarding or the tab shell (evidence saved); "
+                f"last launch output: {self.last_launch!r}"
+            )
+        if state == "onboarding":
+            xml = self.dump_xml()
+            if not self.tap_text("Get started", xml):
+                self.snapshot("startup-miss-get-started", include_full_logcat=True)
+                raise CheckFailure("could not tap Get started")
+            state = self.wait_until(lambda x: "setup" if "Set up Relay" in x else None, 30)
+            if not state:
+                self.snapshot("startup-miss-setup", include_full_logcat=True)
+                raise CheckFailure("onboarding did not reach Set up Relay")
+        if state == "setup":
+            xml = self.dump_xml()
+            if not self.tap_text("Continue", xml):
+                self.snapshot("startup-miss-continue", include_full_logcat=True)
+                raise CheckFailure("could not tap Continue")
+            if not self.wait_until(lambda x: "Today" in x and "Inbox" in x, 45):
+                self.snapshot("startup-miss-tabs", include_full_logcat=True)
+                raise CheckFailure("onboarding did not reach the tab shell")
+        if "Search the inbox" not in self.dump_xml():
+            if not self.tap_tab("Inbox"):
+                self.snapshot("startup-miss-inbox-tab", include_full_logcat=True)
+                raise CheckFailure("could not open the Inbox tab")
+        self.wait_inbox_ready(45)
+
+    def launch_to_inbox(self, fresh: bool = False) -> None:
+        if fresh:
+            self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+            self.adb_quiet("shell", f"pm clear {PACKAGE}")
+            self.shell(f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+            self.device("listener", "grant")
+            self.device("seed-capture", FIXTURE_PACKAGE)
+            time.sleep(0.5)
+        self.launch_dev_url()
+        self._finish_launch_to_inbox()
+
+    def relaunch_inbox(self) -> None:
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.launch_dev_url()
+        self._finish_launch_to_inbox()
+
+    def wait_for_inbox_text(self, needle: str, timeout: float = 12) -> str | None:
+        return self.wait_until(lambda xml: xml if needle in xml else None, timeout, overlay=False)
+
+    def row_descs(self, xml: str) -> list[str]:
+        descs: list[str] = []
+        for node in self.nodes(xml):
+            desc = node.attrib.get("content-desc", "")
+            if not desc:
+                continue
+            if (
+                desc.startswith(FIXTURE_LABEL + ".")
+                or desc.startswith("Unknown app.")
+                or desc.startswith("com.")
+            ) and node.attrib.get("class", "").endswith("Button"):
+                descs.append(desc)
+        return descs
+
+    def copy_descs(self, xml: str) -> list[str]:
+        # Copy rows inside the repeat sheet use the same spoken row label as inbox rows, but a
+        # copy is presented singly (no "N copies." segment). The modal's window is on top.
+        descs: list[str] = []
+        for node in self.nodes(xml):
+            desc = node.attrib.get("content-desc", "")
+            if not node.attrib.get("class", "").endswith("Button"):
+                continue
+            if not (desc.startswith(FIXTURE_LABEL + ".") or desc.startswith("Unknown app.")):
+                continue
+            if " copies." in desc or " copies," in desc:
+                continue
+            if desc not in descs:
+                descs.append(desc)
+        return descs
+
+    def find_desc_by_scrolling(self, desc: str, max_swipes: int = 45):
+        self.relaunch_inbox()
+        for _ in range(max_swipes + 1):
+            xml = self.dump_xml()
+            node = self.find_node(xml, desc=desc)
+            if node is not None:
+                return node, xml
+            self.swipe("up")
+        return None, self.dump_xml()
+
+    def open_copies_sheet(self, count_desc: str, expected_count: int, scroll: bool = False):
+        """Tap a count control and wait for its sheet header with the exact copy count."""
+        for attempt in range(2):
+            if scroll and attempt == 0:
+                node, _ = self.find_desc_by_scrolling(count_desc)
+            else:
+                xml = self.dump_xml()
+                node = self.find_node(xml, desc=count_desc)
+            if node is None:
+                return None
+            self.tap_node(node)
+            time.sleep(0.8)
+            sheet = self.wait_until(
+                lambda x: x
+                if "Close copies" in x
+                and f"{expected_count} copies, newest first" in x
+                else None,
+                8,
+                overlay=False,
+            )
+            if sheet is not None:
+                return sheet
+            current = self.dump_xml()
+            if "Close copies" in current:
+                return current
+        return self.dump_xml()
+
+    def collect_rows(self, max_swipes: int = 35) -> list[str]:
+        """Collect distinct inbox row accessibility labels from top to bottom."""
+        self.relaunch_inbox()
+        seen: list[str] = []
+        for _ in range(max_swipes):
+            xml = self.dump_xml()
+            for desc in self.row_descs(xml):
+                if desc not in seen:
+                    seen.append(desc)
+            if "No older messages" in xml and len(seen) >= len(set(seen)):
+                # keep swiping only while new rows show up; footer means list end in viewport
+                pass
+            self.swipe("up")
+            xml_after = self.dump_xml()
+            new_descs = [d for d in self.row_descs(xml_after) if d not in seen]
+            if not new_descs and "No older messages" in xml_after:
+                break
+        return seen
+
+    def tap_show_more(self) -> bool:
+        xml = self.dump_xml()
+        node = self.find_node(xml, desc="Show more")
+        if node is None:
+            return False
+        self.tap_node(node)
+        return True
+
+    def message_bounds(self, xml: str, prefix: str) -> tuple[int, int, int, int] | None:
+        for node in self.nodes(xml):
+            if node.attrib.get("class", "").endswith("TextView"):
+                text = node.attrib.get("text", "")
+                if text.startswith(prefix):
+                    return parse_bounds(node)
+        return None
+
+    # ---- group lifecycle ---------------------------------------------------------------------
+    def start_group(self, name: str, clock_epoch: int) -> None:
+        self.current_group = name
+        self.log(f"=== group {name} ===")
+        self.set_timezone()
+        self.set_clock(clock_epoch)
+        self.wake_screen()
+        self.launch_to_inbox(fresh=True)
+
+    def run_group(self, name: str, function) -> None:
+        try:
+            function()
+        except CheckFailure as error:
+            self.failures.append(f"{name}: {error}")
+            self.log(f"FAIL {name}: {error}")
+            self.snapshot(f"failure-{name}", include_full_logcat=True)
+        except Exception as error:  # noqa: BLE001 - record any harness crash with evidence
+            self.failures.append(f"{name}: harness error: {error!r}")
+            self.log(f"FAIL {name}: harness error: {error!r}")
+            self.snapshot(f"failure-{name}-harness", include_full_logcat=True)
+
+    # ---- groups ------------------------------------------------------------------------------
+    def group_titles(self) -> None:
+        # TC-16 on 29 December (isolated day) so its weekend-trip body does not collide with TC-04.
+        self.start_group("titles", local_pkt(2026, 12, 29, 8, 0))
+        tc16_ids: list[str] = []
+        variants = [
+            (501, "Weekend Trip (3 messages)", "Linus"),
+            (502, "Weekend Trip (4 messages)", "Grace Hopper"),
+            (503, "Weekend Trip (1 message)", "Linus"),
+            (504, "Weekend Trip", "Linus"),
+        ]
+        for ident, conversation, sender in variants:
+            created = self.post(
+                ident=ident,
+                conversation=conversation,
+                sender=sender,
+                title="Weekend Trip",
+                text="Bringing snacks",
+            )
+            tc16_ids += [row["id"] for row in created]
+        created = self.post(
+            ident=505,
+            conversation="Weekend Trip (3 people)",
+            sender="Linus",
+            title="Weekend Trip",
+            text="Bringing snacks",
+        )
+        tc16_people_id = created[-1]["id"]
+        created = self.post(
+            ident=506,
+            conversation="(3 messages)",
+            sender="Grace Hopper",
+            title="Weekend Trip",
+            text="Count stripped fallback",
+        )
+        tc16_onlycount_id = created[-1]["id"]
+        rows = {row["id"]: row for row in self.db_rows()}
+        keys = {rows[row_id]["repeat_key"] for row_id in tc16_ids}
+        self.require(
+            len(keys) == 1 and all(rows[row_id]["repeat_key"] for row_id in tc16_ids),
+            "TC-16 stripped group keys",
+            f"4 variants share one repeat_key across {len(tc16_ids)} rows",
+        )
+        self.require(
+            rows[tc16_people_id]["repeat_key"] not in keys,
+            "TC-16 other group stays separate",
+            "(3 people) has a different key",
+        )
+
+        # Move to 30 December for the rest of the titles group.
+        self.set_clock(local_pkt(2026, 12, 30, 9, 0))
+        self.post(
+            ident=101,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Dinner?",
+            text="Are we still on for 7? I booked the window table.",
+        )
+        self.post(
+            ident=102,
+            sender="Grace Hopper",
+            title="Lunch",
+            text="See you at noon in the cafe.",
+        )
+        self.post(
+            ident=103,
+            title="Parcel arrives today",
+            text="Between 2 and 4 PM.",
+        )
+        self.post(
+            ident=104,
+            conversation="Weekend Trip",
+            sender="Linus",
+            title="Weekend Trip",
+            text="Bringing snacks",
+        )
+        self.post(
+            ident=105,
+            conversation="Weekend Trip",
+            sender="Grace Hopper",
+            title="Weekend Trip",
+            text="I have the map",
+        )
+        self.post(ident=106, no_title=True, text="Your parcel is at the door.")
+        self.post(ident=107, sender="You", title="Ada Lovelace", text="Own reply body")
+        self.post(ident=108, no_title=True, sender="You", text="Own reply without headline")
+        self.post(
+            ident=109,
+            conversation="Weekend Trip",
+            sender="You",
+            title="Weekend Trip",
+            text="Own reply in group",
+        )
+        self.post(ident=110, no_title=True, no_text=True)
+        self.post(ident=117, title="Parcel arrives today", no_text=True)
+
+        all_rows = self.collect_rows()
+        joined = "\n".join(all_rows)
+        by_desc = {desc: desc for desc in all_rows}
+
+        def has(substring: str) -> bool:
+            return any(substring in desc for desc in all_rows)
+
+        self.require(
+            has(f"{FIXTURE_LABEL}. Ada Lovelace. Are we still on for 7? I booked the window table."),
+            "TC-01 direct title",
+            "row title is Ada Lovelace with the full message",
+        )
+        self.require(
+            not any(desc.startswith(f"{FIXTURE_LABEL}. Dinner?") for desc in all_rows),
+            "TC-01 app/headline not title",
+            "Dinner? is not used as the row heading",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Grace Hopper. See you at noon in the cafe."),
+            "TC-02 sender beats headline",
+            "row title is Grace Hopper, not Lunch",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Parcel arrives today. Between 2 and 4 PM."),
+            "TC-03 headline fallback",
+            "Parcel arrives today is the title and the body is kept",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Weekend Trip. Linus. Bringing snacks.")
+            and has(f"{FIXTURE_LABEL}. Weekend Trip. Grace Hopper. I have the map."),
+            "TC-04 group chat title and author",
+            "both rows title Weekend Trip and name their author separately",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Your parcel is at the door."),
+            "TC-06 no title fallback",
+            "title falls back to the app name with the body visible",
+        )
+        self.require(
+            not any("com.redsteadz.notificationfixture" in desc for desc in all_rows),
+            "TC-06 package id hidden",
+            "no row shows the raw package id",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Ada Lovelace. Own reply body.")
+            and not any("You. Own reply" in desc or "You wrote" in desc for desc in all_rows),
+            "TC-15 own reply headline",
+            "own reply titled by headline Ada Lovelace and You is not an author",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Own reply without headline."),
+            "TC-15 own reply no headline",
+            "own reply without headline falls back to app name, not You",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Weekend Trip. Own reply in group."),
+            "TC-15 own reply in group",
+            "group keeps Weekend Trip heading",
+        )
+        tc16_desc = [
+            desc
+            for desc in all_rows
+            if "Weekend Trip" in desc and "Bringing snacks" in desc and "4 copies" in desc
+        ]
+        self.require(
+            bool(tc16_desc),
+            "TC-16 grouped variants",
+            "four (N messages) variants appear as one 4 copies row titled Weekend Trip",
+        )
+        self.require(
+            any("Weekend Trip (3 people)" in desc for desc in all_rows),
+            "TC-16 non-count suffix kept",
+            "Weekend Trip (3 people) keeps its title",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. Grace Hopper. Count stripped fallback."),
+            "TC-16 bare count fallback",
+            "(3 messages) alone falls back to sender Grace Hopper",
+        )
+        self.require(
+            any("Parcel arrives today" in desc and "1 copy" not in desc for desc in all_rows),
+            "TC-17 headline visible",
+            "headline-only row is present",
+        )
+        parcel_only = [
+            desc
+            for desc in all_rows
+            if "Parcel arrives today" in desc and "Between 2 and 4 PM" not in desc
+        ]
+        self.require(
+            len(parcel_only) == 1,
+            "TC-17 headline-only row",
+            "one headline-only row exists",
+        )
+        self.require(
+            parcel_only[0].count("Parcel arrives today") == 1,
+            "TC-17 headline once",
+            "headline appears once in the row accessibility label",
+        )
+        self.require(
+            has(f"{FIXTURE_LABEL}. No text saved."),
+            "TC-06 empty notification",
+            "no-title/no-text capture shows the saved-message fallback without crashing",
+        )
+        self.snapshot("titles-all-collected")
+
+        # TC-16 group copy sheet count.
+        sheet = self.open_copies_sheet("4 copies, show copies", 4, scroll=True)
+        if sheet is not None:
+            self.require(
+                "4 copies, newest first" in sheet,
+                "TC-16 sheet count",
+                "tapping 4 copies lists 4 copies",
+            )
+            self.tap_desc("Close copies", sheet)
+        else:
+            self.require(False, "TC-16 sheet count", "4 copies control not found after scrolling")
+
+        # Detail screen opens for a row and keeps the full message (redesign is pending).
+        needle = (
+            f"{FIXTURE_LABEL}. Ada Lovelace. Are we still on for 7? I booked the window table."
+        )
+        self.relaunch_inbox()
+        row = None
+        for _ in range(24):
+            xml = self.dump_xml()
+            row = self.find_node(xml, contains=needle)
+            if row is not None:
+                break
+            self.swipe("up")
+        if row is not None:
+            self.tap_node(row)
+            detail = self.wait_until(
+                lambda x: x
+                if "Remove from inbox" in x
+                and "Are we still on for 7? I booked the window table." in x
+                else None,
+                12,
+                overlay=False,
+            )
+            self.require(
+                detail is not None,
+                "detail opens",
+                "tapping the Ada row opens the message screen with the full body",
+            )
+            self.snapshot("detail-ada")
+            self.shell("input keyevent 4")
+            time.sleep(1.2)
+        else:
+            self.require(False, "detail opens", "Ada row not found while scrolling the inbox")
+
+    def group_longtext(self) -> None:
+        self.start_group("longtext", local_pkt(2026, 12, 30, 11, 0))
+        # TC-07 : 600-character message + a short neighbour.
+        long_600 = (
+            "This is a long sentence that keeps wrapping onto more lines so the two-line clamp "
+            "has something to cut. "
+        ) * 6
+        self.post(ident=601, sender="Grace Hopper", title="Lunch", text="Short neighbour message")
+        self.post(ident=602, conversation="Ada Lovelace", sender="Ada Lovelace", title="Dinner?", text=long_600)
+        xml = self.wait_for_inbox_text("Show more", 12)
+        if xml is None:
+            self.relaunch_inbox()
+            xml = self.dump_xml()
+        self.require(xml is not None and "Show more" in xml, "TC-07 clamp control", "long row shows Show more")
+        before = self.message_bounds(xml or "", "This is a long sentence that keeps wrapping")
+        self.require(before is not None, "TC-07 message node", "long message text is present")
+        if before is not None:
+            self.require(before[3] - before[1] < 220, "TC-07 two-line height", f"collapsed message height {before[3]-before[1]}px")
+        self.require(self.tap_show_more(), "TC-07 expand tap", "Show more is tappable")
+        expanded_xml = self.wait_for_inbox_text("Show less", 8) or self.dump_xml()
+        after = self.message_bounds(expanded_xml, "This is a long sentence that keeps wrapping")
+        self.require(
+            "Show less" in expanded_xml and after is not None and before is not None and after[3] - after[1] > before[3] - before[1] + 100,
+            "TC-07 expands in place",
+            f"height {before[3]-before[1] if before else '?'}px -> {after[3]-after[1] if after else '?'}px with Show less",
+        )
+        # collapse again
+        node = self.find_node(expanded_xml, desc="Show less")
+        if node is not None:
+            self.tap_node(node)
+        collapsed_xml = self.wait_for_inbox_text("Show more", 8) or self.dump_xml()
+        self.require("Show more" in collapsed_xml, "TC-07 collapses", "row returns to Show more")
+        self.require("Short neighbour message" in collapsed_xml, "TC-07 neighbour usable", "neighbour row remains visible")
+
+        # TC-08 very long text, newlines and an unbroken token.
+        token = "A" * 500
+        body_10k = (
+            "First paragraph starts the long message.\n\n"
+            + ("Second paragraph with emoji 😀 and words. " * 180)
+            + "\n\n"
+            + token
+            + " trailing end ✅"
+        )
+        created = self.post(ident=611, conversation="Ada Lovelace", sender="Ada Lovelace", title="Long update", text=body_10k)
+        row = next(r for r in self.db_rows() if r["id"] == created[-1]["id"])
+        self.require(
+            int(row["byte_count"]) > len(body_10k.encode("utf-8")),
+            "TC-08 10k stored whole",
+            f"archive byte_count {row['byte_count']} exceeds body bytes {len(body_10k.encode('utf-8'))}",
+        )
+        self.relaunch_inbox()
+        xml10 = self.dump_xml()
+        self.require("Show more" in xml10, "TC-08 10k clamps", "10,000-character message has Show more")
+        before10 = self.message_bounds(xml10, "First paragraph starts the long message.")
+        if self.tap_show_more():
+            expanded = self.wait_until(
+                lambda x: x
+                if (
+                    (bounds := self.message_bounds(x, "First paragraph starts the long message."))
+                    and before10
+                    and bounds[3] - bounds[1] > before10[3] - before10[1] + 500
+                )
+                else None,
+                10,
+                overlay=False,
+            ) or self.dump_xml()
+            after10 = self.message_bounds(expanded, "First paragraph starts the long message.")
+            self.require(
+                before10 is not None
+                and after10 is not None
+                and after10[3] - after10[1] > before10[3] - before10[1] + 500,
+                "TC-08 10k expands",
+                f"height {before10[3]-before10[1] if before10 else '?'}px -> {after10[3]-after10[1] if after10 else '?'}px",
+            )
+        else:
+            self.require(False, "TC-08 10k expand", "Show more not found")
+        # collapse before next row
+        node = self.find_node(self.dump_xml(), desc="Show less")
+        if node is not None:
+            self.tap_node(node)
+
+        body_40k = "B" * 40000
+        created = self.post(ident=612, sender="Grace Hopper", title="Long update", text=body_40k)
+        row = next(r for r in self.db_rows() if r["id"] == created[-1]["id"])
+        self.require(
+            int(row["byte_count"]) > len(body_40k),
+            "TC-08 40k stored whole",
+            f"archive byte_count {row['byte_count']} exceeds 40,000 body bytes",
+        )
+        self.relaunch_inbox()
+        xml40 = self.dump_xml()
+        self.require("Show more" in xml40, "TC-08 40k clamps", "40,000-character unbroken message has Show more")
+        before40 = self.message_bounds(xml40, "B" * 60)
+        if self.tap_show_more():
+            expanded40 = self.wait_until(
+                lambda x: x
+                if (
+                    (bounds := self.message_bounds(x, "B" * 60))
+                    and before40
+                    and bounds[3] - bounds[1] > before40[3] - before40[1] + 500
+                )
+                else None,
+                10,
+                overlay=False,
+            ) or self.dump_xml()
+            after40 = self.message_bounds(expanded40, "B" * 60)
+            self.require(
+                before40 is not None
+                and after40 is not None
+                and after40[3] - after40[1] > before40[3] - before40[1] + 500,
+                "TC-08 40k expands",
+                f"height {before40[3]-before40[1] if before40 else '?'}px -> {after40[3]-after40[1] if after40 else '?'}px",
+            )
+        else:
+            self.require(False, "TC-08 40k expand", "Show more not found")
+
+        newlines = "\n" * 300 + "end"
+        self.post(ident=613, sender="Linus", title="Long update", text=newlines)
+        self.relaunch_inbox()
+        xmlnl = self.dump_xml()
+        self.require("Show more" in xmlnl, "TC-08 newlines clamp", "300-newline message clamps with Show more")
+        if self.tap_show_more():
+            time.sleep(2)
+            expandednl = self.dump_xml()
+            self.require("end" in expandednl, "TC-08 newlines end", "expanded newline message reaches end")
+        else:
+            self.require(False, "TC-08 newlines expand", "Show more not found")
+
+        # TC-09 same first lines, different later text -> two rows, no grouping.
+        shared = "Prefix " * 20
+        body_a = shared + ("alpha " * 70) + ("common " * 30) + "ending alpha"
+        body_b = shared + ("alpha " * 70) + ("common " * 30) + "ending beta"
+        created_a = self.post(ident=621, conversation="Ada Lovelace", sender="Ada Lovelace", title="Long update", text=body_a)
+        created_b = self.post(ident=622, conversation="Ada Lovelace", sender="Ada Lovelace", title="Long update", text=body_b)
+        keys = {
+            row["id"]: row["repeat_key"]
+            for row in self.db_rows()
+            if row["id"] in {created_a[-1]["id"], created_b[-1]["id"]}
+        }
+        self.require(len(set(keys.values())) == 2, "TC-09 near-identical keys", "different later text gives different repeat keys")
+        # Collapse rows first so both TC-09 rows show near the top; they are the newest captures.
+        node = self.find_node(self.dump_xml(), desc="Show less")
+        if node is not None:
+            self.tap_node(node)
+            node = self.find_node(self.dump_xml(), desc="Show less")
+            if node is not None:
+                self.tap_node(node)
+        self.relaunch_inbox()
+        xml09 = self.dump_xml()
+        self.require(
+            "ending alpha" in xml09 and "ending beta" in xml09 and "2 copies" not in xml09,
+            "TC-09 separate rows",
+            "near-identical long messages stay separate rows without a count",
+        )
+
+        # TC-14 twelve identical long messages group by full text and expand cleanly.
+        self.set_clock(local_pkt(2026, 12, 31, 9, 0))
+        long_ids: list[str] = []
+        for index in range(12):
+            created = self.post(
+                ident=650 + index,
+                conversation="Ada Lovelace",
+                sender="Ada Lovelace",
+                title="Long repeat",
+                text=body_10k,
+            )
+            long_ids.append(created[-1]["id"])
+        near_body = body_10k[:500] + "X" + body_10k[501:]
+        near_created = self.post(
+            ident=662,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Long repeat",
+            text=near_body,
+        )
+        rows_now = {row["id"]: row for row in self.db_rows()}
+        group_keys = {rows_now[row_id]["repeat_key"] for row_id in long_ids}
+        self.require(
+            len(group_keys) == 1 and "" not in group_keys,
+            "TC-14 long repeats share key",
+            "twelve 10,000-character copies share one repeat key",
+        )
+        self.require(
+            rows_now[near_created[-1]["id"]]["repeat_key"] not in group_keys,
+            "TC-14 near-identical separate key",
+            "the character-500 difference gets a different key",
+        )
+        self.relaunch_inbox()
+        xml14 = self.dump_xml()
+        self.require(
+            "12 copies" in xml14
+            and "Ada Lovelace" in xml14
+            and "First paragraph" in xml14
+            and "Show more" in xml14,
+            "TC-14 grouped long row",
+            "twelve long copies show as one clamped 12 copies row with Show more",
+        )
+        sheet14 = self.open_copies_sheet("12 copies, show copies", 12)
+        if sheet14 is not None:
+            self.require(
+                "12 copies, newest first" in sheet14,
+                "TC-14 copy sheet",
+                "the long repeat sheet lists all 12 copies",
+            )
+            self.tap_desc("Close copies", sheet14)
+        else:
+            self.require(False, "TC-14 copy sheet", "12 copies control not available for long repeats")
+        self.snapshot("longtext-final")
+
+    def group_repeats(self) -> None:
+        self.start_group("repeats", local_pkt(2026, 12, 30, 10, 0))
+        repeat_ids: list[str] = []
+        for index in range(12):
+            self.set_clock(local_pkt(2026, 12, 30, 10, index))
+            created = self.post(
+                ident=700 + index,
+                conversation="Ada Lovelace",
+                sender="Ada Lovelace",
+                title="Dinner?",
+                text="Are we still on for 7? I booked the window table.",
+            )
+            repeat_ids += [row["id"] for row in created]
+        rows_by_id = {row["id"]: row for row in self.db_rows()}
+        keys = {rows_by_id[row_id]["repeat_key"] for row_id in repeat_ids}
+        self.require(
+            len(keys) == 1 and "" not in keys,
+            "TC-10 archive copies grouped by key",
+            f"{len(repeat_ids)} stored rows share one repeat key",
+        )
+        self.require(
+            all(rows_by_id[row_id]["completeness"] == "complete" for row_id in repeat_ids),
+            "TC-10 all copies complete",
+            "all 12 archive rows remain complete",
+        )
+
+        # Add the other rows for search/filter coverage on the same day.
+        self.set_clock(local_pkt(2026, 12, 30, 13, 0))
+        self.post(ident=730, title="Parcel update", text="Parcel is out for delivery")
+        self.set_clock(local_pkt(2026, 12, 30, 14, 0))
+        self.post(ident=731, sender="Grace Hopper", title="Lunch", text="Different Grace text")
+        self.post(
+            ident=732,
+            conversation="Weekend Trip",
+            sender="Linus",
+            title="Weekend Trip",
+            text="On my way",
+        )
+        self.post(
+            ident=733,
+            conversation="Weekend Trip",
+            sender="Grace Hopper",
+            title="Weekend Trip",
+            text="On my way",
+        )
+
+        self.relaunch_inbox()
+        xml = self.dump_xml()
+        self.require("12 copies" in xml, "TC-10 twelve visible", "Inbox shows a 12 copies row")
+        self.require("Ada Lovelace" in xml and "Are we still on for 7?" in xml, "TC-10 title/message", "row keeps Ada Lovelace title and message")
+        self.require("2 copies" in xml and "Grace Hopper and Linus" in xml, "TC-05/TC-18 mixed authors", "two-member group names both authors and shows 2 copies")
+        self.snapshot("repeats-inbox")
+
+        # TC-10 copy sheet has exactly 12 copies, newest first, including copies beyond 10.
+        count12 = self.find_node(xml, desc="12 copies, show copies")
+        self.require(count12 is not None, "TC-10 count control", "12 copies control is present")
+        if count12 is not None:
+            sheet = self.open_copies_sheet("12 copies, show copies", 12) or self.dump_xml()
+            self.require("12 copies, newest first" in sheet, "TC-10 sheet header", "sheet says 12 copies, newest first")
+            copies_seen: list[str] = []
+            for _ in range(8):
+                current = self.dump_xml()
+                for desc in self.copy_descs(current):
+                    if desc not in copies_seen:
+                        copies_seen.append(desc)
+                # Stop once the oldest time (10:00) has been seen in a copy row.
+                if any("10:00" in desc for desc in copies_seen):
+                    break
+                self.swipe("sheet_up")
+            times = []
+            for desc in copies_seen:
+                match = re.search(r"\b(10:\d\d)\b", desc)
+                if match:
+                    times.append(match.group(1))
+            self.require(
+                len(times) >= 12 and len(set(times)) == 12 and times[0] == "10:11" and "10:00" in times,
+                "TC-10 sheet lists 12 newest first",
+                f"seen {len(times)} unique copy times, first={times[0] if times else '?'} last={times[-1] if times else '?'}",
+            )
+            self.tap_desc("Close copies")
+
+        # TC-10 thirteenth arrival while the app is open updates the row in place.
+        self.set_clock(local_pkt(2026, 12, 30, 10, 12))
+        self.post(
+            ident=712,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Dinner?",
+            text="Are we still on for 7? I booked the window table.",
+        )
+        updated = self.wait_until(
+            lambda x: x if "13 copies" in x else None,
+            12,
+            overlay=False,
+        )
+        if updated is None:
+            updated = self.dump_xml()
+        self.require("13 copies" in updated, "TC-10 thirteenth in place", "open Inbox updates 12 -> 13 copies without a duplicate row")
+        self.require("12 copies" not in updated, "TC-10 no stale count", "old 12 copies label is gone")
+        rows_after = [
+            row
+            for row in self.db_rows()
+            if row["id"] in set(repeat_ids) | {r["id"] for r in self.db_rows() if row["repeat_key"] == next(iter(keys))}
+        ]
+        all_rows = self.db_rows()
+        ada_rows = [row for row in all_rows if row["repeat_key"] == next(iter(keys))]
+        self.require(len(ada_rows) == 13, "TC-10 archive 13 rows", f"archive still has {len(ada_rows)} separate Ada rows")
+
+        # Search / copies consistency (TC-18 and TC-13).
+        self.search("Linus")
+        linus_xml = self.wait_for_inbox_text("2 copies", 8) or self.dump_xml()
+        self.require(
+            "Weekend Trip" in linus_xml and "2 copies" in linus_xml and "Grace Hopper" in linus_xml and "Linus" in linus_xml,
+            "TC-18 search Linus",
+            "searching Linus returns the Weekend Trip 2 copies row naming both authors",
+        )
+        self.require("Ada Lovelace" not in linus_xml, "TC-18 search narrows", "searching Linus excludes the Ada group")
+        sheet2 = self.open_copies_sheet("2 copies, show copies", 2)
+        if sheet2 is not None:
+            self.require(
+                "2 copies, newest first" in sheet2 and "Grace Hopper" in sheet2 and "Linus" in sheet2,
+                "TC-18 Linus sheet count",
+                "copy sheet shows 2 copies with Grace Hopper and Linus",
+            )
+            self.tap_desc("Close copies", sheet2)
+        else:
+            self.require(False, "TC-18 Linus sheet count", "2 copies control missing under Linus search")
+
+        self.clear_search()
+        self.search("Grace")
+        grace_xml = self.wait_for_inbox_text("2 copies", 8) or self.dump_xml()
+        self.require(
+            "Weekend Trip" in grace_xml and "2 copies" in grace_xml and "Different Grace text" in grace_xml,
+            "TC-18 search Grace",
+            "searching Grace returns the 2 copies group and the separate Grace row",
+        )
+        self.clear_search()
+        self.search("Parcel")
+        parcel_xml = self.wait_for_inbox_text("Parcel is out for delivery", 8) or self.dump_xml()
+        self.require(
+            "Parcel update" in parcel_xml and "Ada Lovelace" not in parcel_xml,
+            "TC-13 search Parcel",
+            "searching Parcel returns only the parcel row",
+        )
+        self.clear_search()
+        self.search("Dinner")
+        dinner_xml = self.wait_for_inbox_text("13 copies", 8) or self.dump_xml()
+        self.require("13 copies" in dinner_xml and "Ada Lovelace" in dinner_xml, "TC-13 search Dinner", "searching Dinner returns the 13 copies group")
+        self.clear_search()
+        restored = self.dump_xml()
+        self.require("13 copies" in restored and "Parcel is out for delivery" in restored, "TC-13 clear search", "clearing search restores all rows")
+
+        # Date Today filter keeps the today group count exact.
+        self.apply_filter(date_label="Today")
+        filtered = self.dump_xml()
+        self.require("13 copies" in filtered and "Parcel is out for delivery" in filtered, "TC-13 Today filter", "Today keeps the 13 copies group and today rows")
+        self.clear_filters()
+        self.snapshot("repeats-final")
+
+    def group_midnight(self) -> None:
+        self.start_group("midnight", local_pkt(2026, 12, 29, 23, 55))
+        times = [
+            (23, 55, 0), (23, 55, 30), (23, 56, 0), (23, 56, 30), (23, 57, 0),
+            (23, 57, 30), (23, 58, 0), (23, 58, 30), (23, 59, 0), (23, 59, 30),
+            (23, 59, 59),
+        ]
+        ids: list[str] = []
+        for index, (hour, minute, second) in enumerate(times):
+            self.set_clock(local_pkt(2026, 12, 29, hour, minute, second))
+            created = self.post(
+                ident=800 + index,
+                conversation="Ada Lovelace",
+                sender="Ada Lovelace",
+                title="Midnight?",
+                text="Same body across midnight",
+            )
+            ids += [row["id"] for row in created]
+        self.set_clock(local_pkt(2026, 12, 30, 0, 0, 0))
+        created = self.post(
+            ident=811,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Midnight?",
+            text="Same body across midnight",
+        )
+        ids += [row["id"] for row in created]
+        rows_by_id = {row["id"]: row for row in self.db_rows()}
+        keys = {rows_by_id[row_id]["repeat_key"] for row_id in ids}
+        self.require(len(keys) == 1 and len(ids) == 12, "TC-11 archive 12 rows", "12 rows exist with one repeat key across local midnight")
+        # Set the inbox's clock to 00:05 on the new day.
+        self.set_clock(local_pkt(2026, 12, 30, 0, 5, 0))
+        self.relaunch_inbox()
+        xml = self.dump_xml()
+        self.require("11 copies" in xml, "TC-11 11 copies row", "29 December row shows 11 copies")
+        self.require("12 copies" not in xml, "TC-11 not one x12", "never one 12 copies row")
+        rows = self.collect_rows()
+        self.require(any("11 copies" in row for row in rows), "TC-11 split rows", "collecting all rows finds the 11 copies row")
+        self.require(
+            any("Same body across midnight" in row and "11 copies" not in row and "00:00" in row for row in rows),
+            "TC-11 1 copy row", "30 December row shows a single 00:00 copy",
+        )
+        # Tap 11 copies and ensure it lists exactly 11 copies.
+        sheet = self.open_copies_sheet("11 copies, show copies", 11, scroll=True)
+        if sheet is not None:
+            self.require("11 copies, newest first" in sheet, "TC-11 sheet 11", "tapping 11 copies lists 11 copies")
+            self.require("00:00" not in sheet, "TC-11 sheet own day", "the 11 copies sheet contains only 29 December copies")
+            self.tap_desc("Close copies", sheet)
+        else:
+            self.require(False, "TC-11 sheet 11", "11 copies control not visible")
+        # Today filter returns only the new-day single copy.
+        self.apply_filter(date_label="Today")
+        today_xml = self.dump_xml()
+        self.require("11 copies" not in today_xml and "Same body across midnight" in today_xml, "TC-11 Today filter", "Today returns only the 30 December copy")
+        self.clear_filters()
+
+    def group_page(self) -> None:
+        self.start_group("page", local_pkt(2026, 12, 30, 11, 0))
+        group_ids: list[str] = []
+        for index in range(12):
+            created = self.post(
+                ident=900 + index,
+                conversation="Ada Lovelace",
+                sender="Ada Lovelace",
+                title="Dinner?",
+                text="Table for two at 7",
+            )
+            group_ids += [row["id"] for row in created]
+        self.set_clock(local_pkt(2026, 12, 30, 12, 0))
+        for index in range(41):
+            self.post(
+                ident=950 + index,
+                title=f"Parcel update {index + 1:02d}",
+                text=f"Unique parcel body {index + 1:02d}",
+            )
+        all_rows = self.collect_rows(max_swipes=30)
+        ada_rows = [desc for desc in all_rows if "Ada Lovelace" in desc]
+        self.require(
+            len(ada_rows) == 1 and "12 copies" in ada_rows[0],
+            "TC-12 page boundary count",
+            f"one Ada row across pages with 12 copies (found {len(ada_rows)} Ada rows)",
+        )
+        self.require(
+            not any("3 copies" in desc for desc in all_rows),
+            "TC-12 no duplicate group row",
+            "no second 3 copies row appears on page 2",
+        )
+        parcel_rows = [desc for desc in all_rows if "Unique parcel body" in desc]
+        self.require(len(parcel_rows) == 41, "TC-12 41 unique rows", f"all 41 unique parcel rows loaded (found {len(parcel_rows)})")
+        self.require(len(all_rows) == 42, "TC-12 distinct rows", f"42 distinct rows total (found {len(all_rows)})")
+        # Search Dinner keeps the x12 group.
+        self.search("Dinner")
+        dinner_xml = self.wait_for_inbox_text("12 copies", 8) or self.dump_xml()
+        self.require("12 copies" in dinner_xml and "Parcel update" not in dinner_xml, "TC-12 search group", "search Dinner returns the 12 copies row only")
+        self.clear_search()
+        # Sheet lists 12 copies (search Dinner narrows the row without changing its count).
+        self.search("Dinner")
+        self.wait_for_inbox_text("12 copies", 8)
+        sheet = self.open_copies_sheet("12 copies, show copies", 12)
+        if sheet is not None:
+            self.require("12 copies, newest first" in sheet, "TC-12 sheet 12", "tapping x12 lists all 12 copies")
+            self.tap_desc("Close copies", sheet)
+        else:
+            self.require(False, "TC-12 sheet 12", "12 copies control not found under Dinner search")
+        self.clear_search()
+        self.snapshot("page-final")
+
+    def group_unknown(self) -> None:
+        self.start_group("unknown", local_pkt(2026, 12, 30, 9, 0))
+        self.post(ident=1001, no_title=True, no_text=True)
+        self.adb_quiet("uninstall", FIXTURE_PACKAGE)
+        self.relaunch_inbox()
+        xml = self.dump_xml()
+        rows = self.row_descs(xml)
+        self.require(
+            any(desc.startswith("Unknown app.") and "No text saved" in desc for desc in rows),
+            "TC-06 unknown app fallback",
+            "uninstalled fixture row shows Unknown app and saved-message fallback",
+        )
+        self.require(
+            FIXTURE_PACKAGE not in xml,
+            "TC-06 unknown app hides package",
+            "raw package id is not shown when the app label is gone",
+        )
+        self.snapshot("unknown-app")
+        # Reinstall fixture for any later use.
+        fixture_apk = Path.home() / ".bloks/relay-emulator/apks/notification-fixture.apk"
+        self.adb_quiet("install", "-r", str(fixture_apk))
+
+    # ---- inbox interactions ------------------------------------------------------------------
+    def search(self, query: str) -> None:
+        self.clear_search()
+        xml = self.dump_xml()
+        if not self.tap_desc("Search the inbox", xml):
+            raise CheckFailure("search button not found")
+        time.sleep(0.5)
+        self.shell(f"input text {query.replace(' ', '%s')}")
+        time.sleep(1.2)
+
+    def clear_search(self) -> None:
+        xml = self.dump_xml()
+        if "Close search" in xml:
+            self.tap_desc("Close search", xml)
+            time.sleep(0.8)
+        else:
+            # search may be open but already closed; no-op
+            pass
+
+    def apply_filter(self, *, date_label: str | None = None, app_label: str | None = None) -> None:
+        self.clear_filters()
+        xml = self.dump_xml()
+        if not self.tap_desc("Filter", xml):
+            raise CheckFailure("filter button not found")
+        sheet = self.wait_until(lambda x: x if "Close filter" in x else None, 8, overlay=False)
+        if sheet is None:
+            sheet = self.dump_xml()
+        if app_label is not None:
+            if not self.tap_text(app_label, sheet):
+                raise CheckFailure(f"filter app option {app_label} not found")
+            sheet = self.dump_xml()
+        if date_label is not None:
+            if not self.tap_text(date_label, sheet):
+                raise CheckFailure(f"filter date option {date_label} not found")
+            sheet = self.dump_xml()
+        if not self.tap_text("Apply", sheet):
+            raise CheckFailure("filter Apply not found")
+        time.sleep(1.0)
+
+    def clear_filters(self) -> None:
+        xml = self.dump_xml()
+        if "Close filter" in xml:
+            self.tap_desc("Close filter", xml)
+            time.sleep(0.5)
+            return
+        # Remove active chips if present
+        while True:
+            xml = self.dump_xml()
+            removed = False
+            for node in self.nodes(xml):
+                desc = node.attrib.get("content-desc", "")
+                if desc.startswith("Remove ") and desc.endswith(" filter"):
+                    self.tap_node(node)
+                    time.sleep(0.7)
+                    removed = True
+                    break
+            if not removed:
+                break
+        xml = self.dump_xml()
+        if "Clear filters" in xml:
+            self.tap_text("Clear filters", xml)
+            time.sleep(0.8)
+
+    def run(self, groups: list[str]) -> int:
+        mapping = {
+            "titles": self.group_titles,
+            "longtext": self.group_longtext,
+            "repeats": self.group_repeats,
+            "midnight": self.group_midnight,
+            "page": self.group_page,
+            "unknown": self.group_unknown,
+        }
+        for name in groups:
+            self.run_group(name, mapping[name])
+        summary = f"summary: {len(self.lines) - len(self.failures)} log lines, {len(self.failures)} failure(s)"
+        result = "pass" if not self.failures else "fail"
+        self.log(summary)
+        for failure in self.failures:
+            self.log(f"FAILED {failure}")
+        (self.out / "RESULT").write_text(
+            f"RESULT {result}\n" + ("\n".join(self.failures) + "\n" if self.failures else ""),
+            encoding="utf-8",
+        )
+        return 0 if not self.failures else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--device-sh", required=True)
+    parser.add_argument(
+        "--groups",
+        default="titles,longtext,repeats,midnight,page,unknown",
+        help="comma-separated groups to run",
+    )
+    args = parser.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    checks = out / "checks.log"
+    if checks.exists():
+        checks.unlink()
+    runner = InboxRunner(out, Path(args.device_sh))
+    groups = [part.strip() for part in args.groups.split(",") if part.strip()]
+    return runner.run(groups)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
