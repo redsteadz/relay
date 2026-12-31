@@ -38,6 +38,11 @@ scripts/emulator/run.sh smoke      # or: pnpm emulator:smoke
 # with `adb install -r`, launch it, and save databases, logs and UI evidence on both sides.
 scripts/emulator/upgrade.sh --new-apk new.apk   # or: pnpm emulator:upgrade --new-apk new.apk
 
+# Run the synthetic inbox title, grouping, mixed-tag, search and long-text cases against a
+# development APK (starts the emulator/Metro if needed; pass --stop to shut them down afterwards).
+# Failures save screenshot, UI tree, filtered/full logcat, crash buffer and activity exit-info.
+scripts/emulator/inbox-check.sh --apk path/to/relay-development.apk --out /tmp/inbox-run --stop
+
 # Device helpers
 scripts/emulator/device.sh status
 scripts/emulator/device.sh time 2027-01-31T00:00:00Z   # disables auto_time, sets clock
@@ -48,6 +53,9 @@ scripts/emulator/device.sh seed-capture com.redsteadz.notificationfixture
 scripts/emulator/device.sh notify --id 101 --title "Fixture order" --text "Parcel is ready"
 scripts/emulator/device.sh notify --id 102 --title "Long" --long 5000
 scripts/emulator/device.sh notify --id 103 --title "Chat" --lines $'Sam: Dinner?\nSam: 8pm'
+scripts/emulator/device.sh notify --id 104 --conversation "Weekend Trip" --sender "Linus" \
+  --title "Weekend Trip" --text "Bringing snacks"
+scripts/emulator/device.sh notify --id 105 --no-title --text "Your parcel is at the door."
 scripts/emulator/device.sh snapshot <run-dir> <step>
 scripts/emulator/device.sh logs
 
@@ -98,8 +106,11 @@ Each run writes to `~/.bloks/relay-emulator/runs/<UTC timestamp>-<flow>/`:
 
 The fixture app `com.redsteadz.notificationfixture` has a tiny launcher UI and an exported receiver
 for automated posts: `POST` accepts base64 title/text/bigText/lines/summary/subText extras plus
-`id`, `longChars` and `ongoing`; `CLEAR` cancels by id or all. `device.sh notify` does the base64
-encoding so long expanded bodies survive `adb shell` quoting.
+`id`, `longChars`, `ongoing`, `conversationTitleB64`, `senderB64`, `noTitle` and `noText`; `CLEAR`
+cancels by id or all. `device.sh notify` does the base64 encoding so long expanded bodies survive
+`adb shell` quoting; `--conversation` and `--sender` populate `EXTRA_CONVERSATION_TITLE` and a
+MessagingStyle-style message with `sender_person`, while `--no-title` and `--no-text` omit those
+fields.
 
 ## Notes and limits
 

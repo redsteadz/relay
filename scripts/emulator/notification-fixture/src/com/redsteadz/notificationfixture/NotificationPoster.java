@@ -44,7 +44,10 @@ final class NotificationPoster {
     if (manager == null) return;
 
     int id = extras.containsKey("id") ? extras.getInt("id") : (int) (System.currentTimeMillis() % 100000);
-    String title = valueOr(textExtra(extras, "title"), "Fixture notification");
+    boolean noTitle = extras.getBoolean("noTitle", false);
+    boolean noText = extras.getBoolean("noText", false);
+    String title = textExtra(extras, "title");
+    if (!noTitle && (title == null || title.isEmpty())) title = "Fixture notification";
     String text = textExtra(extras, "text");
     String bigText = textExtra(extras, "bigText");
     int longChars = extras.getInt("longChars", 0);
@@ -53,22 +56,24 @@ final class NotificationPoster {
     String linesText = textExtra(extras, "lines");
     String[] lines = linesText == null || linesText.isEmpty() ? null : linesText.split("\n");
     boolean ongoing = extras.getBoolean("ongoing", false);
+    String conversationTitle = textExtra(extras, "conversationTitle");
+    String sender = textExtra(extras, "sender");
 
     if (longChars > 0 && (bigText == null || bigText.isEmpty())) {
       bigText = longText(longChars);
-      if (text == null || text.isEmpty()) text = "Long notification, tap to expand";
+      if (!noText && (text == null || text.isEmpty())) text = "Long notification, tap to expand";
     }
-    if (text == null || text.isEmpty()) text = "Synthetic notification body";
+    if (!noText && (text == null || text.isEmpty())) text = "Synthetic notification body";
 
     Notification.Builder builder =
         new Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(title)
-            .setContentText(text)
             .setWhen(System.currentTimeMillis())
             .setShowWhen(true)
             .setAutoCancel(false)
             .setOngoing(ongoing);
+    if (!noTitle && title != null) builder.setContentTitle(title);
+    if (!noText && text != null) builder.setContentText(text);
 
     if (summaryText != null && !summaryText.isEmpty()) builder.setSubText(summaryText);
     if (subText != null && !subText.isEmpty()) builder.setSubText(subText);
@@ -83,6 +88,24 @@ final class NotificationPoster {
       if (summaryText != null && !summaryText.isEmpty()) style.setSummaryText(summaryText);
       builder.setStyle(style);
     }
+
+    Bundle extraFields = new Bundle();
+    if (conversationTitle != null && !conversationTitle.isEmpty()) {
+      extraFields.putCharSequence(
+          Notification.EXTRA_CONVERSATION_TITLE, conversationTitle);
+    }
+    if (sender != null && !sender.isEmpty()) {
+      Bundle message = new Bundle();
+      message.putCharSequence("sender", sender);
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        message.putParcelable(
+            "sender_person", new android.app.Person.Builder().setName(sender).build());
+      }
+      message.putCharSequence("text", text == null ? "" : text);
+      message.putLong("time", System.currentTimeMillis());
+      extraFields.putParcelableArray(Notification.EXTRA_MESSAGES, new Bundle[] {message});
+    }
+    if (!extraFields.isEmpty()) builder.addExtras(extraFields);
 
     manager.notify(id, builder.build());
   }

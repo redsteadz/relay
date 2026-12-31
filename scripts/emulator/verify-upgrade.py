@@ -276,6 +276,162 @@ def require_complete(
             result.fail(f"marker {other} missing after upgrade")
 
 
+def find_table(
+    databases: dict[str, sqlite3.Connection], table: str
+) -> tuple[str | None, sqlite3.Connection | None]:
+    for db_name, conn in databases.items():
+        if table in schema(conn):
+            return db_name, conn
+    return None, None
+
+
+def require_archive_complete(
+    pre: dict[str, sqlite3.Connection],
+    post: dict[str, sqlite3.Connection],
+    manifest: dict,
+    result: Result,
+) -> None:
+    """Check an upgrade whose old build already had the permanent capture archive.
+
+    Baseline builds such as b33fa17 already store every saved message in capture_archive, so the
+    older "table did not exist before" rule cannot apply. Every old archive row must instead stay
+    byte-for-byte unchanged in every pre-existing column, with no duplicate and no loss, and every
+    seeded capture must still be present exactly once.
+    """
+    pre_db, pre_conn = find_table(pre, "capture_archive")
+    post_db, post_conn = find_table(post, "capture_archive")
+    if pre_conn is None or post_conn is None:
+        result.fail(
+            f"capture_archive table missing (pre={pre_db or 'none'}, post={post_db or 'none'})"
+        )
+        return
+    result.lines.append(f"archive baseline: {pre_db} -> {post_db}")
+
+    pre_columns = schema(pre_conn)["capture_archive"]
+    post_columns = schema(post_conn)["capture_archive"]
+    missing_columns = [column for column in pre_columns if column not in post_columns]
+    if missing_columns:
+        result.fail(f"capture_archive lost columns {missing_columns}")
+        return
+
+    pre_rows = table_rows(pre_conn, "capture_archive")
+    post_rows = table_rows(post_conn, "capture_archive")
+    post_index = {column: index for index, column in enumerate(post_columns)}
+    pre_index = {column: index for index, column in enumerate(pre_columns)}
+    post_by_key: dict[tuple[object, object], list[tuple]] = defaultdict(list)
+    for row in post_rows:
+        post_by_key[(row[post_index["tenant_id"]], row[post_index["envelope_id"]])].append(row)
+
+    changed = 0
+    missing = 0
+    for row in pre_rows:
+        key = (row[pre_index["tenant_id"]], row[pre_index["envelope_id"]])
+        matches = post_by_key.get(key, [])
+        if len(matches) > 1:
+            result.fail(f"archive row {key[0]}:{key[1]} appears {len(matches)} times after upgrade")
+            changed += 1
+            continue
+        if not matches:
+            result.fail(f"archive row {key[0]}:{key[1]} is missing after upgrade")
+            missing += 1
+            continue
+        post_row = matches[0]
+        diffs = [
+            column
+            for column in pre_columns
+            if row[pre_index[column]] != post_row[post_index[column]]
+        ]
+        if diffs:
+            result.fail(f"archive row {key[0]}:{key[1]} changed old columns {diffs}")
+            changed += 1
+    if not changed and not missing:
+        result.ok(
+            f"capture_archive old rows unchanged ({len(pre_rows)} -> {len(post_rows)}, "
+            "every old column byte-for-byte identical)"
+        )
+    if len(post_rows) != len(pre_rows):
+        result.fail(
+            f"capture_archive row count changed across upgrade: {len(pre_rows)} -> {len(post_rows)}"
+        )
+    else:
+        result.ok(f"capture_archive row count unchanged ({len(post_rows)})")
+
+    captures_by_key = {
+        (capture["tenant"], capture["id"]): capture for capture in manifest.get("captures", [])
+    }
+    present = 0
+    for key, capture in captures_by_key.items():
+        matches = post_by_key.get(key, [])
+        if len(matches) != 1:
+            result.fail(
+                f"capture {key[1]} ({capture['kind']}, tenant {key[0]}) appears {len(matches)} "
+                "times in capture_archive after upgrade"
+            )
+            continue
+        present += 1
+    if present == len(captures_by_key):
+        result.ok(f"all {present} seeded captures present exactly once in capture_archive")
+
+    require_old_rows_intact(pre, post, manifest, result)
+
+    pre_hist_db, pre_hist = find_table(pre, "silence_outcome_history")
+    post_hist_db, post_hist = find_table(post, "silence_outcome_history")
+    if pre_hist is not None:
+        if post_hist is None:
+            result.fail(
+                f"silence_outcome_history table missing after upgrade (was in {pre_hist_db})"
+            )
+        else:
+            pre_hist_columns = schema(pre_hist)["silence_outcome_history"]
+            post_hist_columns = schema(post_hist)["silence_outcome_history"]
+            missing_hist_columns = [
+                column for column in pre_hist_columns if column not in post_hist_columns
+            ]
+            if missing_hist_columns:
+                result.fail(f"silence_outcome_history lost columns {missing_hist_columns}")
+            else:
+                pre_rows_hist = table_rows(pre_hist, "silence_outcome_history")
+                post_rows_hist = table_rows(post_hist, "silence_outcome_history")
+                pidx = {column: index for index, column in enumerate(post_hist_columns)}
+                remaining = defaultdict(int)
+                for row in post_rows_hist:
+                    remaining[tuple(row[pidx[column]] for column in pre_hist_columns)] += 1
+                lost = 0
+                for row in pre_rows_hist:
+                    key = tuple(row)
+                    if remaining[key] <= 0:
+                        lost += 1
+                    else:
+                        remaining[key] -= 1
+                if lost:
+                    result.fail(
+                        f"silence_outcome_history lost or changed {lost} pre-existing row(s)"
+                    )
+                else:
+                    result.ok(
+                        f"silence_outcome_history pre-existing rows kept "
+                        f"({len(pre_rows_hist)} -> {len(post_rows_hist)})"
+                    )
+
+    item_db, item_conn = find_table(post, "source_items")
+    if item_conn is not None:
+        item_columns = schema(item_conn)["source_items"]
+        link_columns = [column for column in ("profile_id", "archive_id") if column in item_columns]
+        if link_columns:
+            unlinked = sum(
+                1
+                for row in table_rows(item_conn, "source_items")
+                for column in link_columns
+                if row[item_columns.index(column)] in (None, "")
+            )
+            if unlinked:
+                result.fail(f"source_items has {unlinked} empty migrated link value(s)")
+            else:
+                result.ok(
+                    "source_items migrated links populated (profile_id, archive_id) for every row"
+                )
+
+
 def parse_iso_ms(value: object) -> int | None:
     if not isinstance(value, str) or not value.endswith("Z"):
         return None
@@ -456,12 +612,26 @@ def require_idempotent(
     pre: dict[str, sqlite3.Connection],
     result: Result,
 ) -> None:
-    new_tables = new_table_names(pre, second)
+    del pre
     changed = False
-    for db_name, conn in second.items():
-        for table in new_tables.get(db_name, set()):
-            first_rows = table_rows(first[db_name], table) if db_name in first else []
-            second_rows = table_rows(conn, table)
+    compared = 0
+    for db_name in sorted(set(first) | set(second)):
+        if db_name not in first or db_name not in second:
+            result.fail(f"second launch added or removed database {db_name}")
+            changed = True
+            continue
+        first_conn = first[db_name]
+        second_conn = second[db_name]
+        first_tables = set(schema(first_conn))
+        second_tables = set(schema(second_conn))
+        for table in sorted(first_tables | second_tables):
+            if table not in first_tables or table not in second_tables:
+                result.fail(f"second launch added or removed {db_name}:{table}")
+                changed = True
+                continue
+            compared += 1
+            first_rows = table_rows(first_conn, table)
+            second_rows = table_rows(second_conn, table)
             if sorted(map(repr, first_rows)) != sorted(map(repr, second_rows)):
                 changed = True
                 result.fail(
@@ -469,7 +639,7 @@ def require_idempotent(
                     f"{len(first_rows)} -> {len(second_rows)} rows"
                 )
     if not changed:
-        result.ok("second launch changed no rows in any new table")
+        result.ok(f"second launch changed no rows in any table ({compared} tables compared)")
 
 
 def main() -> int:
@@ -477,7 +647,9 @@ def main() -> int:
     parser.add_argument("--pre", required=True)
     parser.add_argument("--post", required=True)
     parser.add_argument("--manifest", required=True)
-    parser.add_argument("--expect", choices=["complete", "intact", "idempotent"], required=True)
+    parser.add_argument(
+        "--expect", choices=["complete", "archive", "intact", "idempotent"], required=True
+    )
     parser.add_argument("--first")
     args = parser.parse_args()
 
@@ -488,6 +660,8 @@ def main() -> int:
     result = Result()
     if args.expect == "complete":
         require_complete(pre, post, manifest, result)
+    elif args.expect == "archive":
+        require_archive_complete(pre, post, manifest, result)
     elif args.expect == "intact":
         require_old_rows_intact(pre, post, manifest, result)
     elif args.expect == "idempotent":

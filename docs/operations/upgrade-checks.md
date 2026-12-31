@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: qa
-last_verified: 2026-12-29
+last_verified: 2026-12-31
 ---
 
 # Upgrade Checks
@@ -94,9 +94,20 @@ scripts/emulator/upgrade-check.sh --old-apk OLD-LOCAL-SIGNED.apk --new-apk NEW.a
 ```
 
 `--no-metro` launches the standalone APK with its bundled JavaScript and no mock server.
-`--check-inbox` then opens Inbox after onboarding and requires the seeded old message texts to be
-visible in the UI, not only present in the verified database; screenshots, UI trees and the list of
-visible old messages are saved under `normal/inbox-check`.
+`--check-inbox` then opens Inbox after onboarding, scrolls until all eight seeded message bodies are
+visible in the UI, and requires identical legacy rows to appear grouped after the `repeat_key`
+backfill; screenshots, UI trees and the list of visible old messages are saved under
+`normal/inbox-check`.
+
+For an upgrade whose old build already contains the permanent archive (the `b33fa17` local-only
+release), make a copy of that old APK re-signed with the same signer as the new build (for the
+`b2deba0` development APK, the template debug keystore) and run `--scenario normal --check-inbox`
+without `--no-metro`. The verifier detects `capture_archive` in the pre-upgrade snapshot and checks
+the archive baseline instead of requiring new tables: every old `capture_archive` row must survive
+exactly once with every pre-existing column byte-for-byte unchanged, every seeded capture must be
+present exactly once, all old queue/content/quiet/derived rows stay intact under the same
+`source_items` refresh rule, pre-existing quiet history rows are kept, migrated link columns are
+populated, and the second launch changes no rows in any table.
 
 ### 2. Killed during copying
 
