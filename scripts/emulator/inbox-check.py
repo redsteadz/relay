@@ -6,7 +6,8 @@ the notification fixture, then calls this script. Every check below is synthetic
 real notification listener, the real encrypted capture archive and the real inbox UI.
 
 Run from a checkout whose JavaScript Metro serves. Output goes to --out: checks.log, RESULT and,
-on a failure or a startup miss, a screenshot, UI tree, filtered logcat and full logcat.
+on a failure or a startup miss, a screenshot, UI tree, filtered logcat, full logcat, crash buffer
+and activity exit-info. Any new Relay crash entry seen in the crash buffer is logged as CRASH.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ class InboxRunner:
         self.lines: list[str] = []
         self.failures: list[str] = []
         self.current_group = "setup"
+        self.crashes: list[str] = []
         self.out.mkdir(parents=True, exist_ok=True)
 
     # ---- process and adb helpers -------------------------------------------------------------
@@ -80,6 +82,26 @@ class InboxRunner:
 
     def shell(self, command: str, timeout: int = 90) -> str:
         return self.adb("shell", command, timeout=timeout)
+
+    def crash_buffer(self) -> str:
+        return self.adb_quiet("logcat", "-d", "-b", "crash", "-v", "threadtime", timeout=60)
+
+    def activity_exit_info(self) -> str:
+        return self.adb_quiet("shell", f"dumpsys activity exit-info {PACKAGE}", timeout=60)
+
+    def app_sql(self, db_path: str, sql: str) -> str:
+        result = subprocess.run(
+            ["adb", "-s", SERIAL, "shell", f"run-as {PACKAGE} sqlite3 {db_path}"],
+            input=sql,
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+        if result.returncode != 0:
+            raise CheckFailure(
+                f"sqlite3 {db_path} failed: {result.stderr.strip() or result.stdout.strip()}"
+            )
+        return result.stdout.replace("\r", "")
 
     def device(self, *args: str, timeout: int = 90) -> str:
         result = subprocess.run(
@@ -142,6 +164,12 @@ class InboxRunner:
             "ReactNativeJS:V", "ReactNative:V", "AndroidRuntime:V", "*:S",
         )
         (directory / "logs" / f"{name}-filtered.log").write_text(filtered, encoding="utf-8")
+        (directory / "logs" / f"{name}-crash-buffer.log").write_text(
+            self.crash_buffer(), encoding="utf-8"
+        )
+        (directory / "logs" / f"{name}-activity-exit-info.txt").write_text(
+            self.activity_exit_info(), encoding="utf-8"
+        )
         if include_full_logcat:
             full_path = directory / "logs" / f"{name}-full.log"
             try:
@@ -155,6 +183,24 @@ class InboxRunner:
             except Exception:
                 pass
         return directory
+
+    def record_new_crashes(self, name: str, baseline: str) -> None:
+        current = self.crash_buffer()
+        if current == baseline:
+            return
+        new = current[len(baseline):] if baseline and current.startswith(baseline) else current
+        if "redsteadz.relay" not in new and "com.redsteadz.relay" not in new:
+            return
+        directory = self.out / "evidence" / name / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "crash-buffer.log").write_text(current, encoding="utf-8")
+        (directory / "activity-exit-info.txt").write_text(
+            self.activity_exit_info(), encoding="utf-8"
+        )
+        signal = next((line for line in new.splitlines() if "Fatal signal" in line), "")
+        detail = signal.strip() or "new crash buffer entry names com.redsteadz.relay"
+        self.crashes.append(f"{name}: {detail}")
+        self.log(f"CRASH {name}: {detail}")
 
     # ---- UI ----------------------------------------------------------------------------------
     def dump_xml(self) -> str:
@@ -250,6 +296,16 @@ class InboxRunner:
         node = self.find_node(xml, desc=label, bottom_only=True)
         if node is None:
             node = self.find_node(xml, text=label, bottom_only=True)
+        if node is None:
+            return False
+        self.tap_node(node)
+        return True
+
+    def tap_inbox_list(self, label: str) -> bool:
+        xml = self.dump_xml()
+        node = self.find_node(xml, desc=label)
+        if node is None:
+            node = self.find_node(xml, text=label)
         if node is None:
             return False
         self.tap_node(node)
@@ -602,6 +658,7 @@ class InboxRunner:
         self.launch_to_inbox(fresh=True)
 
     def run_group(self, name: str, function) -> None:
+        baseline = self.crash_buffer()
         try:
             function()
         except CheckFailure as error:
@@ -612,6 +669,8 @@ class InboxRunner:
             self.failures.append(f"{name}: harness error: {error!r}")
             self.log(f"FAIL {name}: harness error: {error!r}")
             self.snapshot(f"failure-{name}-harness", include_full_logcat=True)
+        finally:
+            self.record_new_crashes(name, baseline)
 
     # ---- groups ------------------------------------------------------------------------------
     def group_titles(self) -> None:
@@ -934,6 +993,11 @@ class InboxRunner:
                 "TC-08 10k expands",
                 f"height {before10[3]-before10[1] if before10 else '?'}px -> {after10[3]-after10[1] if after10 else '?'}px",
             )
+            self.check(
+                "trailing end ✅" in expanded,
+                "TC-08 10k reaches end",
+                "expanded message shows the final text and emoji after the 10,000-character body",
+            )
         else:
             self.require(False, "TC-08 10k expand", "Show more not found")
         # collapse before next row
@@ -941,13 +1005,14 @@ class InboxRunner:
         if node is not None:
             self.tap_node(node)
 
-        body_40k = "B" * 40000
+        tail_40k = " tail-40k-end"
+        body_40k = "B" * (40000 - len(tail_40k)) + tail_40k
         created = self.post(ident=612, sender="Grace Hopper", title="Long update", text=body_40k)
         row = next(r for r in self.db_rows() if r["id"] == created[-1]["id"])
         self.require(
             int(row["byte_count"]) > len(body_40k),
             "TC-08 40k stored whole",
-            f"archive byte_count {row['byte_count']} exceeds 40,000 body bytes",
+            f"archive byte_count {row['byte_count']} exceeds {len(body_40k)} body bytes",
         )
         self.relaunch_inbox()
         xml40 = self.dump_xml()
@@ -972,6 +1037,11 @@ class InboxRunner:
                 and after40[3] - after40[1] > before40[3] - before40[1] + 500,
                 "TC-08 40k expands",
                 f"height {before40[3]-before40[1] if before40 else '?'}px -> {after40[3]-after40[1] if after40 else '?'}px",
+            )
+            self.check(
+                "tail-40k-end" in expanded40,
+                "TC-08 40k reaches end",
+                "expanded message shows the final text after the 40,000-character body",
             )
         else:
             self.require(False, "TC-08 40k expand", "Show more not found")
@@ -1335,6 +1405,129 @@ class InboxRunner:
         self.clear_search()
         self.snapshot("page-final")
 
+    def group_mixed_tags(self) -> None:
+        self.start_group("mixedtags", local_pkt(2026, 12, 30, 14, 0))
+        ids: list[str] = []
+        body = "Dinner due 2026-12-31, table for two at 7"
+        for index in range(12):
+            self.set_clock(local_pkt(2026, 12, 30, 14, index, 0))
+            created = self.post(
+                ident=1100 + index,
+                conversation="Weekend Trip",
+                sender="Ada Lovelace",
+                title="Dinner plans",
+                text=body,
+            )
+            ids += [row["id"] for row in created]
+        self.require(
+            len(ids) == 12,
+            "TC-13 mixed-tag captures",
+            "12 identical captures archived for mixed Quiet and Needs you checks",
+        )
+
+        # Open once and let the real on-device derivation write the due date from message text.
+        self.relaunch_inbox()
+        quoted = ",".join(f"'{row_id}'" for row_id in ids)
+        id_set = set(ids)
+        derived_due: set[str] = set()
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            output = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT source_item_id || '|' || COALESCE(due_at, '') FROM relay_events "
+                f"WHERE source_item_id IN ({quoted});\n",
+            )
+            derived_due = {
+                line.split("|", 1)[0]
+                for line in output.splitlines()
+                if "|" in line and line.split("|", 1)[1]
+            }
+            if len(derived_due & id_set) == len(ids):
+                break
+            time.sleep(0.7)
+        self.require(
+            len(derived_due & id_set) == len(ids),
+            "TC-13 derived Needs you dates",
+            f"{len(derived_due & id_set)} of 12 captures got a derived due date from message text",
+        )
+
+        # Mark one copy quiet by recording the same quiet history row a matching rule writes.
+        rows_by_id = {row["id"]: row for row in self.db_rows()}
+        quiet_id = ids[9]
+        tenant = rows_by_id[quiet_id]["tenant"]
+        decided_ms = local_pkt(2026, 12, 30, 14, 9) * 1000
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.app_sql(
+            "databases/relay-capture.db",
+            "INSERT OR REPLACE INTO silence_outcome_history "
+            "(tenant_id, envelope_id, application_id, filter_rule_id, decision, decided_at) "
+            f"VALUES ('{tenant}', '{quiet_id}', '{FIXTURE_PACKAGE}', "
+            f"'synthetic-mixed-tag', 'dismissed', {decided_ms});\n",
+        )
+        self.relaunch_inbox()
+        xml = self.dump_xml()
+        rows = self.row_descs(xml)
+        self.require(
+            any("12 copies" in desc and "Needs you" in desc and "Quiet" not in desc for desc in rows),
+            "TC-13 mixed tags in All",
+            "All keeps the 12 copies row with Needs you and no Quiet tag when one copy is quiet",
+        )
+        self.require(
+            any("12 copies" in desc and "Due" in desc for desc in rows),
+            "TC-13 Needs you due reason",
+            "the grouped row shows the derived due reason from the message text",
+        )
+        sheet = self.open_copies_sheet("12 copies, show copies", 12)
+        if sheet is not None:
+            copies = self.copy_descs(sheet)
+            quiet_copies = [desc for desc in copies if "Quiet" in desc]
+            needs_copies = [desc for desc in copies if "Needs you" in desc]
+            self.require(
+                "12 copies, newest first" in sheet,
+                "TC-13 sheet count",
+                "tapping the grouped row lists 12 copies",
+            )
+            self.require(
+                len(quiet_copies) == 1,
+                "TC-13 sheet quiet copy",
+                f"visible copy list marks exactly one quiet copy (found {len(quiet_copies)})",
+            )
+            self.require(
+                len(copies) > 0 and len(needs_copies) == len(copies),
+                "TC-13 sheet needs copies",
+                f"visible copies carry Needs you ({len(needs_copies)} of {len(copies)})",
+            )
+            self.tap_desc("Close copies", sheet)
+        else:
+            self.require(False, "TC-13 sheet count", "12 copies control not found")
+
+        self.require(self.tap_inbox_list("Quiet"), "TC-13 Quiet tab", "Quiet list control is available")
+        quiet_xml = self.wait_until(
+            lambda x: x
+            if "12 copies" not in x and "Dinner due 2026-12-31" in x
+            else None,
+            8,
+            overlay=False,
+        ) or self.dump_xml()
+        quiet_rows = self.row_descs(quiet_xml)
+        self.require(
+            len(quiet_rows) == 1
+            and "Quiet" in quiet_rows[0]
+            and "12 copies" not in quiet_rows[0]
+            and "Dinner due 2026-12-31" in quiet_rows[0],
+            "TC-13 Quiet list x1",
+            "Quiet lists only the single quiet copy without a 12 copies count",
+        )
+        self.require(self.tap_inbox_list("Needs you"), "TC-13 Needs you tab", "Needs you list control is available")
+        needs_xml = self.wait_for_inbox_text("12 copies", 8) or self.dump_xml()
+        needs_rows = self.row_descs(needs_xml)
+        self.require(
+            any("12 copies" in desc and "Needs you" in desc for desc in needs_rows),
+            "TC-13 Needs you list x12",
+            "Needs you lists the full 12 copies group",
+        )
+        self.snapshot("mixedtags-final")
+
     def group_unknown(self) -> None:
         self.start_group("unknown", local_pkt(2026, 12, 30, 9, 0))
         self.post(ident=1001, no_title=True, no_text=True)
@@ -1427,11 +1620,15 @@ class InboxRunner:
             "repeats": self.group_repeats,
             "midnight": self.group_midnight,
             "page": self.group_page,
+            "mixedtags": self.group_mixed_tags,
             "unknown": self.group_unknown,
         }
         for name in groups:
             self.run_group(name, mapping[name])
-        summary = f"summary: {len(self.lines) - len(self.failures)} log lines, {len(self.failures)} failure(s)"
+        summary = (
+            f"summary: {len(self.lines) - len(self.failures)} log lines, "
+            f"{len(self.failures)} failure(s), {len(self.crashes)} crash(es)"
+        )
         result = "pass" if not self.failures else "fail"
         self.log(summary)
         for failure in self.failures:
@@ -1440,6 +1637,8 @@ class InboxRunner:
             f"RESULT {result}\n" + ("\n".join(self.failures) + "\n" if self.failures else ""),
             encoding="utf-8",
         )
+        if self.crashes:
+            (self.out / "CRASHES").write_text("\n".join(self.crashes) + "\n", encoding="utf-8")
         return 0 if not self.failures else 1
 
 
@@ -1449,7 +1648,7 @@ def main() -> int:
     parser.add_argument("--device-sh", required=True)
     parser.add_argument(
         "--groups",
-        default="titles,longtext,repeats,midnight,page,unknown",
+        default="titles,longtext,repeats,mixedtags,midnight,page,unknown",
         help="comma-separated groups to run",
     )
     args = parser.parse_args()

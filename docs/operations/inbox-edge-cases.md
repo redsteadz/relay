@@ -322,26 +322,37 @@ on the same day: `Linus` at 14:00 and `Grace Hopper` at 14:01, so Grace's copy i
 
 ## Running On The Emulator
 
-`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,midnight,page,unknown] [--out DIR] [--stop]`
+`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown] [--out DIR] [--stop]`
 starts the emulator and Metro when needed, installs the development APK and the notification fixture,
 clears Relay between groups, and drives `scripts/emulator/inbox-check.py` with the device clock and
 timezone set to `Asia/Karachi` (PKT). Evidence is written to `DIR` (`checks.log`, `RESULT`, and
-screenshots, UI trees, filtered and full logcat on failures or launches that miss Inbox).
+screenshots, UI trees, filtered and full logcat, crash buffer and `dumpsys activity exit-info` on
+failures or launches that miss Inbox). Every group also compares the Android crash buffer before
+and after it runs; any new Relay crash entry is logged as `CRASH` and written to `CRASHES`, even if
+the assertions pass.
 
 The `titles` group covers TC-01..06, TC-15, TC-16 and TC-17; `longtext` covers TC-07, TC-08, TC-09
-and TC-14; `repeats` covers TC-05, TC-10, TC-13 and TC-18 including the thirteenth live arrival and
-the copy sheet counts; `midnight` covers TC-11; `page` covers TC-12 with 41 newer unique rows and a
-12-copy group across the 50-row page boundary; `unknown` covers the uninstalled-package fallback in
-TC-06. The fixture app label is `Relay Notification Fixture` in place of the fictional ChatApp and
-ParcelPal labels, but title, sender, conversation, `You` filtering and `(N messages)` stripping are
-tested through real notifications and the real encrypted archive.
+and TC-14; `repeats` covers TC-05, TC-10, TC-13 filters/search and TC-18 including the thirteenth
+live arrival and the copy sheet counts; `mixedtags` covers the TC-13 mixed Quiet and Needs you tag
+rules; `midnight` covers TC-11; `page` covers TC-12 with 41 newer unique rows and a 12-copy group
+across the 50-row page boundary; `unknown` covers the uninstalled-package fallback in TC-06. The
+fixture app label is `Relay Notification Fixture` in place of the fictional ChatApp and ParcelPal
+labels, but title, sender, conversation, `You` filtering and `(N messages)` stripping are tested
+through real notifications and the real encrypted archive.
 
-Not exercised on the emulator by this script: mixed Quiet and Needs you tags (no rule or model
-derivation fixture is configured), custom date ranges (the UI exposes Today, This week and This
-month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows that
-have no whole capture to post, the stored `sender = "You"` legacy-row repair (new captures never
-store `You`, so the read repair stays covered by the Kotlin/JS tests), and the redesigned detail
-screen, which waits on the colour pick. The UI accessibility tree caps very long text attributes
-near 1,000 characters, so for the 10,000 and 40,000 character bodies the emulator check proves the
-archive byte count holds the whole body and the row expands height with Show more/Show less rather
-than asserting the final character in the UI tree; the 300-newline body's final `end` is visible.
+The `mixedtags` group posts 12 identical captures whose message text contains an explicit due date,
+so the real on-device derivation writes a Needs you date for all 12, then marks one copy quiet by
+recording a `dismissed` row in `silence_outcome_history` (the local-only fixture has no quiet-rule
+snapshot UI). All shows one `12 copies` row with Needs you and no Quiet tag, the copy sheet marks
+exactly one copy Quiet, Quiet lists only that single copy without a `12 copies` count, and Needs
+you lists the full 12-copy group.
+
+Not exercised on the emulator by this script: custom date ranges (the UI exposes Today, This week
+and This month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows
+that have no whole capture to post, the stored `sender = "You"` legacy-row repair (new captures
+never store `You`, so the read repair stays covered by the Kotlin/JS tests), and the redesigned
+detail screen, which waits on the colour pick. For TC-08 the `longtext` group checks the stored
+byte count, expanded height and that the final emoji after the 10,000-character body and the final
+marker after the 40,000-character body are present in the expanded row; the 300-newline body's
+final `end` is checked too. On `b2deba0` the two end-of-text checks failed because the displayed
+body stopped at 1,024 UTF-16 units.
