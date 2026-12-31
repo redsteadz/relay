@@ -933,5 +933,5 @@ const styles = StyleSheet.create({
   whyHead: { alignItems: "center", flexDirection: "row", width: "100%" },
   whyLink: { alignSelf: "flex-start", justifyContent: "center" },
   whyLinkText: { textDecorationLine: "underline" },
-  whyTitle: { flexShrink: 1 },
+  whyTitle: { flex: 1 },
 });
