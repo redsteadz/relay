@@ -88,6 +88,7 @@ internal object RepeatKey {
     return envelope.optString("body")
   }
 
+  @Synchronized
   private fun hmacKey(): SecretKey {
     val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     (keyStore.getKey(ALIAS, null) as? SecretKey)?.let { return it }

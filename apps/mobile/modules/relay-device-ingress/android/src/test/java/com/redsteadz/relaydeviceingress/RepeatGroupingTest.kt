@@ -9,6 +9,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -127,6 +130,47 @@ class RepeatGroupingTest {
     archive("own-reply", day + 4, conversationTitle = null, sender = "You", subject = "Ada Lovelace")
     archive("real-sender", day + 5, sender = "Ada Lovelace", subject = "Ada Lovelace")
     assertEquals(repeatKey("real-sender"), repeatKey("own-reply"))
+  }
+
+  @Test
+  fun `concurrent first key creation uses one keystore key`() {
+    val envelope = JSONObject()
+      .put("id", "race")
+      .put(
+        "source",
+        JSONObject().put("kind", "notification").put("applicationId", "com.example.chat")
+      )
+      .put("subject", "Weekend Trip")
+      .put("body", "On my way")
+      .toString()
+    val content = JSONObject()
+      .put("sourceKind", "notification")
+      .put("applicationId", "com.example.chat")
+      .put("conversationTitle", "Weekend Trip")
+      .put("sender", "Linus")
+      .put("subject", "Weekend Trip")
+      .put("body", "On my way")
+      .toString()
+    FakeHmacKeyGate.delayMs = 250
+    val pool = Executors.newFixedThreadPool(2)
+    try {
+      val start = CountDownLatch(1)
+      val tasks = List(2) {
+        pool.submit<String?> {
+          start.await()
+          RepeatKey.compute(envelope, content, "notification")
+        }
+      }
+      start.countDown()
+      val first = tasks[0].get(5, TimeUnit.SECONDS)
+      val second = tasks[1].get(5, TimeUnit.SECONDS)
+      assertNotNull(first)
+      assertEquals(first, second)
+      assertEquals(1, FakeHmacKeyGate.generatedCount)
+    } finally {
+      FakeHmacKeyGate.delayMs = 0
+      pool.shutdownNow()
+    }
   }
 
   @Test

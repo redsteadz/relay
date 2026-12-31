@@ -1637,6 +1637,49 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
+  it("finds a group when only an older copy matches the search and keeps its count and copies", async () => {
+    const base = new Date(2026, 11, 31, 14, 0, 0).getTime();
+    native.rows = [
+      item("from-grace", base + 60_000, {
+        repeatKey: "key-group-authors",
+        conversationTitle: "Weekend Trip",
+        sender: "Grace Hopper",
+        subject: "Weekend Trip",
+        body: "On my way",
+      }),
+      item("from-linus", base, {
+        repeatKey: "key-group-authors",
+        conversationTitle: "Weekend Trip",
+        sender: "Linus",
+        subject: "Weekend Trip",
+        body: "On my way",
+      }),
+    ];
+    const { close } = localStore();
+    try {
+      const byLinus = await listArchiveInbox({ filter: { query: "Linus" }, limit: 10 });
+      expect(byLinus.items).toHaveLength(1);
+      expect(byLinus.items[0]?.repeatCount).toBe(2);
+      expect(byLinus.items[0]?.repeatAuthors).toEqual(["Grace Hopper", "Linus"]);
+      const copies = await listArchiveInboxCopies(TENANT, byLinus.items[0]?.id ?? "", {
+        filter: { query: "Linus" },
+      });
+      expect(copies.map((copy) => copy.id)).toEqual(["from-grace", "from-linus"]);
+
+      const byGrace = await listArchiveInbox({ filter: { query: "Grace" }, limit: 10 });
+      expect(byGrace.items).toHaveLength(1);
+      expect(byGrace.items[0]?.repeatCount).toBe(2);
+
+      const missing = await listArchiveInbox({ filter: { query: "Nobody" }, limit: 10 });
+      expect(missing.items).toEqual([]);
+      expect(
+        await listArchiveInboxCopies(TENANT, "from-grace", { filter: { query: "Nobody" } }),
+      ).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
   it("keeps unkeyed and incomplete rows single and never merges them away", async () => {
     const base = new Date(2026, 11, 31, 10, 0, 0).getTime();
     native.rows = [

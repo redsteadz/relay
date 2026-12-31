@@ -824,13 +824,15 @@ type GroupReader = {
   evaluateGroup: (row: ArchiveInboxMetadataItem) => GroupEval | null;
   rememberRaw: (rows: readonly ArchiveReadItem[]) => void;
   resolveGroup: (groupEval: GroupEval, item: ArchiveInboxItem) => Promise<ArchiveInboxItem | null>;
-  passesHeadItemChecks: (item: ArchiveInboxItem) => boolean;
+  passesHeadAppCheck: (item: ArchiveInboxItem) => boolean;
+  copiesMatchQuery: (items: readonly ArchiveInboxItem[]) => boolean;
 };
 
 function createGroupReader(
   database: LocalStore,
   query: ArchiveInboxQuery,
   list: ArchiveInboxList,
+  now: string,
 ): GroupReader {
   const filter = query.filter;
   const wantHidden = (query.visibility ?? "visible") === "hidden";
@@ -848,6 +850,17 @@ function createGroupReader(
 
   const rememberRaw = (rows: readonly ArchiveReadItem[]) => {
     for (const row of rows) rawCache.set(compositeKey(row.profileId, row.id), row);
+  };
+
+  const ensureRawFor = async (copies: readonly ArchiveInboxMetadataItem[]): Promise<void> => {
+    const missing = copies.filter((copy) => !rawCache.has(compositeKey(copy.profileId, copy.id)));
+    for (let index = 0; index < missing.length; index += ARCHIVE_SCAN_BATCH) {
+      const batch = missing.slice(index, index + ARCHIVE_SCAN_BATCH);
+      const rows = await RelayDeviceIngress.getArchiveItems(
+        batch.map((copy) => ({ id: copy.id, profileId: copy.profileId })),
+      );
+      rememberRaw(rows);
+    }
   };
 
   const loadLocalMeta = async (rows: readonly ArchiveInboxMetadataItem[]): Promise<void> => {
@@ -969,15 +982,13 @@ function createGroupReader(
     return value;
   };
 
-  const passesHeadItemChecks = (item: ArchiveInboxItem): boolean => {
-    if (filter === undefined) return true;
-    if (filter.applicationId !== undefined && item.applicationId !== filter.applicationId) {
-      return false;
-    }
-    if (filter.query !== undefined && !queryMatchesSearchText(item.searchText, filter.query)) {
-      return false;
-    }
-    return true;
+  const passesHeadAppCheck = (item: ArchiveInboxItem): boolean =>
+    filter?.applicationId === undefined || item.applicationId === filter.applicationId;
+
+  const copiesMatchQuery = (items: readonly ArchiveInboxItem[]): boolean => {
+    const queryText = filter?.query;
+    if (queryText === undefined) return true;
+    return items.some((item) => queryMatchesSearchText(item.searchText, queryText));
   };
 
   const resolveGroup = async (
@@ -988,9 +999,35 @@ function createGroupReader(
       return evalValue.itemMatches ? (evalValue.groupedItem ?? null) : null;
     }
     evalValue.itemResolved = true;
-    if (!passesHeadItemChecks(item)) {
+    if (!passesHeadAppCheck(item)) {
       evalValue.itemMatches = false;
       return null;
+    }
+    if (filter?.query !== undefined && !copiesMatchQuery([item])) {
+      if (evalValue.matching.length === 1) {
+        evalValue.itemMatches = false;
+        return null;
+      }
+      try {
+        await ensureRawFor(evalValue.matching);
+      } catch (error: unknown) {
+        logMobileError("database.archive_repeat_search_failed", error, {
+          code: "ARCHIVE_REPEAT_SEARCH_FAILED",
+          integration: "relay-device-ingress",
+          operation: "getArchiveItems",
+        });
+      }
+      const query = filter.query;
+      const matched = evalValue.matching.some((copy) => {
+        const raw = rawCache.get(compositeKey(copy.profileId, copy.id));
+        if (raw === undefined) return false;
+        const copyItem = itemFromArchive(raw, localMeta(copy), now);
+        return queryMatchesSearchText(copyItem.searchText, query);
+      });
+      if (!matched) {
+        evalValue.itemMatches = false;
+        return null;
+      }
     }
     const count = evalValue.matching.length;
     let authors: string[] | undefined;
@@ -1003,25 +1040,14 @@ function createGroupReader(
       };
       addAuthor(item.sender);
       if (item.conversationTitle !== undefined || item.sender === undefined) {
-        const missing = evalValue.matching.filter(
-          (copy) => !rawCache.has(compositeKey(copy.profileId, copy.id)),
-        );
-        if (missing.length > 0) {
-          try {
-            for (let index = 0; index < missing.length; index += ARCHIVE_SCAN_BATCH) {
-              const batch = missing.slice(index, index + ARCHIVE_SCAN_BATCH);
-              const rows = await RelayDeviceIngress.getArchiveItems(
-                batch.map((copy) => ({ id: copy.id, profileId: copy.profileId })),
-              );
-              rememberRaw(rows);
-            }
-          } catch (error: unknown) {
-            logMobileError("database.archive_repeat_authors_failed", error, {
-              code: "ARCHIVE_REPEAT_AUTHORS_FAILED",
-              integration: "relay-device-ingress",
-              operation: "getArchiveItems",
-            });
-          }
+        try {
+          await ensureRawFor(evalValue.matching);
+        } catch (error: unknown) {
+          logMobileError("database.archive_repeat_authors_failed", error, {
+            code: "ARCHIVE_REPEAT_AUTHORS_FAILED",
+            integration: "relay-device-ingress",
+            operation: "getArchiveItems",
+          });
         }
         for (const copy of evalValue.matching) {
           addAuthor(rawCache.get(compositeKey(copy.profileId, copy.id))?.sender);
@@ -1054,7 +1080,8 @@ function createGroupReader(
     evaluateGroup,
     rememberRaw,
     resolveGroup,
-    passesHeadItemChecks,
+    passesHeadAppCheck,
+    copiesMatchQuery,
   };
 }
 
@@ -1115,7 +1142,7 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
     };
     const quietOnly = list === "quiet";
     const useMetadataPath = list === "needs-you" || hasJsSideFilter(filter);
-    const reader = createGroupReader(database, query, list);
+    const reader = createGroupReader(database, query, list, now);
 
     const processPage = async (
       rows: readonly ArchiveInboxMetadataItem[],
@@ -1393,7 +1420,7 @@ export async function listArchiveInboxCopies(
     const list = query.list ?? "all";
     const row = await RelayDeviceIngress.getArchiveItem(profileId, id);
     if (row === null) return [];
-    const reader = createGroupReader(database, { ...query, list }, list);
+    const reader = createGroupReader(database, { ...query, list }, list, now);
     if (row.status !== "complete" || row.repeatKey === undefined || row.repeatKey.length === 0) {
       const items = await enrichArchiveItems(database, [row], now);
       const item = items[0];
@@ -1422,7 +1449,13 @@ export async function listArchiveInboxCopies(
     const enriched = await enrichArchiveItems(database, orderedRaw, now);
     const headKey = compositeKey(groupEval.head.profileId, groupEval.head.id);
     const headItem = enriched.find((item) => compositeKey(item.profileId, item.id) === headKey);
-    if (headItem === undefined || !reader.passesHeadItemChecks(headItem)) return [];
+    if (
+      headItem === undefined ||
+      !reader.passesHeadAppCheck(headItem) ||
+      !reader.copiesMatchQuery(enriched)
+    ) {
+      return [];
+    }
     return enriched;
   } catch (error: unknown) {
     throw archiveReadError(

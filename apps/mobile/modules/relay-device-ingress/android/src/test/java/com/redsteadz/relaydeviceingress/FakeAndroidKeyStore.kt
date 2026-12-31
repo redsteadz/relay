@@ -30,8 +30,16 @@ internal object FakeAndroidKeyStoreKeys {
   val keys = ConcurrentHashMap<String, SecretKey>()
 }
 
+/** Optional pause and count so concurrency tests can widen the first-key-creation race. */
+internal object FakeHmacKeyGate {
+  @Volatile var delayMs: Long = 0
+  @Volatile var generatedCount: Int = 0
+}
+
 internal fun installFakeAndroidKeyStore() {
   FakeAndroidKeyStoreKeys.keys.clear()
+  FakeHmacKeyGate.delayMs = 0
+  FakeHmacKeyGate.generatedCount = 0
   Security.removeProvider("AndroidKeyStore")
   Security.addProvider(FakeAndroidKeyStoreProvider())
 }
@@ -114,6 +122,9 @@ internal class FakeHmacKeyGeneratorSpi : KeyGeneratorSpi() {
   }
 
   override fun engineGenerateKey(): SecretKey {
+    FakeHmacKeyGate.generatedCount += 1
+    val delay = FakeHmacKeyGate.delayMs
+    if (delay > 0) Thread.sleep(delay)
     val bytes = ByteArray(keySize / 8)
     SecureRandom().nextBytes(bytes)
     val key = javax.crypto.spec.SecretKeySpec(bytes, "HmacSHA256")
