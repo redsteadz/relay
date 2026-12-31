@@ -38,8 +38,9 @@ scripts/emulator/run.sh smoke      # or: pnpm emulator:smoke
 # with `adb install -r`, launch it, and save databases, logs and UI evidence on both sides.
 scripts/emulator/upgrade.sh --new-apk new.apk   # or: pnpm emulator:upgrade --new-apk new.apk
 
-# Run the synthetic inbox title, grouping, search and long-text cases against a development APK
-# (starts the emulator/Metro if needed; pass --stop to shut them down afterwards).
+# Run the synthetic inbox title, grouping, mixed-tag, search and long-text cases against a
+# development APK (starts the emulator/Metro if needed; pass --stop to shut them down afterwards).
+# Failures save screenshot, UI tree, filtered/full logcat, crash buffer and activity exit-info.
 scripts/emulator/inbox-check.sh --apk path/to/relay-development.apk --out /tmp/inbox-run --stop
 
 # Device helpers

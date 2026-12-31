@@ -18,7 +18,7 @@ Usage: scripts/emulator/inbox-check.sh --apk PATH [options]
 
   --apk PATH        Development Relay APK built from the checkout Metro serves
   --out DIR         Evidence directory (default: $RELAY_EMULATOR_RUNS_DIR/<timestamp>-inbox)
-  --groups LIST     Comma-separated groups: titles,longtext,repeats,midnight,page,unknown
+  --groups LIST     Comma-separated groups: titles,longtext,repeats,mixedtags,midnight,page,unknown
   --stop            Stop the emulator and Metro when finished
   -h, --help
 EOF
@@ -26,7 +26,7 @@ EOF
 
 apk=""
 out_dir=""
-groups="titles,longtext,repeats,midnight,page,unknown"
+groups="titles,longtext,repeats,mixedtags,midnight,page,unknown"
 stop_after=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
