@@ -158,6 +158,20 @@ export const typography = {
     letterSpacing: 0,
     lineHeight: 23,
   },
+  /** The heading of one opened message: the group, sender or headline. */
+  messageTitle: {
+    fontFamily: fontFamilies.display,
+    fontSize: 21,
+    letterSpacing: -0.4,
+    lineHeight: 25,
+  },
+  /** The full message on the message screen, one step larger than a list preview. */
+  message: {
+    fontFamily: fontFamilies.bodyMedium,
+    fontSize: 17,
+    letterSpacing: 0,
+    lineHeight: 25,
+  },
   label: {
     fontFamily: fontFamilies.bodyStrong,
     fontSize: 14,
