@@ -49,13 +49,15 @@ class CheckFailure(Exception):
 
 
 class InboxRunner:
-    def __init__(self, out_dir: Path, device_sh: Path) -> None:
+    def __init__(self, out_dir: Path, device_sh: Path, bundled: bool = False) -> None:
         self.out = out_dir
         self.device_sh = device_sh
+        self.bundled = bundled
         self.lines: list[str] = []
         self.failures: list[str] = []
         self.current_group = "setup"
         self.crashes: list[str] = []
+        self._screen_size: tuple[int, int] | None = None
         self.out.mkdir(parents=True, exist_ok=True)
 
     # ---- process and adb helpers -------------------------------------------------------------
@@ -97,6 +99,37 @@ class InboxRunner:
             capture_output=True,
             timeout=45,
         )
+        if result.returncode != 0:
+            # Release-signed local-only builds are not debuggable, so run-as is unavailable.
+            # Never open the live app database as root: sqlite creates missing files root-owned
+            # and can leave journal files the app cannot use. Copy the database and its sidecars
+            # to a scratch directory and read the copy instead.
+            absolute = db_path if db_path.startswith("/") else f"/data/data/{PACKAGE}/{db_path}"
+            exists = self.adb_quiet("shell", f"test -f '{absolute}' && echo yes", timeout=20).strip()
+            if exists != "yes":
+                return ""
+            # Build the copy command explicitly to keep shell quoting simple.
+            command = (
+                "rm -rf /data/local/tmp/orion-db-query && "
+                "mkdir -p /data/local/tmp/orion-db-query && "
+                f"cp '{absolute}' /data/local/tmp/orion-db-query/db"
+            )
+            for suffix in ("-wal", "-shm", "-journal"):
+                command += (
+                    f"; if [ -f '{absolute}{suffix}' ]; then "
+                    f"cp '{absolute}{suffix}' '/data/local/tmp/orion-db-query/db{suffix}'; fi"
+                )
+            command += (
+                "; rc=0; sqlite3 /data/local/tmp/orion-db-query/db || rc=$?; "
+                "rm -rf /data/local/tmp/orion-db-query; exit $rc"
+            )
+            result = subprocess.run(
+                ["adb", "-s", SERIAL, "shell", command],
+                input=sql,
+                text=True,
+                capture_output=True,
+                timeout=45,
+            )
         if result.returncode != 0:
             raise CheckFailure(
                 f"sqlite3 {db_path} failed: {result.stderr.strip() or result.stdout.strip()}"
@@ -169,6 +202,19 @@ class InboxRunner:
         )
         (directory / "logs" / f"{name}-activity-exit-info.txt").write_text(
             self.activity_exit_info(), encoding="utf-8"
+        )
+        prefs_dir = f"/data/data/{PACKAGE}/shared_prefs"
+        (directory / "logs" / f"{name}-capture-prefs.txt").write_text(
+            self.adb_quiet("shell", f"ls -laZ '{prefs_dir}' 2>&1; cat '{prefs_dir}/relay-notification-capture.xml' 2>&1"),
+            encoding="utf-8",
+        )
+        (directory / "logs" / f"{name}-capture-listener.txt").write_text(
+            self.adb_quiet("shell", "settings get secure enabled_notification_listeners 2>&1")
+            + "\n"
+            + self.adb_quiet("shell", f"dumpsys activity services {PACKAGE} 2>&1 | grep -A3 RelayNotificationListenerService | head -40")
+            + "\n"
+            + self.adb_quiet("shell", "dumpsys notification --noredact 2>&1 | grep -aE 'notificationfixture|RelayNotificationListenerService' | head -30"),
+            encoding="utf-8",
         )
         if include_full_logcat:
             full_path = directory / "logs" / f"{name}-full.log"
@@ -375,15 +421,8 @@ class InboxRunner:
             "group_summary, COALESCE(repeat_key, ''), byte_count FROM capture_archive "
             "ORDER BY captured_at, rowid;\n"
         )
-        result = subprocess.run(
-            ["adb", "-s", SERIAL, "shell", f"run-as {PACKAGE} sqlite3 databases/relay-capture.db"],
-            input=sql,
-            text=True,
-            capture_output=True,
-            timeout=45,
-        )
         rows: list[dict[str, str]] = []
-        for line in result.stdout.splitlines():
+        for line in self.app_sql("databases/relay-capture.db", sql).splitlines():
             parts = line.split("|")
             if len(parts) != 8:
                 continue
@@ -433,17 +472,23 @@ class InboxRunner:
             args += ["--conversation", conversation]
         if sender is not None:
             args += ["--sender", sender]
-        self.device(*args)
-        deadline = time.time() + 20
         created: list[dict[str, str]] = []
-        while time.time() < deadline:
-            created = self.new_ids(before)
-            if created:
-                time.sleep(0.4)
+        for attempt in range(3):
+            # A listener service can still be rebinding just after launch; a missed post does not
+            # replay, so clear and post the same synthetic notification again when nothing arrives.
+            # Leave the app time to archive before querying: each root read copies the database and
+            # its sidecars to scratch, which is deliberately spaced out to keep the emulator calm.
+            self.device(*args)
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                time.sleep(1.5)
                 created = self.new_ids(before)
                 if created:
                     break
-            time.sleep(0.25)
+            if created:
+                break
+            self.device("clear-notifications", timeout=30)
+            time.sleep(1.5 + attempt * 1.0)
         if not created:
             raise CheckFailure(f"notification {ident} was not archived")
         if clear_after:
@@ -471,6 +516,20 @@ class InboxRunner:
                 f"-d 'exp+relay://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A{METRO_PORT}' "
                 f"'{PACKAGE}'",
                 timeout=30,
+            ).strip()
+        except Exception as error:  # noqa: BLE001 - include adb launch failure in evidence
+            self.last_launch = f"launch error: {error!r}"
+
+    def launch_direct(self) -> None:
+        """Start a bundled release-style APK without Metro or the development-client URL."""
+        self.wake_screen()
+        self.last_launch = ""
+        try:
+            self.last_launch = self.adb(
+                "shell",
+                "am start -W -n "
+                f"{PACKAGE}/com.redsteadz.relay.MainActivity",
+                timeout=45,
             ).strip()
         except Exception as error:  # noqa: BLE001 - include adb launch failure in evidence
             self.last_launch = f"launch error: {error!r}"
@@ -533,14 +592,27 @@ class InboxRunner:
             self.adb_quiet("shell", f"pm clear {PACKAGE}")
             self.shell(f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
             self.device("listener", "grant")
-            self.device("seed-capture", FIXTURE_PACKAGE)
-            time.sleep(0.5)
-        self.launch_dev_url()
+            if self.bundled:
+                # First boot creates the app's own shared_prefs directory and database, then
+                # onboarding completes. Seed capture prefs after that first boot and relaunch,
+                # matching a real device where settings are saved by the app after installation.
+                self.launch_direct()
+                self._finish_launch_to_inbox()
+                self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+                self.device("seed-capture", FIXTURE_PACKAGE)
+                time.sleep(0.5)
+            else:
+                self.device("seed-capture", FIXTURE_PACKAGE)
+                time.sleep(0.5)
+        self.launch_direct() if self.bundled else self.launch_dev_url()
         self._finish_launch_to_inbox()
+        if fresh:
+            # The listener service can rebind once more while the first screen settles.
+            time.sleep(2.5)
 
     def relaunch_inbox(self) -> None:
         self.adb_quiet("shell", f"am force-stop {PACKAGE}")
-        self.launch_dev_url()
+        self.launch_direct() if self.bundled else self.launch_dev_url()
         self._finish_launch_to_inbox()
 
     def wait_for_inbox_text(self, needle: str, timeout: float = 12) -> str | None:
@@ -1550,6 +1622,477 @@ class InboxRunner:
         fixture_apk = Path.home() / ".bloks/relay-emulator/apks/notification-fixture.apk"
         self.adb_quiet("install", "-r", str(fixture_apk))
 
+    # ---- message screen helpers ---------------------------------------------------------------
+    def screen_size(self) -> tuple[int, int]:
+        if self._screen_size is None:
+            output = self.adb_quiet("shell", "wm size")
+            match = re.search(r"(\d+)x(\d+)", output)
+            self._screen_size = (int(match.group(1)), int(match.group(2))) if match else (1080, 2400)
+        return self._screen_size
+
+    def find_visible(
+        self,
+        xml: str,
+        *,
+        text: str | None = None,
+        desc: str | None = None,
+        contains: str | None = None,
+    ) -> ET.Element | None:
+        width, height = self.screen_size()
+        for node in self.nodes(xml):
+            bounds = parse_bounds(node)
+            if bounds is None:
+                continue
+            # Keep targets above the bottom gesture/navigation inset; a control clipped exactly at
+            # the viewport edge is not fully visible yet and still needs scrolling into view.
+            if bounds[0] < 0 or bounds[1] < 0 or bounds[2] > width + 1 or bounds[3] > height - 64:
+                continue
+            if bounds[3] <= bounds[1]:
+                continue
+            if text is not None and node.attrib.get("text") != text:
+                continue
+            if desc is not None and node.attrib.get("content-desc") != desc:
+                continue
+            if contains is not None and contains not in (
+                node.attrib.get("text", "") + "\n" + node.attrib.get("content-desc", "")
+            ):
+                continue
+            return node
+        return None
+
+    def find_visible_label(self, xml: str, label: str) -> ET.Element | None:
+        node = self.find_visible(xml, desc=label)
+        if node is None:
+            node = self.find_visible(xml, text=label)
+        return node
+
+    def scroll_detail_to(
+        self,
+        *,
+        text: str | None = None,
+        desc: str | None = None,
+        contains: str | None = None,
+        label: str | None = None,
+        max_swipes: int = 80,
+    ) -> tuple[str, ET.Element | None]:
+        xml = self.dump_xml()
+        for _ in range(max_swipes + 1):
+            if label is not None:
+                node = self.find_visible_label(xml, label)
+            else:
+                node = self.find_visible(xml, text=text, desc=desc, contains=contains)
+            if node is not None:
+                return xml, node
+            self.shell("input swipe 540 1950 540 350 220")
+            time.sleep(0.55)
+            xml = self.dump_xml()
+        return xml, None
+
+    def scroll_button_fully_visible(self, desc: str, max_swipes: int = 40) -> tuple[str, ET.Element | None]:
+        width, height = self.screen_size()
+        xml = self.dump_xml()
+        for _ in range(max_swipes + 1):
+            node = self.find_node(xml, desc=desc)
+            bounds = parse_bounds(node) if node is not None else None
+            if (
+                node is not None
+                and bounds is not None
+                and bounds[0] >= 0
+                and bounds[1] >= 0
+                and bounds[2] <= width + 1
+                and bounds[3] <= height - 64
+            ):
+                return xml, node
+            self.shell("input swipe 540 1950 540 350 220")
+            time.sleep(0.55)
+            xml = self.dump_xml()
+        return xml, None
+
+    def open_message_detail(self, needle: str, timeout: float = 15) -> str:
+        xml = self.dump_xml()
+        row = self.find_node(xml, contains=needle)
+        if row is None:
+            self.relaunch_inbox()
+            for _ in range(20):
+                xml = self.dump_xml()
+                row = self.find_node(xml, contains=needle)
+                if row is not None:
+                    break
+                self.swipe("up")
+        if row is None:
+            raise CheckFailure(f"message row not found in inbox: {needle}")
+        self.tap_node(row)
+
+        def loaded(candidate: str):
+            # Long messages push the bottom controls out of the rendered tree until scrolled, so
+            # opening only requires the frame and the message body.
+            if "Go back" in candidate and "Message" in candidate and needle in candidate:
+                return candidate
+            return None
+
+        detail = self.wait_until(loaded, timeout, overlay=False)
+        if detail is None:
+            self.snapshot(f"detail-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure(f"message screen did not open for {needle!r}")
+        return detail
+
+    def foreground_contains(self, package: str, needle: str, timeout: float = 10) -> str | None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            activity = self.adb_quiet("shell", "dumpsys activity activities")
+            resumed = [
+                line.strip()
+                for line in activity.splitlines()
+                if "ResumedActivity" in line and package in line
+            ]
+            xml = self.dump_xml() if resumed else ""
+            if resumed and needle in xml:
+                return resumed[0]
+            if not resumed:
+                window = self.adb_quiet("shell", "dumpsys window")
+                focused = [
+                    line.strip()
+                    for line in window.splitlines()
+                    if ("mCurrentFocus" in line or "mFocusedApp" in line) and package in line
+                ]
+                if focused:
+                    xml = self.dump_xml()
+                    if needle in xml:
+                        return focused[0]
+            time.sleep(0.5)
+        return None
+
+    def message_text_node(self, xml: str, prefix: str) -> ET.Element | None:
+        for node in self.nodes(xml):
+            if node.attrib.get("class", "").endswith("TextView") and node.attrib.get("text", "").startswith(prefix):
+                return node
+        return None
+
+    def back_to_inbox(self) -> None:
+        xml = self.dump_xml()
+        if not self.tap_desc("Go back", xml):
+            self.shell("input keyevent 4")
+        if not self.wait_until(
+            lambda candidate: candidate if "Search the inbox" in candidate else None,
+            12,
+            overlay=False,
+        ):
+            self.snapshot(f"back-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("could not return to the inbox")
+
+    def group_message_screen(self) -> None:
+        """Message screen sweep in one fresh local-only session.
+
+        One pm clear avoids listener re-grant races between groups. Each check uses a synthetic
+        message body as its unique row key; the notification subject is not the row heading when a
+        sender is present, so matching on the subject alone would be wrong.
+        """
+        self.start_group("message-screen", local_pkt(2026, 12, 31, 10, 0))
+        fixture_apk = Path.home() / ".bloks/relay-emulator/apks/notification-fixture.apk"
+        warmup_body = "Synthetic warm-up notification."
+        # First simple capture confirms the re-granted listener is delivering before the test rows.
+        self.post(
+            ident=1200,
+            title="Warm-up",
+            text=warmup_body,
+        )
+        short_body = "Are we still on for 7? I booked the window table."
+        long_token = "A" * 500
+        long_body = (
+            "First paragraph starts the long screen message.\n\n"
+            + ("Second paragraph with emoji 😀 and words. " * 180)
+            + "\n\n"
+            + long_token
+            + " trailing end ✅"
+        )
+        remove_body = "Remove this synthetic message from Relay only."
+        missing_body = "This notification came from an app that is now gone."
+
+        self.post(
+            ident=1201,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Dinner tonight",
+            text=short_body,
+        )
+        long_created = self.post(
+            ident=1202,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Long update",
+            text=long_body,
+        )
+        remove_created = self.post(
+            ident=1203,
+            conversation="Grace Hopper",
+            sender="Grace Hopper",
+            title="Remove check",
+            text=remove_body,
+        )
+        archived = next(row for row in self.db_rows() if row["id"] == long_created[-1]["id"])
+        self.require(
+            int(archived["byte_count"]) > len(long_body.encode("utf-8")),
+            "message long stored whole",
+            f"archive byte_count {archived['byte_count']} exceeds body bytes {len(long_body.encode('utf-8'))}",
+        )
+        self.relaunch_inbox()
+
+        # 1. Basic message screen, installed app Open app, back navigation.
+        detail = self.open_message_detail(short_body)
+        for needle, name in (
+            ("Ada Lovelace", "heading"),
+            (short_body, "body"),
+            ("Why Relay did this", "why card"),
+            ("Remove from inbox", "remove action"),
+            (
+                "Removing takes this out of your Relay inbox only. The notification on your device is not touched, and nothing is deleted from the source.",
+                "remove note",
+            ),
+        ):
+            self.require(needle in detail, f"message screen {name}", f"message screen shows {name}")
+        self.require("Mark done" not in detail, "message screen no mark done", "Mark done is not shown")
+        self.require("Open app" in detail, "message open shown", "Open app is shown for installed fixture")
+        self.require(
+            "See what was disclosed" not in detail,
+            "message no disclosure absent",
+            "See what was disclosed is not shown without semantic filing",
+        )
+        self.snapshot("open-top")
+
+        xml, open_node = self.scroll_detail_to(label="Open app", max_swipes=30)
+        self.require(open_node is not None, "message open button", "Open app is visible and tappable")
+        self.tap_node(open_node)
+        resumed = self.foreground_contains(FIXTURE_PACKAGE, "Relay notification fixture", timeout=10)
+        self.require(
+            resumed is not None,
+            "message open launches app",
+            "Open app opens the fixture foreground activity with its launch screen",
+        )
+        self.snapshot("open-launched")
+        self.shell("input keyevent 4")
+        time.sleep(1.2)
+        returned = self.wait_until(
+            lambda x: x if short_body in x and "Remove from inbox" in x else None,
+            10,
+            overlay=False,
+        )
+        self.require(returned is not None, "message open returns", "Back returns to the message screen")
+        self.snapshot("open-returned")
+        self.back_to_inbox()
+
+        # 2. Very long message: full saved text, no clamp, scroll to the end.
+        detail = self.open_message_detail("First paragraph starts the long screen message.")
+        self.snapshot("long-top")
+        node = self.message_text_node(detail, "First paragraph starts the long screen message.")
+        self.require(node is not None, "message long node", "full body node is present")
+        body_text = node.attrib.get("text", "") if node is not None else ""
+        self.require(
+            body_text.startswith("First paragraph starts the long screen message.")
+            and body_text.endswith("trailing end ✅"),
+            "message long full text",
+            f"body node has {len(body_text)} chars and ends with trailing end ✅",
+        )
+        self.require("Show more" not in detail, "message long no clamp", "no Show more control")
+        bottom, remove_node = self.scroll_detail_to(label="Remove from inbox", max_swipes=100)
+        self.require(remove_node is not None, "message long reaches end", "scrolling reaches Remove from inbox")
+        body_bounds = None
+        for candidate in self.nodes(bottom):
+            if candidate.attrib.get("text", "").startswith("First paragraph starts the long screen message."):
+                body_bounds = parse_bounds(candidate)
+                break
+        _, height = self.screen_size()
+        self.require(
+            body_bounds is not None and body_bounds[3] <= height and body_bounds[3] > 0,
+            "message long end visible",
+            f"full body bottom is on screen at {body_bounds[3] if body_bounds else '?'}px of {height}px",
+        )
+        self.require("trailing end ✅" in bottom, "message long end marker", "end marker present after scrolling")
+        self.snapshot("long-bottom")
+        self.back_to_inbox()
+
+        # 3. Large font (200%): content readable, controls stay on-screen and tappable.
+        self.shell("settings put system font_scale 2.0")
+        time.sleep(1.0)
+        self.relaunch_inbox()
+        try:
+            detail = self.open_message_detail(warmup_body)
+            self.snapshot("font200-top")
+            width, _ = self.screen_size()
+            clipped = []
+            for candidate in self.nodes(detail):
+                bounds = parse_bounds(candidate)
+                if bounds is None:
+                    continue
+                label = candidate.attrib.get("text", "") or candidate.attrib.get("content-desc", "")
+                if label and (bounds[0] < 0 or bounds[2] > width + 1):
+                    clipped.append(f"{label[:40]!r} {bounds}")
+            self.require(
+                not clipped,
+                "message font200 no overflow",
+                f"no labelled node exceeds the {width}px width" if not clipped else f"overflow: {clipped[:3]}",
+            )
+            self.require(
+                warmup_body in detail and "Remove from inbox" in detail and "Why Relay did this" in detail,
+                "message font200 content",
+                "body, Why card and Remove action present at 200% font",
+            )
+            xml, open_node = self.scroll_detail_to(label="Open app", max_swipes=40)
+            self.require(open_node is not None, "message font200 open visible", "Open app visible at 200%")
+            open_bounds = parse_bounds(open_node) if open_node is not None else None
+            self.require(
+                open_bounds is not None and open_bounds[3] - open_bounds[1] >= 90 and open_bounds[2] <= width + 1,
+                "message font200 open target",
+                f"Open app bounds {open_bounds}",
+            )
+            if open_node is not None:
+                self.tap_node(open_node)
+                resumed = self.foreground_contains(FIXTURE_PACKAGE, "Relay notification fixture", timeout=10)
+                self.require(resumed is not None, "message font200 open launches", "Open app opens at 200%")
+                self.shell("input keyevent 4")
+                time.sleep(1.2)
+                self.wait_until(
+                    lambda x: x if warmup_body in x and "Remove from inbox" in x else None,
+                    10,
+                    overlay=False,
+                )
+            xml, remove_node = self.scroll_button_fully_visible("Remove from inbox", max_swipes=40)
+            self.require(remove_node is not None, "message font200 remove visible", "Remove button fully visible at 200%")
+            remove_bounds = parse_bounds(remove_node) if remove_node is not None else None
+            _, screen_height = self.screen_size()
+            self.require(
+                remove_bounds is not None
+                and remove_bounds[3] - remove_bounds[1] >= 90
+                and remove_bounds[3] <= screen_height - 64
+                and remove_bounds[2] <= width + 1,
+                "message font200 remove target",
+                f"Remove from inbox bounds {remove_bounds} inside the safe area",
+            )
+            self.snapshot("font200-bottom")
+            if remove_node is not None:
+                self.tap_node(remove_node)
+                removed_font = self.wait_until(
+                    lambda x: x if "Search the inbox" in x and warmup_body not in x else None,
+                    12,
+                    overlay=False,
+                )
+                self.require(
+                    removed_font is not None,
+                    "message font200 remove works",
+                    "Remove from inbox works at 200% font and returns to the inbox without the row",
+                )
+                self.snapshot("font200-removed")
+        finally:
+            self.shell("settings put system font_scale 1.0")
+            time.sleep(1.0)
+            self.relaunch_inbox()
+
+        # 4. Remove: hides from inbox, persists across relaunch, archive row stays.
+        archive_before = self.db_rows()
+        hidden_before = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT archive_id FROM hidden_archive_items ORDER BY hidden_at;\n",
+        ).splitlines()
+        detail = self.open_message_detail(remove_body)
+        self.require(
+            "Removing takes this out of your Relay inbox only. The notification on your device is not touched, and nothing is deleted from the source."
+            in detail,
+            "message remove note",
+            "remove note is shown",
+        )
+        xml, remove_node = self.scroll_detail_to(label="Remove from inbox", max_swipes=30)
+        self.require(remove_node is not None, "message remove button", "Remove from inbox is visible")
+        self.snapshot("remove-before")
+        self.tap_node(remove_node)
+        returned = self.wait_until(
+            lambda x: x if "Search the inbox" in x and remove_body not in x else None,
+            12,
+            overlay=False,
+        )
+        self.require(returned is not None, "message remove returns", "removing returns to inbox without the row")
+        self.require(
+            not any(remove_body in desc for desc in self.row_descs(returned or "")),
+            "message remove row gone",
+            "removed row is absent from the inbox list",
+        )
+        self.snapshot("remove-after")
+        self.relaunch_inbox()
+        after_restart = self.dump_xml()
+        self.require(
+            not any(remove_body in desc for desc in self.row_descs(after_restart)),
+            "message remove persists",
+            "removed row stays gone after relaunch",
+        )
+        archive_after = self.db_rows()
+        self.require(
+            len(archive_after) == len(archive_before)
+            and any(row["id"] == remove_created[-1]["id"] for row in archive_after),
+            "message remove archive intact",
+            f"archive still has {len(archive_after)} rows including the removed capture",
+        )
+        hidden_after = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT archive_id FROM hidden_archive_items ORDER BY hidden_at;\n",
+        ).splitlines()
+        new_hidden = [row for row in hidden_after if row not in hidden_before]
+        self.require(
+            new_hidden == [remove_created[-1]["id"]],
+            "message remove hidden row",
+            f"hidden_archive_items gained exactly the removed archive id ({len(new_hidden)} row)",
+        )
+
+        # 5. Dark mode rendering (short message; include bottom/remove control).
+        self.shell("cmd uimode night yes")
+        time.sleep(1.0)
+        self.relaunch_inbox()
+        try:
+            detail = self.open_message_detail(short_body)
+            self.require(
+                short_body in detail and "Remove from inbox" in detail,
+                "message dark content",
+                "message screen renders in dark mode with body and remove action",
+            )
+            self.snapshot("dark-top")
+            xml, remove_node = self.scroll_detail_to(label="Remove from inbox", max_swipes=30)
+            self.require(remove_node is not None, "message dark remove visible", "Remove visible in dark mode")
+            self.snapshot("dark-bottom")
+            self.back_to_inbox()
+        finally:
+            self.shell("cmd uimode night no")
+            time.sleep(1.0)
+
+        # 6. Missing source app: capture while installed, uninstall, then confirm button hidden.
+        self.post(
+            ident=1204,
+            conversation="Ada Lovelace",
+            sender="Ada Lovelace",
+            title="Missing app note",
+            text=missing_body,
+        )
+        self.adb("uninstall", FIXTURE_PACKAGE)
+        try:
+            self.relaunch_inbox()
+            self.open_message_detail(missing_body)
+            time.sleep(2.0)
+            detail = self.dump_xml()
+            self.require(
+                missing_body in detail and "Remove from inbox" in detail,
+                "message missing renders",
+                "saved message still renders after the source app was uninstalled",
+            )
+            self.require(
+                "Open app" not in detail,
+                "message missing hides Open app",
+                "Open app is hidden when the source app is not installed",
+            )
+            self.require(
+                "This capture is not in your inbox" not in detail and "Couldn't open this message" not in detail,
+                "message missing no error",
+                "message screen shows the saved message instead of an error",
+            )
+            self.snapshot("missing-app")
+        finally:
+            self.adb_quiet("install", "-r", str(fixture_apk))
+
     # ---- inbox interactions ------------------------------------------------------------------
     def search(self, query: str) -> None:
         self.clear_search()
@@ -1622,6 +2165,7 @@ class InboxRunner:
             "page": self.group_page,
             "mixedtags": self.group_mixed_tags,
             "unknown": self.group_unknown,
+            "message-screen": self.group_message_screen,
         }
         for name in groups:
             self.run_group(name, mapping[name])
@@ -1651,13 +2195,18 @@ def main() -> int:
         default="titles,longtext,repeats,mixedtags,midnight,page,unknown",
         help="comma-separated groups to run",
     )
+    parser.add_argument(
+        "--bundled",
+        action="store_true",
+        help="launch the installed APK directly instead of through a development-client Metro URL",
+    )
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     checks = out / "checks.log"
     if checks.exists():
         checks.unlink()
-    runner = InboxRunner(out, Path(args.device_sh))
+    runner = InboxRunner(out, Path(args.device_sh), bundled=args.bundled)
     groups = [part.strip() for part in args.groups.split(",") if part.strip()]
     return runner.run(groups)
 

@@ -150,7 +150,6 @@ case "$command" in
     if ! adbd shell pm path "$RELAY_APP_PACKAGE" >/dev/null 2>&1; then
       emulator_die "$RELAY_APP_PACKAGE is not installed"
     fi
-    adbd shell am force-stop "$RELAY_APP_PACKAGE" >/dev/null 2>&1 || true
     xml_file="$(mktemp "${TMPDIR:-/tmp}/relay-capture-prefs.XXXXXX")"
     trap 'rm -f "$xml_file"' EXIT
     {
@@ -165,18 +164,32 @@ case "$command" in
       printf '%s\n' '    <boolean name="paused" value="false" />'
       printf '%s\n' '</map>'
     } > "$xml_file"
+    # Write the preferences before stopping the package. Stopping a package whose notification
+    # listener is enabled makes Android restart that listener almost immediately; if that happened
+    # before the file was in place, the new process would cache an empty configuration and miss
+    # every capture until something force-stopped it again.
     prefs_given=0
     if adbd shell "run-as $RELAY_APP_PACKAGE sh -c 'mkdir -p shared_prefs && cat > shared_prefs/relay-notification-capture.xml'" < "$xml_file"; then
       prefs_given=1
     else
       adbd push "$xml_file" /data/local/tmp/relay-notification-capture.xml >/dev/null
       uid="$(adbd shell stat -c %u "/data/data/$RELAY_APP_PACKAGE" | tr -d '\r\n')"
-      if [[ -n "$uid" ]] && adbd shell "mkdir -p /data/data/$RELAY_APP_PACKAGE/shared_prefs && cp /data/local/tmp/relay-notification-capture.xml /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml && chown $uid:$uid /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml && chmod 660 /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml && restorecon /data/data/$RELAY_APP_PACKAGE/shared_prefs/relay-notification-capture.xml"; then
+      ctx="$(adbd shell "stat -c '%C' '/data/data/$RELAY_APP_PACKAGE' 2>/dev/null" | tr -d '\r\n' || true)"
+      prefs_dir="/data/data/$RELAY_APP_PACKAGE/shared_prefs"
+      prefs_file="$prefs_dir/relay-notification-capture.xml"
+      if [[ -n "$uid" ]] && adbd shell "mkdir -p '$prefs_dir' && cp /data/local/tmp/relay-notification-capture.xml '$prefs_file' && chown $uid:$uid '$prefs_dir' '$prefs_file' && chmod 771 '$prefs_dir' && chmod 660 '$prefs_file'"; then
+        if [[ -n "$ctx" && "$ctx" != *"?"* && "$ctx" != *"not found"* ]]; then
+          adbd shell "chcon '$ctx' '$prefs_dir' '$prefs_file' 2>/dev/null || restorecon '$prefs_dir' '$prefs_file'" >/dev/null 2>&1 || true
+        else
+          adbd shell "restorecon '$prefs_dir' '$prefs_file'" >/dev/null 2>&1 || true
+        fi
         prefs_given=1
       fi
       adbd shell rm -f /data/local/tmp/relay-notification-capture.xml >/dev/null 2>&1 || true
     fi
     [[ "$prefs_given" == "1" ]] || emulator_die "could not write capture preferences"
+    adbd shell am force-stop "$RELAY_APP_PACKAGE" >/dev/null 2>&1 || true
+    sleep 0.3
     echo "seeded synthetic capture tenant for: ${packages[*]}"
     ;;
 

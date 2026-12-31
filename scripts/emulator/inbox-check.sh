@@ -16,9 +16,11 @@ usage() {
   cat <<'EOF'
 Usage: scripts/emulator/inbox-check.sh --apk PATH [options]
 
-  --apk PATH        Development Relay APK built from the checkout Metro serves
+  --apk PATH        Development Relay APK built from the checkout Metro serves, or a bundled APK
   --out DIR         Evidence directory (default: $RELAY_EMULATOR_RUNS_DIR/<timestamp>-inbox)
-  --groups LIST     Comma-separated groups: titles,longtext,repeats,mixedtags,midnight,page,unknown
+  --groups LIST     Comma-separated groups: titles,longtext,repeats,mixedtags,midnight,page,unknown,
+                    message-screen
+  --bundled         APK has its JS bundled and is not debuggable; skip Metro and launch directly
   --stop            Stop the emulator and Metro when finished
   -h, --help
 EOF
@@ -27,12 +29,14 @@ EOF
 apk=""
 out_dir=""
 groups="titles,longtext,repeats,mixedtags,midnight,page,unknown"
+bundled=0
 stop_after=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --apk) apk="$2"; shift 2 ;;
     --out) out_dir="$2"; shift 2 ;;
     --groups) groups="$2"; shift 2 ;;
+    --bundled) bundled=1; shift ;;
     --stop) stop_after=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) emulator_die "unknown option: $1" ;;
@@ -101,7 +105,9 @@ ensure_metro() {
   emulator_die "Metro did not become ready within 90s"
 }
 
-ensure_metro
+if [[ "$bundled" != "1" ]]; then
+  ensure_metro
+fi
 ensure_fixture_installed
 adbd install -r "$(fixture_apk_path)" >/dev/null
 echo "[inbox] installing $apk" >&2
@@ -110,8 +116,9 @@ adbd install "$apk" >/dev/null
 adbd shell "pm grant $RELAY_APP_PACKAGE android.permission.POST_NOTIFICATIONS" >/dev/null 2>&1 || true
 
 status=0
-python3 "$here/inbox-check.py" \
-  --out "$out_dir" \
-  --device-sh "$here/device.sh" \
-  --groups "$groups" || status=$?
+python_args=(--out "$out_dir" --device-sh "$here/device.sh" --groups "$groups")
+if [[ "$bundled" == "1" ]]; then
+  python_args+=(--bundled)
+fi
+python3 "$here/inbox-check.py" "${python_args[@]}" || status=$?
 exit "$status"

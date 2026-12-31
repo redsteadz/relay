@@ -322,8 +322,9 @@ on the same day: `Linus` at 14:00 and `Grace Hopper` at 14:01, so Grace's copy i
 
 ## Running On The Emulator
 
-`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown] [--out DIR] [--stop]`
-starts the emulator and Metro when needed, installs the development APK and the notification fixture,
+`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown,message-screen] [--bundled] [--out DIR] [--stop]`
+starts the emulator and Metro when needed (pass `--bundled` for a release-style APK with its JS
+bundled and no Metro or development-client URL), installs the APK and the notification fixture,
 clears Relay between groups, and drives `scripts/emulator/inbox-check.py` with the device clock and
 timezone set to `Asia/Karachi` (PKT). Evidence is written to `DIR` (`checks.log`, `RESULT`, and
 screenshots, UI trees, filtered and full logcat, crash buffer and `dumpsys activity exit-info` on
@@ -347,11 +348,21 @@ snapshot UI). All shows one `12 copies` row with Needs you and no Quiet tag, the
 exactly one copy Quiet, Quiet lists only that single copy without a `12 copies` count, and Needs
 you lists the full 12-copy group.
 
+The `message-screen` group covers the Lagoon archive message screen from one fresh session: the
+saved body and heading, Why card, remove note, absent Mark done and disclosure controls, the full
+7,946-character body with its trailing end marker after scrolling, Open app launching an installed
+fixture and returning, 200% font with controls fully inside the safe area and Remove working,
+removal from the list across relaunch with the archive row kept and `hidden_archive_items` gaining
+the archive id, dark mode, and Open app hidden after the source app is uninstalled. Proposed
+actions are not reachable in the local-only APK because they need a signed-in Supabase session (the
+local-only build has no client or session); their rendering is covered by the JS tests and the web
+demo, not by this emulator run.
+
 Not exercised on the emulator by this script: custom date ranges (the UI exposes Today, This week
 and This month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows
 that have no whole capture to post, the stored `sender = "You"` legacy-row repair (new captures
-never store `You`, so the read repair stays covered by the Kotlin/JS tests), and the redesigned
-detail screen, which waits on the colour pick. For TC-08 the `longtext` group checks the stored
+never store `You`, so the read repair stays covered by the Kotlin/JS tests), and proposed actions
+on Android for the reason above. For TC-08 the `longtext` group checks the stored
 byte count, expanded height and that the final emoji after the 10,000-character body and the final
 marker after the 40,000-character body are present in the expanded row; the 300-newline body's
 final `end` is checked too. On `b2deba0` the two end-of-text checks failed because the displayed
