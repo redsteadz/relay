@@ -875,6 +875,13 @@ const RelayDeviceIngress = {
     await NativeRelayDeviceIngress.clearCaptureQueue(tenantId, generation);
     if (preparedCaptureGeneration === generation) preparedCaptureGeneration = undefined;
   },
+  async clearAllCaptureData(): Promise<string[]> {
+    if (demoModeEnabled()) return demoDeviceIngress.clearAllCaptureData();
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return [];
+    const tenants = await NativeRelayDeviceIngress.clearAllCaptureData();
+    preparedCaptureGeneration = undefined;
+    return tenants;
+  },
 };
 
 export default RelayDeviceIngress;

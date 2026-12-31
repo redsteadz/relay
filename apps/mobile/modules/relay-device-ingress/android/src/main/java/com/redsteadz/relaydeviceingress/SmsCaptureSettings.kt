@@ -108,6 +108,12 @@ internal class SmsCaptureSettings(context: Context) {
     if (preferences.getString("tenant_id", null) == tenantId) preferences.edit().clear().commit()
   }
 
+  /** Forgets SMS capture preferences and the synthetic source identity Relay generated. */
+  fun clearAll() {
+    preferences.edit().clear().commit()
+    identityPreferences.edit().clear().commit()
+  }
+
   private fun sourceAccountId(): String {
     val stored = identityPreferences.getString("source_account_id", null)
     if (stored != null) return stored

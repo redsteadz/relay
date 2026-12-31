@@ -268,6 +268,8 @@ type RelayDeviceIngressNativeModule = {
     generation: number,
   ): Promise<void>;
   clearCaptureQueue(tenantId: string, generation: number): Promise<void>;
+  /** Removes every capture row and key across all profiles; returns the profiles cleared. */
+  clearAllCaptureData(): Promise<string[]>;
   getRetainedCaptureContent(
     tenantId: string,
     envelopeIds: string[],

@@ -170,3 +170,42 @@ export async function clearLocalStoreForTenant(tenantId: string): Promise<void> 
   const database = await openLocalStore();
   await clearLocalStoreTenant(database, tenantId);
 }
+
+/**
+ * Removes every profile from this store and returns the profile ids it held.
+ *
+ * Delete all data must clear every profile the Inbox shows, not only the one signed in now, so this
+ * empties every table in one transaction instead of filtering by tenant. The ids are returned so
+ * callers can clear per-profile secrets stored outside SQLite too.
+ */
+export async function clearAllLocalStoreTenants(database: LocalStore): Promise<string[]> {
+  try {
+    const tenantIds = new Set<string>();
+    for (const table of LOCAL_STORE_TABLES) {
+      const rows = await database.getAllAsync<{ tenant_id: string | null }>(
+        `SELECT DISTINCT tenant_id FROM ${table}`,
+        [],
+      );
+      for (const row of rows) {
+        if (typeof row.tenant_id === "string" && row.tenant_id.length > 0) {
+          tenantIds.add(row.tenant_id);
+        }
+      }
+    }
+    await database.withExclusiveTransactionAsync(async (transaction) => {
+      for (const table of LOCAL_STORE_TABLES) {
+        await transaction.runAsync(`DELETE FROM ${table}`, []);
+      }
+    });
+    return [...tenantIds].sort();
+  } catch (error: unknown) {
+    throw localStoreError(error, "clearAllLocalStoreTenants", "LOCAL_STORE_CLEAR_ALL_FAILED");
+  }
+}
+
+/** Opens the store and clears every profile. Returns [] on platforms without a local store. */
+export async function clearAllLocalStore(): Promise<string[]> {
+  if (!localStoreSupported()) return [];
+  const database = await openLocalStore();
+  return clearAllLocalStoreTenants(database);
+}

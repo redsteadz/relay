@@ -205,7 +205,8 @@ export function SettingsStorageCard({ cleanupTenantId, tenantId }: SettingsStora
         >
           <Icon color={bento.mintInk} size={scale(sizes.icon.sm)} source="check-circle-outline" />
           <AppText style={{ color: bento.mintInk, flex: 1 }} variant="caption">
-            Deleted everything Relay saved on this phone.
+            Deleted everything Relay saved on this phone. Chosen apps were cleared, so Relay stopped
+            saving.
           </AppText>
         </View>
       ) : null}
@@ -285,8 +286,9 @@ export function SettingsStorageCard({ cleanupTenantId, tenantId }: SettingsStora
         visible={confirming}
       >
         <AppText style={{ color: bento.ink }} variant="body">
-          This removes every message, category, rule and saved setting Relay holds on this phone. It
-          cannot be undone.
+          This removes every message, category, rule and saved setting Relay holds on this phone,
+          across every profile. It also clears the apps you chose to save from, so Relay stops
+          saving new messages. It cannot be undone.
         </AppText>
         <TextInput
           accessibilityLabel={`Type ${DELETE_ALL_PHRASE} to confirm`}

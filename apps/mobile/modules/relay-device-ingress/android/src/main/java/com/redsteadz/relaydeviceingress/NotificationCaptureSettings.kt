@@ -58,4 +58,9 @@ internal class NotificationCaptureSettings(context: Context) {
       check(preferences.edit().clear().commit()) { "capture_settings_clear_failed" }
     }
   }
+
+  /** Forgets capture preferences regardless of which profile wrote them last. */
+  fun clearAll() {
+    check(preferences.edit().clear().commit()) { "capture_settings_clear_failed" }
+  }
 }
