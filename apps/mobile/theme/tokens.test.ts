@@ -72,6 +72,8 @@ describe.each(["light", "dark"] as const)("%s theme contrast", (scheme) => {
     expect(contrastRatio(bento.muted, bento.surfaceSoft)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(bento.blueInk, bento.blue)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(bento.blue, bento.canvas)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.blue, bento.surface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(bento.blue, bento.surfaceSoft)).toBeGreaterThanOrEqual(4.5);
     for (const [fill, ink] of [
       [bento.butter, bento.butterInk],
       [bento.coral, bento.coralInk],
