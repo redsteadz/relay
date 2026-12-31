@@ -80,13 +80,37 @@ internal object RepeatKey {
     return packageName
   }
 
-  private fun fullText(content: JSONObject, envelope: JSONObject): String {
-    for (field in arrayOf("body", "expandedText", "shortText")) {
-      val value = content.optString(field)
-      if (value.isNotEmpty()) return value
-    }
-    return envelope.optString("body")
+  /** The newest message text Android kept in the structured conversation, when present. */
+  private fun newestMessageText(content: JSONObject): String? {
+    val messages = content.optJSONArray("messages") ?: return null
+    if (messages.length() == 0) return null
+    val newest = messages.optJSONObject(messages.length() - 1) ?: return null
+    return newest.optString("text").takeIf { it.isNotEmpty() }
   }
+
+  /**
+   * The stored body, extended to the newest chat message when Android capped the short text.
+   *
+   * Android stops EXTRA_TEXT at 1,024 UTF-16 units, so a long chat body is a strict prefix of the
+   * full newest message in `messages`. Use the full message then, in both the read and the key so
+   * two long chats sharing the same opening do not group as identical.
+   */
+  fun bodyText(content: JSONObject, fallback: String): String {
+    val body =
+      sequenceOf("body", "expandedText", "shortText")
+        .map { content.optString(it) }
+        .firstOrNull { it.isNotEmpty() }
+        ?: fallback
+    val newest = newestMessageText(content) ?: return body
+    return if (body.isNotEmpty() && newest.length > body.length && newest.startsWith(body)) {
+      newest
+    } else {
+      body
+    }
+  }
+
+  private fun fullText(content: JSONObject, envelope: JSONObject): String =
+    bodyText(content, envelope.optString("body"))
 
   @Synchronized
   private fun hmacKey(): SecretKey {

@@ -1680,6 +1680,36 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
+  it("surfaces a repeat search read failure instead of returning no matches", async () => {
+    const base = new Date(2026, 11, 31, 14, 0, 0).getTime();
+    const grace = item("from-grace", base + 60_000, {
+      repeatKey: "key-group-authors",
+      conversationTitle: "Weekend Trip",
+      sender: "Grace Hopper",
+      subject: "Weekend Trip",
+      body: "On my way",
+    });
+    const linus = item("from-linus", base, {
+      repeatKey: "key-group-authors",
+      conversationTitle: "Weekend Trip",
+      sender: "Linus",
+      subject: "Weekend Trip",
+      body: "On my way",
+    });
+    native.rows = [grace, linus];
+    const { close } = localStore();
+    try {
+      native.getArchiveItems
+        .mockResolvedValueOnce([grace])
+        .mockRejectedValueOnce(new Error("read failed"));
+      await expect(
+        listArchiveInbox({ filter: { query: "Linus" }, limit: 10 }),
+      ).rejects.toMatchObject({ code: "ARCHIVE_REPEAT_SEARCH_FAILED" });
+    } finally {
+      close();
+    }
+  });
+
   it("keeps unkeyed and incomplete rows single and never merges them away", async () => {
     const base = new Date(2026, 11, 31, 10, 0, 0).getTime();
     native.rows = [

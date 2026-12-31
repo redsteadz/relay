@@ -1011,10 +1011,13 @@ function createGroupReader(
       try {
         await ensureRawFor(evalValue.matching);
       } catch (error: unknown) {
-        logMobileError("database.archive_repeat_search_failed", error, {
+        throw new AppError("Archive repeat search failed", {
+          category: "database",
+          cause: error,
           code: "ARCHIVE_REPEAT_SEARCH_FAILED",
           integration: "relay-device-ingress",
           operation: "getArchiveItems",
+          retryable: false,
         });
       }
       const query = filter.query;

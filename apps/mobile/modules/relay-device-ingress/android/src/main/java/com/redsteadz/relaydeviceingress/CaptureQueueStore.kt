@@ -1075,7 +1075,8 @@ internal class CaptureQueueStore(context: Context) :
             if (subject.isEmpty()) row.remove("subject") else row["subject"] = subject
           }
         }
-        content.optString("body").takeIf { it.isNotBlank() }?.let { row["body"] = it }
+        val resolvedBody = RepeatKey.bodyText(content, row["body"] as? String ?: "")
+        if (resolvedBody.isNotEmpty()) row["body"] = resolvedBody
       } catch (error: Exception) {
         if (isTooLargeError(error)) {
           row["status"] = ARCHIVE_TOO_LARGE

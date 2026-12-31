@@ -1,6 +1,7 @@
 package com.redsteadz.relaydeviceingress
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,6 +172,61 @@ class RepeatGroupingTest {
       FakeHmacKeyGate.delayMs = 0
       pool.shutdownNow()
     }
+  }
+
+  private fun archiveLongChat(id: String, capturedAt: Long, messageText: String) {
+    val prefix = "x".repeat(1_024)
+    val envelope = JSONObject()
+      .put("id", id)
+      .put("occurredAt", "2026-12-28T10:00:00Z")
+      .put(
+        "source",
+        JSONObject()
+          .put("kind", "notification")
+          .put("externalId", id)
+          .put("applicationId", "com.example.chatapp")
+      )
+      .put("sender", "Linus")
+      .put("subject", "Weekend Trip")
+      .put("body", prefix)
+    val content = JSONObject()
+      .put("subject", "Weekend Trip")
+      .put("conversationTitle", "Weekend Trip")
+      .put("sender", "Linus")
+      .put("body", prefix)
+      .put("shortText", prefix)
+      .put("applicationId", "com.example.chatapp")
+      .put("sourceKind", "notification")
+      .put(
+        "messages",
+        JSONArray()
+          .put(JSONObject().put("sender", "Grace Hopper").put("text", prefix + "older message"))
+          .put(JSONObject().put("sender", "Linus").put("text", messageText))
+      )
+    store.archiveCapture(
+      tenant,
+      id,
+      "notification",
+      capturedAt,
+      envelope.toString(),
+      content.toString()
+    )
+  }
+
+  @Test
+  fun `long chat body uses the full newest message in the read and the repeat key`() {
+    val prefix = "x".repeat(1_024)
+    val first = prefix + "A".repeat(4_096)
+    val second = prefix + "B".repeat(4_096)
+    archiveLongChat("long-a", day, first)
+    archiveLongChat("long-a-copy", day + 1, first)
+    archiveLongChat("long-b", day + 2, second)
+
+    val read = store.archiveItem(tenant, "long-a")
+    assertEquals(first, read?.get("body"))
+    assertEquals(first, store.archiveItem(tenant, "long-a-copy")?.get("body"))
+    assertEquals(repeatKey("long-a"), repeatKey("long-a-copy"))
+    assertFalse(repeatKey("long-a") == repeatKey("long-b"))
   }
 
   @Test
