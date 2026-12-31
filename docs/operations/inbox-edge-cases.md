@@ -301,3 +301,21 @@ title and no sender.
 - The row's screen reader label names the app, headline, time and tags once each.
 - Opening the detail screen shows the headline once as the title; no repeated body line is
   synthesised from it.
+
+### TC-18 Searching either author finds the grouped row with matching count and copies
+
+**Fixture:** Two ChatApp notifications in conversation `Weekend Trip`, both with body `On my way`
+on the same day: `Linus` at 14:00 and `Grace Hopper` at 14:01, so Grace's copy is newer.
+
+**Expected:**
+
+- Searching `Linus` returns the `Weekend Trip` row with count `×2`, naming both authors
+  (`Linus` and `Grace Hopper`), not an empty list.
+- Searching `Grace` returns the same row and `×2`.
+- Tapping `×2` in either search state lists both copies, `Grace Hopper` first and `Linus` second;
+  the list length always matches the displayed count of 2.
+- An unrelated search such as `Parcel` returns no rows and clearing search restores the same
+  `×2` row.
+- Combining the `Linus` search with app filter ChatApp, date filter `Today`, or `Needs you` when
+  any copy needs you keeps the count and the copy list equal; the row never shows a count that
+  differs from the copies shown after tapping it.
