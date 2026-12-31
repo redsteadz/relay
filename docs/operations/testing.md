@@ -121,6 +121,12 @@ issue numbers to be attached.
      do not synchronize on the capture lock.
    - `ApplicationIconsTest.kt`: a package's real icon comes back as a PNG data URI and an uninstalled
      package is omitted for the letter fallback; the default SMS package is read from the phone.
+   - `SourceAppLauncherTest.kt`: a notification's installed app resolves and opens its launcher;
+     a missing package, an installed package with no launch screen, a missing default SMS app and
+     unsupported source kinds return clear unavailable reasons without starting anything; texts open
+     the default SMS app; a missing activity returns `launch-failed` while a `SecurityException`
+     propagates to the JavaScript wrapper; the wrapper logs unexpected native failures and returns
+     `launch-failed`.
    - `DeviceStorageTest.kt`: the low-space threshold warns below 500 MB and a wrapped full-storage
      migration failure is recognised.
    - Emulator runs 2026-12-28 (current app before fixes,

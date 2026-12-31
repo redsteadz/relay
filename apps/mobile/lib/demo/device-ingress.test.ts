@@ -176,3 +176,41 @@ describe("demo capture queue", () => {
     expect(await demoDeviceIngress.getReadyCaptures(TENANT, NOW)).toHaveLength(0);
   });
 });
+
+describe("demo source app launch", () => {
+  it("resolves and opens the notification package that sent a message", async () => {
+    const target = { sourceKind: "notification", applicationId: "com.example.bank" };
+    expect(await demoDeviceIngress.resolveSourceApp(target)).toEqual({
+      status: "available",
+      packageName: "com.example.bank",
+    });
+    expect(await demoDeviceIngress.openSourceApp(target)).toEqual({
+      status: "opened",
+      packageName: "com.example.bank",
+    });
+  });
+
+  it("resolves and opens the default SMS app for texts", async () => {
+    const target = { sourceKind: "sms", applicationId: null };
+    expect(await demoDeviceIngress.resolveSourceApp(target)).toEqual({
+      status: "available",
+      packageName: "com.google.android.apps.messaging",
+    });
+    expect(await demoDeviceIngress.openSourceApp(target)).toEqual({
+      status: "opened",
+      packageName: "com.google.android.apps.messaging",
+    });
+  });
+
+  it("reports missing packages and unsupported sources", async () => {
+    expect(
+      await demoDeviceIngress.resolveSourceApp({ sourceKind: "notification", applicationId: " " }),
+    ).toEqual({ status: "unavailable", reason: "missing-app" });
+    expect(
+      await demoDeviceIngress.openSourceApp({
+        sourceKind: "gmail",
+        applicationId: "com.example.bank",
+      }),
+    ).toEqual({ status: "unavailable", reason: "unsupported-source" });
+  });
+});

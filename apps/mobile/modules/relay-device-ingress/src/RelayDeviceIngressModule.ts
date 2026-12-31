@@ -46,6 +46,30 @@ export type SmsSenderChoice = {
   sender: string;
 };
 
+/** Why the app that sent a message cannot be opened. UI hides or explains instead of failing. */
+export type SourceAppUnavailableReason =
+  | "unsupported-source"
+  | "missing-app"
+  | "no-launch-screen"
+  | "launch-failed"
+  | "unsupported-platform";
+
+/** Which app would open for a message, or why none can. */
+export type SourceAppResolution =
+  | { status: "available"; packageName: string }
+  | { status: "unavailable"; reason: SourceAppUnavailableReason };
+
+/** Result of trying to open the app that sent a message. */
+export type SourceAppOpenResult =
+  | { status: "opened"; packageName: string }
+  | { status: "unavailable"; reason: SourceAppUnavailableReason };
+
+/** What a message records about its source app. */
+export type SourceAppTarget = {
+  sourceKind: string;
+  applicationId?: string | null;
+};
+
 /** One content-free verdict from the device's own silencing ledger. */
 export type NativeSilenceOutcome = {
   applicationId: string;
@@ -318,6 +342,8 @@ type RelayDeviceIngressNativeModule = {
   getStorageStatus(): Promise<DeviceStorageStatus>;
   getApplicationIcons(packageNames: string[]): Promise<Record<string, string>>;
   getDefaultSmsPackageName(): Promise<string | null>;
+  resolveSourceApp(sourceKind: string, applicationId: string | null): Promise<SourceAppResolution>;
+  openSourceApp(sourceKind: string, applicationId: string | null): Promise<SourceAppOpenResult>;
   openApplicationNotificationSettings(packageName: string): Promise<void>;
   configureNotificationSilence(
     tenantId: string,

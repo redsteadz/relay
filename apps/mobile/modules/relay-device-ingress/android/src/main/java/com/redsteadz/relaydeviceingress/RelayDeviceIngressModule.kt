@@ -642,6 +642,24 @@ class RelayDeviceIngressModule : Module() {
       ApplicationIcons.defaultSmsPackage(context)
     }
 
+    /**
+     * Whether the app that sent a message could be opened, without opening it.
+     *
+     * Lets the message screen hide the Open app button for uninstalled apps and packages with no
+     * launch screen instead of offering an action that fails.
+     */
+    AsyncFunction("resolveSourceApp") { sourceKind: String, applicationId: String? ->
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      SourceAppLauncher.availability(context, sourceKind, applicationId)
+    }
+
+    /** Opens the source app; missing apps and launch failures come back as a clear result. */
+    AsyncFunction("openSourceApp") { sourceKind: String, applicationId: String? ->
+      val activity = appContext.currentActivity
+      val context = activity ?: requireNotNull(appContext.reactContext).applicationContext
+      SourceAppLauncher.open(context, sourceKind, applicationId)
+    }
+
     AsyncFunction("getNotificationCapturePreviews") {
       tenantId: String, now: Double, generation: Double ->
       synchronized(NotificationCaptureStateLock) {
