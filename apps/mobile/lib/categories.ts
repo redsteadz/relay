@@ -5,9 +5,11 @@ import {
   type CategoryUpdateRequest,
 } from "@relay/contracts";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { AppError } from "@relay/observability";
 
+import { CategoryError, type CategoryFailure } from "./category-errors";
 import { logMobileError } from "./observability";
+
+export { CategoryError, type CategoryFailure };
 
 // Categories are tenant-owned and reachable directly under row-level security, so this module talks
 // to PostgREST rather than the Relay API. Every invariant it surfaces is enforced by the database
@@ -15,32 +17,6 @@ import { logMobileError } from "./observability";
 // resulting SQLSTATE into something a screen can explain, and never decides access itself.
 const categoryColumns =
   "id, slug, name, description, is_system, quiet_by_default, sort_order, archived_at";
-
-export type CategoryFailure =
-  "archive-required" | "duplicate-name" | "protected-system-category" | "unavailable";
-
-export class CategoryError extends AppError {
-  constructor(
-    readonly reason: CategoryFailure,
-    cause?: unknown,
-    operation?: string,
-  ) {
-    super("Category request failed", {
-      category:
-        reason === "duplicate-name" || reason === "archive-required"
-          ? "validation"
-          : reason === "protected-system-category"
-            ? "forbidden"
-            : "database",
-      cause,
-      code: `CATEGORY_${reason.replaceAll("-", "_").toUpperCase()}`,
-      integration: "supabase-postgrest",
-      operation,
-      retryable: reason === "unavailable",
-    });
-    this.name = "CategoryError";
-  }
-}
 
 function categoryError(error: { code?: string }, operation: string): CategoryError {
   const normalized = new CategoryError(categoryFailureFor(error.code), error, operation);

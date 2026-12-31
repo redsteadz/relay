@@ -5,6 +5,16 @@ export {
   type StoredCaptureCounts,
 } from "./captures";
 export {
+  BUILT_IN_CATEGORIES,
+  createLocalCategory,
+  deleteLocalCategory,
+  ensureBuiltInCategories,
+  listLocalCategories,
+  reorderLocalCategories,
+  updateLocalCategory,
+  type BuiltInCategory,
+} from "./categories";
+export {
   deviceDisclosures,
   recordDeviceDisclosure,
   type DeviceDisclosureRecord,

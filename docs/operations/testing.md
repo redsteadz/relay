@@ -103,6 +103,11 @@ issue numbers to be attached.
      event, classification, category, rule and hidden row upgrades to the current schema with every
      row intact, a version 2 store gains archive/profile links, and a repeated migration changes
      nothing.
+   - `apps/mobile/lib/local-store/categories.test.ts`: a version 4 store upgrades to v5 keeping
+     categories and classifications; built-ins seed per profile and return after rows are cleared;
+     built-ins are read-only; create, edit, reorder, archive and delete work with no session; deleting
+     a category in use moves its classifications to Unfiled and clears rule targets in the same
+     transaction; device semantic filing is accepted and manual device filing refused.
    - `CaptureQueueUpgradeTest.kt`: a version 1 encrypted queue upgrades to version 5 with its queued
      row still decryptable and readable.
    - `CaptureArchiveMigrationTest.kt`: a version 4 store copies every queue, content and quiet row

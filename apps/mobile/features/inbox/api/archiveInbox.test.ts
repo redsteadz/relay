@@ -398,8 +398,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
         [OTHER_TENANT, unsureEnvelope.id],
       );
       await database.runAsync(
-        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'cat-due', 'due', 'Bills', 0, 0)`,
+        `INSERT INTO categories (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-due', 'due', 'Bills', 'bills', 0, 0, 0)`,
         [TENANT],
       );
       await database.runAsync(
@@ -460,8 +460,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
         ["2026-09-02T09:00:00.000Z", TENANT, oldId],
       );
       await database.runAsync(
-        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'cat-match', 'match', 'Matched', 0, 0)`,
+        `INSERT INTO categories (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-match', 'match', 'Matched', 'matched', 0, 0, 0)`,
         [TENANT],
       );
       await database.runAsync(
@@ -922,8 +922,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
         );
       }
       await database.runAsync(
-        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'cat-match', 'match', 'Matched', 0, 0)`,
+        `INSERT INTO categories (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-match', 'match', 'Matched', 'matched', 0, 0, 0)`,
         [TENANT],
       );
       await database.runAsync(
@@ -1153,8 +1153,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
         );
       }
       await database.runAsync(
-        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'cat-bills', 'bills', 'Bills', 0, 0), (?, 'cat-chat', 'chat', 'Chat', 0, 0)`,
+        `INSERT INTO categories (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-bills', 'bills', 'Bills', 'bills', 0, 0, 0), (?, 'cat-chat', 'chat', 'Chat', 'chat', 0, 0, 1)`,
         [TENANT, TENANT],
       );
       for (const [index, sourceId, categoryId] of [
@@ -1239,8 +1239,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
         );
       }
       await database.runAsync(
-        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'cat-bills', 'bills', 'Bills', 0, 0)`,
+        `INSERT INTO categories (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-bills', 'bills', 'Bills', 'bills', 0, 0, 0)`,
         [TENANT],
       );
       for (const [index, sourceId] of [hiddenSummaryId, visibleId].entries()) {
@@ -1777,8 +1777,8 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
         );
       }
       await database.runAsync(
-        `INSERT INTO categories (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'cat-bills', 'bills', 'Bills', 0, 0), (?, 'cat-empty', 'empty', 'Empty', 0, 0)`,
+        `INSERT INTO categories (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-bills', 'bills', 'Bills', 'bills', 0, 0, 0), (?, 'cat-empty', 'empty', 'Empty', 'empty', 0, 0, 1)`,
         [TENANT, TENANT],
       );
       for (const [index, sourceId] of [bankOne, bankTwo, hiddenId].entries()) {
