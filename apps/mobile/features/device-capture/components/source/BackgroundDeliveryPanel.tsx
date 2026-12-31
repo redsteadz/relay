@@ -1,4 +1,5 @@
 import { AppSwitch, AppText, StatusMessage } from "@/components/ui";
+import { localOnlyBuildEnabled } from "@/lib/development-access";
 
 import { useBackgroundDelivery } from "../../hooks/useBackgroundDelivery";
 
@@ -19,6 +20,14 @@ import { useBackgroundDelivery } from "../../hooks/useBackgroundDelivery";
  */
 export function BackgroundDeliveryPanel() {
   const delivery = useBackgroundDelivery();
+
+  if (localOnlyBuildEnabled()) {
+    return (
+      <AppText tone="muted" variant="caption">
+        Captures stay on this phone. Local-only builds do not upload in the background.
+      </AppText>
+    );
+  }
 
   if (!delivery.supported) {
     return (

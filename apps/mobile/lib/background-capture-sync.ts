@@ -51,9 +51,13 @@ export const BACKGROUND_SYNC_MINIMUM_INTERVAL_MINUTES = 15;
 /** Why a background run did nothing, for the one log line it is allowed to write. */
 type BackgroundSyncOutcome = "delivered" | "no-session" | "unsupported";
 
-/** Whether this runtime has a background executor at all. */
-export function backgroundSyncSupported(): boolean {
+function backgroundTaskRuntimeSupported(): boolean {
   return Platform.OS === "android" && !demoModeEnabled();
+}
+
+/** Whether this runtime can run background delivery at all. */
+export function backgroundSyncSupported(): boolean {
+  return backgroundTaskRuntimeSupported() && !localOnlyBuildEnabled();
 }
 
 export async function backgroundSyncEnabled(): Promise<boolean> {
@@ -156,8 +160,21 @@ TaskManager.defineTask(BACKGROUND_CAPTURE_SYNC_TASK, async () => {
  * reader who declines has no background work scheduled at all rather than work that wakes up to
  * decide it should not have.
  */
+async function unregisterBackgroundCaptureTaskIfRegistered(): Promise<void> {
+  if (!backgroundTaskRuntimeSupported()) return;
+  const registered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_CAPTURE_SYNC_TASK);
+  if (registered) await BackgroundTask.unregisterTaskAsync(BACKGROUND_CAPTURE_SYNC_TASK);
+}
+
 export async function syncBackgroundTaskRegistration(enabled: boolean): Promise<void> {
-  if (!backgroundSyncSupported()) return;
+  if (!backgroundTaskRuntimeSupported()) return;
+  if (localOnlyBuildEnabled()) {
+    // A local-only build has no server to deliver to, so the task is wasted work. An older build
+    // may have registered it already even with the saved preference on; remove it rather than
+    // leaving it scheduled.
+    await unregisterBackgroundCaptureTaskIfRegistered();
+    return;
+  }
 
   const registered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_CAPTURE_SYNC_TASK);
   if (!enabled) {
@@ -191,6 +208,10 @@ export async function setBackgroundSyncEnabled(enabled: boolean): Promise<void> 
  * the control a person last used is the one in force.
  */
 export async function restoreBackgroundSyncRegistration(): Promise<void> {
-  if (!backgroundSyncSupported()) return;
+  if (!backgroundTaskRuntimeSupported()) return;
+  if (localOnlyBuildEnabled()) {
+    await unregisterBackgroundCaptureTaskIfRegistered();
+    return;
+  }
   await syncBackgroundTaskRegistration(await backgroundSyncEnabled());
 }
