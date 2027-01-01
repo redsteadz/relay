@@ -25,8 +25,18 @@ const configureNotificationSilence = vi.hoisted(() =>
     Promise.resolve(),
   ),
 );
+const configureNotificationCapture = vi.hoisted(() =>
+  vi.fn<(tenantId: string, disabledPackages: string[], paused: boolean) => Promise<void>>(() =>
+    Promise.resolve(),
+  ),
+);
+const getCapabilities = vi.hoisted(() =>
+  vi.fn<
+    () => Promise<{ notificationCapturePaused: boolean; notificationDisabledPackages: string[] }>
+  >(),
+);
 vi.mock("@/modules/relay-device-ingress", () => ({
-  default: { configureNotificationSilence },
+  default: { configureNotificationCapture, configureNotificationSilence, getCapabilities },
   SILENCE_OUTCOME_LIMIT: 200,
 }));
 
@@ -86,6 +96,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   listSilenceAuthorizations.mockResolvedValue([clearing]);
   saveFilterRule.mockResolvedValue({ rule: { plan } });
+  getCapabilities.mockResolvedValue({
+    notificationCapturePaused: false,
+    notificationDisabledPackages: [],
+  });
 });
 
 // #251: the phone kept acting on a rule paused here until someone opened Quiet, which was the only
@@ -134,5 +148,33 @@ describe("saving a rule from Rules", () => {
     await saveRuleRevision(client, TENANT, "token", request({}));
     expect(configureNotificationSilence).not.toHaveBeenCalled();
     expect(saveFilterRule).toHaveBeenCalledOnce();
+    expect(configureNotificationCapture).not.toHaveBeenCalled();
+  });
+
+  it("turns a turned-off app back on when a saved rule names it", async () => {
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: ["com.android.shell", "com.example.other"],
+    });
+
+    await saveRuleRevision(client, TENANT, "token", request({}));
+
+    expect(configureNotificationCapture).toHaveBeenCalledWith(TENANT, ["com.example.other"], false);
+  });
+
+  it("keeps an explicit capture pause when turning a named app back on", async () => {
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: true,
+      notificationDisabledPackages: ["com.android.shell"],
+    });
+
+    await saveRuleRevision(client, TENANT, "token", request({}));
+
+    expect(configureNotificationCapture).toHaveBeenCalledWith(TENANT, [], true);
+  });
+
+  it("does not rewrite capture settings when the named app is already on", async () => {
+    await saveRuleRevision(client, TENANT, "token", request({}));
+    expect(configureNotificationCapture).not.toHaveBeenCalled();
   });
 });

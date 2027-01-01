@@ -665,7 +665,10 @@ export async function demoClearCaptureQueue(tenantId: string): Promise<void> {
   demoDatabase.touch();
 }
 
-/** Drops every profile's queued captures, retained text and quiet ledger, and resets capture settings. */
+/**
+ * Drops every profile's queued captures, retained text, quiet ledger and silence settings while
+ * keeping the apps the person turned off and any capture pause (ADR-0027).
+ */
 export async function demoClearAllCaptureData(): Promise<string[]> {
   await demoDatabase.ready();
   const tenants = new Set<string>();
@@ -683,8 +686,6 @@ export async function demoClearAllCaptureData(): Promise<string[]> {
   demoDatabase.replace("retained_content", []);
   demoDatabase.replace("silence_outcome", []);
   delete current.tenant_id;
-  current.notification_disabled_packages = [];
-  current.notification_capture_paused = false;
   current.notification_silence_snapshot = null;
   current.notification_silence_kill_switch = false;
   current.sms_allowed_senders = [];

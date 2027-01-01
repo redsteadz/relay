@@ -14,10 +14,10 @@ export type DeleteLocalDataOptions = {
  * Removes everything Relay saved on this phone for every profile.
  *
  * The Inbox shows every profile that has used this phone, so deleting only the current one would
- * leave messages behind. The capture archive, queue, retained text, quiet ledger and capture
- * settings are wiped across all profiles, along with every row in the local store and each
- * profile's model credential. Capture state is prepared again afterwards so the app can accept a new
- * capture once the person turns a source back on; nothing is re-enabled by this call.
+ * leave messages behind. The capture archive, queue, retained text and quiet ledger are wiped across
+ * all profiles, along with every row in the local store and each profile's model credential. The
+ * apps a person turned off and any capture pause are kept, so deleting data does not restart
+ * capture for every app; capture state is prepared again afterwards for the current profile.
  */
 export async function deleteAllLocalData({
   cleanupTenantId,

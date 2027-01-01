@@ -95,10 +95,11 @@ class NotificationCaptureUpgradeTest {
     assertEquals(tenant, configuration?.tenantId)
     assertEquals(emptySet<String>(), configuration?.disabledPackages)
     assertFalse(configuration?.paused == true)
-    assertFalse(
-      "The old allowlist key should be removed on upgrade",
-      context.getSharedPreferences("relay-notification-capture", Context.MODE_PRIVATE)
-        .contains("allowed_packages")
+    val prefs = context.getSharedPreferences("relay-notification-capture", Context.MODE_PRIVATE)
+    assertEquals(
+      "The old allowlist key is left in place for a rollback and ignored",
+      setOf(previouslyAllowed),
+      prefs.getStringSet("allowed_packages", emptySet())
     )
     val capturing = configuration!!.captures(tenant, fixturePackage, "com.redsteadz.relay")
     assertTrue("An app outside the old allowlist should now be captured", capturing)

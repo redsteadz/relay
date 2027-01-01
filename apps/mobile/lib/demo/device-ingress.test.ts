@@ -205,6 +205,31 @@ describe("demo capture queue", () => {
     expect(await demoDeviceIngress.getReadyCaptures(TENANT, NOW)).toHaveLength(0);
   });
 
+  it("keeps turned-off apps when all local data is deleted", async () => {
+    await demoDeviceIngress.configureNotificationCapture(TENANT, ["com.example.chat"], false);
+    await demoDeviceIngress.clearAllCaptureData();
+    await demoDeviceIngress.prepareNotificationCaptureState(TENANT, undefined, 1);
+
+    const capabilities = await demoDeviceIngress.getCapabilities();
+    expect(capabilities.notificationDisabledPackages).toEqual(["com.example.chat"]);
+    expect(capabilities.notificationCapturePaused).toBe(false);
+    expect((await demoPostNotification(posted(), NOW)).decision).toBe("capture");
+    expect(
+      (await demoPostNotification(posted({ packageName: "com.example.chat" }), NOW)).decision,
+    ).toBe("package-turned-off");
+  });
+
+  it("keeps a capture pause when all local data is deleted", async () => {
+    await demoDeviceIngress.configureNotificationCapture(TENANT, ["com.example.chat"], true);
+    await demoDeviceIngress.clearAllCaptureData();
+    await demoDeviceIngress.prepareNotificationCaptureState(TENANT, undefined, 1);
+
+    const capabilities = await demoDeviceIngress.getCapabilities();
+    expect(capabilities.notificationDisabledPackages).toEqual(["com.example.chat"]);
+    expect(capabilities.notificationCapturePaused).toBe(true);
+    expect((await demoPostNotification(posted(), NOW)).decision).toBe("paused");
+  });
+
   it("stops offering a capture seven days after it was taken", async () => {
     await demoPostNotification(posted(), NOW);
     const sevenDays = 7 * 24 * 60 * 60 * 1000;

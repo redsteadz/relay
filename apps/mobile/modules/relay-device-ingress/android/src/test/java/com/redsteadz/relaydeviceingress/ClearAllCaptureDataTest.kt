@@ -3,6 +3,7 @@ package com.redsteadz.relaydeviceingress
 import android.content.Context
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -93,11 +94,18 @@ class ClearAllCaptureDataTest {
   }
 
   @Test
-  fun `settings clearAll forgets preferences written by either profile`() {
+  fun `delete all keeps turned-off apps and the capture pause while forgetting the profile`() {
     val capture = NotificationCaptureSettings(context)
-    capture.write(profileA, emptySet(), false)
+    capture.write(profileA, setOf("com.example.chat"), paused = true)
     capture.clearAll()
     assertNull(capture.read())
+
+    capture.rememberTenant(profileA)
+    val restored = capture.read()
+    assertEquals(setOf("com.example.chat"), restored?.disabledPackages)
+    assertEquals(true, restored?.paused)
+    assertFalse(restored!!.captures(profileA, "com.example.chat", "com.redsteadz.relay"))
+    assertFalse(restored.captures(profileA, "com.example.bank", "com.redsteadz.relay"))
 
     val sms = SmsCaptureSettings(context)
     sms.write(profileB, setOf("+15550100"), false)
@@ -108,5 +116,18 @@ class ClearAllCaptureDataTest {
     silence.write(profileA, """{"mode":"off","killSwitchEngaged":false,"revision":1,"rules":[]}""", 1L)
     silence.clearAll()
     assertNull(silence.tenantId())
+  }
+
+  @Test
+  fun `clear per tenant keeps turned-off apps and pause too`() {
+    val capture = NotificationCaptureSettings(context)
+    capture.write(profileA, setOf("com.example.chat"), paused = true)
+    capture.clear(profileA)
+    assertNull(capture.read())
+
+    capture.rememberTenant(profileA)
+    val restored = capture.read()
+    assertEquals(setOf("com.example.chat"), restored?.disabledPackages)
+    assertEquals(true, restored?.paused)
   }
 }

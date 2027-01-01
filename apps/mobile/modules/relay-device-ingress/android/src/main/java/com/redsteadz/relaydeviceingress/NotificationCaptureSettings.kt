@@ -32,22 +32,14 @@ internal class NotificationCaptureSettings(context: Context) {
   private val applicationContext = context.applicationContext
   private val preferences = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-  init {
-    migrateLegacyAllowlist()
-  }
-
-  /**
+  /*
    * Every app is on except the ones turned off (ADR-0027). The previous version stored the apps to
-   * capture instead, so an update drops that list and turns every app on. A pause stored beside it
-   * stays paused, because a pause was a choice the person made; never having configured capture is
-   * not a pause and is represented by the absent `paused` key defaulting to off.
+   * capture instead under `allowed_packages`. That key is left untouched and ignored: deleting it
+   * would make going back to the previous version capture nothing, and a failed delete could throw
+   * inside the listener. A pause stored beside it stays paused, because a pause was a choice the
+   * person made; never having configured capture is not a pause and is represented by the absent
+   * `paused` key defaulting to off.
    */
-  private fun migrateLegacyAllowlist() {
-    if (!preferences.contains(KEY_LEGACY_ALLOWED_PACKAGES)) return
-    check(preferences.edit().remove(KEY_LEGACY_ALLOWED_PACKAGES).commit()) {
-      "capture_settings_migration_failed"
-    }
-  }
 
   fun listenerAccessGranted(): Boolean = Settings.Secure.getString(
     applicationContext.contentResolver,
@@ -90,15 +82,26 @@ internal class NotificationCaptureSettings(context: Context) {
     ) { "capture_settings_write_failed" }
   }
 
+  /** Forgets which profile the capture settings belonged to, keeping turned-off apps and pause. */
   fun clear(tenantId: String) {
     if (preferences.getString(KEY_TENANT_ID, null) == tenantId) {
-      check(preferences.edit().clear().commit()) { "capture_settings_clear_failed" }
+      forgetTenant()
     }
   }
 
-  /** Forgets capture preferences regardless of which profile wrote them last. */
+  /**
+   * Forgets the active profile regardless of which profile wrote it last, while keeping the apps a
+   * person turned off and any pause. Delete all data clears saved messages, not those choices.
+   */
   fun clearAll() {
-    check(preferences.edit().clear().commit()) { "capture_settings_clear_failed" }
+    forgetTenant()
+  }
+
+  private fun forgetTenant() {
+    if (!preferences.contains(KEY_TENANT_ID)) return
+    check(preferences.edit().remove(KEY_TENANT_ID).commit()) {
+      "capture_settings_clear_failed"
+    }
   }
 
   private companion object {
@@ -106,6 +109,5 @@ internal class NotificationCaptureSettings(context: Context) {
     const val KEY_TENANT_ID = "tenant_id"
     const val KEY_DISABLED_PACKAGES = "disabled_packages"
     const val KEY_PAUSED = "paused"
-    const val KEY_LEGACY_ALLOWED_PACKAGES = "allowed_packages"
   }
 }

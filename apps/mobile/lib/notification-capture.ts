@@ -47,6 +47,21 @@ export function filterNotificationAppChoices(
   );
 }
 
+/**
+ * The turned-off list after a saved rule names applications (ADR-0027).
+ *
+ * A rule cannot see an app the person turned off, so naming one in a saved rule turns it back on.
+ * Returns undefined when every named app is already on, so an ordinary save issues no device write.
+ */
+export function nextNotificationDisabledPackages(
+  current: readonly string[],
+  namedApplicationIds: readonly string[],
+): string[] | undefined {
+  const named = new Set(namedApplicationIds);
+  const next = current.filter((packageName) => !named.has(packageName));
+  return next.length === current.length ? undefined : next;
+}
+
 export function toggleNotificationAppSelection(
   packages: readonly string[],
   packageName: string,

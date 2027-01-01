@@ -31,8 +31,11 @@ irreversible from Relay's point of view and follows the stronger gates in
 Every app is captured unless the person turned it off. `NotificationCaptureSettings` stores
 `disabled_packages` and the prepared tenant id; with no stored configuration capture is not paused,
 so `prepareNotificationCaptureState` persisting the active profile plus Android listener access is
-enough for capture to start. Upgrading from the old allowlist removes `allowed_packages` so every app
-turns on, while a deliberate `paused` preference stays paused. Ongoing, foreground-service, media,
+enough for capture to start. Upgrading ignores the old `allowed_packages` preference and leaves it
+in place for a rollback, so every app turns on, while a deliberate `paused` preference stays paused.
+Saving a rule that names a turned-off app removes it from `disabled_packages` (without resuming a
+global pause), and deleting all data clears saved messages and quiet state while keeping
+`disabled_packages`, `paused` and the old allowlist key. Ongoing, foreground-service, media,
 navigation and progress notifications are skipped on both capture routes so live updates do not fill
 the archive; group summaries remain captured. See
 [ADR-0027](../decisions/0027-all-apps-on.md).
@@ -263,9 +266,10 @@ Scope is the capture list intersected with the applications a rule names, or the
 for an unscoped rule ([ADR-0020](../decisions/0020-unscoped-quiet-rules.md)). Every app is on that
 list by default except apps the person turned off, which is the only per-app control
 ([ADR-0027](../decisions/0027-all-apps-on.md); it supersedes ADR-0023's rule-named capture gate, so
-saving or authorizing a rule no longer changes the list). A notification from a turned-off app, or
-an ongoing, media, navigation or progress notification skipped by capture policy, is never evaluated
-and never recorded, so the ledger can only ever hold applications Relay captures.
+authorizing quiet no longer changes the list, and saving a rule only turns back on a turned-off app
+it names). A notification from a turned-off app, or an ongoing, media, navigation or progress
+notification skipped by capture policy, is never evaluated and never recorded, so the ledger can
+only ever hold applications Relay captures.
 
 The dry-run ledger is device-local, plaintext and content-free: application id, rule id, capture
 identity, verdict, time. No title, no text, no sender, and it is never uploaded. It is bounded to

@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
+import { enableNamedApplications } from "@/features/device-capture/hooks/enableNamedApplications";
 import { withdrawThenSave } from "@/features/silence/api/silenceSnapshot";
 import { silenceQueryKeys } from "@/features/silence/hooks/useNotificationSilence";
 import { deleteDemoFilterRule } from "@/lib/demo/relay-api";
@@ -18,7 +19,11 @@ import {
 import { runInBackground } from "@/lib/observability";
 
 import { listFilterRevisions, saveFilterRule } from "../api/filters";
-import { filterRevisionHistory, latestFilterRevisions } from "../models/filterPresentation";
+import {
+  applicationIdsInPlan,
+  filterRevisionHistory,
+  latestFilterRevisions,
+} from "../models/filterPresentation";
 
 function queryKey(userId: string | undefined) {
   return ["filter-rules", userId] as const;
@@ -38,9 +43,11 @@ export async function saveRuleRevision(
   accessToken: string,
   request: FilterCompileRequest,
 ): Promise<FilterCompileResponse> {
-  return withdrawThenSave(client, userId, request.seriesId, () =>
-    saveFilterRule(accessToken, request),
-  );
+  return withdrawThenSave(client, userId, request.seriesId, async () => {
+    const response = await saveFilterRule(accessToken, request);
+    await enableNamedApplications(userId, applicationIdsInPlan(response.rule.plan));
+    return response;
+  });
 }
 
 export function useFilterRules(
@@ -75,6 +82,7 @@ export function useFilterRules(
       if (isLocal) {
         const database = await openLocalStore();
         const response = await saveLocalFilterRule(database, localTenantId, request);
+        await enableNamedApplications(localTenantId, applicationIdsInPlan(response.rule.plan));
         runInBackground(runLocalFilingPass(), "filters.local_filing_failed", {
           code: "LOCAL_FILING_PASS_FAILED",
           integration: "expo-sqlite",

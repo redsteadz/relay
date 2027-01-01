@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   filterNotificationAppChoices,
   isValidNotificationDisabledPackages,
+  nextNotificationDisabledPackages,
   normalizeNotificationAppChoices,
   toggleNotificationAppSelection,
 } from "./notification-capture";
@@ -48,5 +49,33 @@ describe("notification capture app list", () => {
       "com.example.bank",
       "com.example.chat",
     ]);
+  });
+});
+
+describe("nextNotificationDisabledPackages", () => {
+  it("turns named apps back on by removing them from the disabled list", () => {
+    expect(
+      nextNotificationDisabledPackages(
+        ["com.example.bank", "com.example.chat"],
+        ["com.example.chat"],
+      ),
+    ).toEqual(["com.example.bank"]);
+  });
+
+  it("returns undefined when no named app is turned off", () => {
+    expect(
+      nextNotificationDisabledPackages(["com.example.bank"], ["com.example.chat"]),
+    ).toBeUndefined();
+    expect(nextNotificationDisabledPackages([], ["com.example.chat"])).toBeUndefined();
+    expect(nextNotificationDisabledPackages(["com.example.bank"], [])).toBeUndefined();
+  });
+
+  it("turns on every matching named app even when repeated", () => {
+    expect(
+      nextNotificationDisabledPackages(
+        ["com.example.bank", "com.example.chat", "com.example.maps"],
+        ["com.example.bank", "com.example.bank", "com.example.maps"],
+      ),
+    ).toEqual(["com.example.chat"]);
   });
 });

@@ -32,10 +32,18 @@ the archive: live updates such as downloads, music controls and navigation repos
   is false and `prepareNotificationCaptureState` persists the prepared tenant id, so once Android
   grants notification-listener access the listener captures without a separate settings write. Only
   an explicit pause (`configureNotificationCapture(..., paused = true)`) pauses capture.
-- **Upgrade turns every app on and keeps a deliberate pause.** The settings constructor migrates the
-  legacy `allowed_packages` preference by removing it and leaving `disabled_packages` empty, so
-  existing installs capture apps that were never on the old allowlist. A stored `paused = true`
+- **Upgrade turns every app on and keeps a deliberate pause.** The new settings read
+  `disabled_packages` and ignore the legacy `allowed_packages` preference. That key is left in place
+  untouched rather than deleted: rolling back to the previous version still finds the list it wrote,
+  and an upgrade write that cannot succeed never throws inside the listener. A stored `paused = true`
   stays paused; a phone that never configured capture had no stored config and is not paused.
+- **Saving a rule that names a turned-off app turns it on.** A rule cannot account for an app the
+  person turned off, so saving a rule whose compiled plan names that app removes it from
+  `disabled_packages`. A global pause is left alone; saving an ordinary rule writes no capture
+  settings.
+- **Delete all data keeps capture choices.** Deleting everything clears archived captures, queued
+  messages, retained text, the quiet ledger and the active profile, but keeps `disabled_packages`
+  and `paused`; capture therefore does not restart for every app after a delete.
 - **Live and transient notifications are skipped.** `NotificationCapturePolicy.decide` skips
   ongoing notifications (`FLAG_ONGOING_EVENT`), foreground-service notifications
   (`FLAG_FOREGROUND_SERVICE`), media controls (the `transport` category or a `MediaStyle` template),
@@ -51,21 +59,24 @@ the archive: live updates such as downloads, music controls and navigation repos
 
 ## Supersedes
 
-Supersedes the capture gate in [ADR-0023](0023-naming-an-application-authorizes-capture.md): saving
-or authorizing a rule no longer adds apps to a capture list, because every app is already on unless
-the person turns it off. The manual per-app list remains the control, now as apps turned off in
-Settings. [ADR-0020](0020-unscoped-quiet-rules.md)'s unscoped quiet rules still operate over what
-Relay captures, which is now every app except the ones turned off and the skipped live-update kinds.
+Supersedes the capture gate in [ADR-0023](0023-naming-an-application-authorizes-capture.md): capture
+no longer depends on a list of allowed apps, because every app is on unless the person turns it off,
+and authorizing quiet does not edit the list. Saving a rule that names a turned-off app still turns
+that app back on so the rule can see it. The manual per-app list remains the control, now as apps
+turned off in Settings. [ADR-0020](0020-unscoped-quiet-rules.md)'s unscoped quiet rules still
+operate over what Relay captures, which is now every app except the ones turned off and the skipped
+live-update kinds.
 
 ## Consequences
 
 - A fresh install or upgrade starts saving notifications from every app once listener access is
   granted (minus turned-off apps and skipped live updates). Privacy disclosures state this and that
   nothing goes to a model until a rule covers it.
-- The old allowlist is not preserved as a turned-off list: an upgrade turns previously unlisted apps
-  on too, as agreed. A deliberate capture pause survives unchanged.
-- Native policy tests cover every skip reason and the upgrade migration; the demo device stand-in
-  mirrors the disabled list and skip decisions for JavaScript tests.
+- The old allowlist is ignored rather than converted into a turned-off list: an upgrade turns
+  previously unlisted apps on too, as agreed, and leaves the old key for a rollback. A deliberate
+  capture pause survives unchanged, and deleting all data leaves turned-off apps and pause intact.
+- Native policy tests cover every skip reason and the upgrade read; the demo device stand-in
+  mirrors the disabled list, delete-all retention and skip decisions for JavaScript tests.
 
 ## References
 
