@@ -2326,6 +2326,197 @@ VALUES
         )
         return last
 
+    def group_today_probe(self) -> None:
+        """Repeat fresh Inbox-to-Today launches on saved data, keeping the full log for each.
+
+        Expects the seeded five-message store from update-seed, after the new APK is installed
+        over the old one. A trial only passes when Today shows the real counts and source card;
+        a crash, the retry screen, wrong numbers or a missing screen all fail the probe.
+        """
+        trials = int(os.environ.get("RELAY_TODAY_PROBE_TRIALS", "20"))
+        self.current_group = "today-probe"
+        self.log("=== group today-probe ===")
+        self.set_timezone()
+        self.wake_screen()
+        evidence = self.out / "evidence" / "today-probe"
+        evidence.mkdir(parents=True, exist_ok=True)
+        expected_counts = (5, 1, 4)
+        expected_source = f"{FIXTURE_LABEL}, 5 today, needs you"
+        results: list[tuple[int, str, str]] = []
+        database_events: list[str] = []
+        for trial in range(1, trials + 1):
+            self.current_group = f"today-probe-{trial}"
+            self.set_clock(local_pkt(2027, 1, 1, 12, trial))
+            self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+            self.adb_quiet("logcat", "-c")
+            self.adb_quiet("logcat", "-b", "crash", "-c")
+            time.sleep(0.6)
+            before_count = self.relay_crash_count()
+            outcome = "pass"
+            detail = ""
+            xml = ""
+            full = ""
+            try:
+                self.launch_direct()
+                self._finish_launch_to_inbox()
+            except CheckFailure as error:
+                outcome = "miss"
+                detail = f"launch to Inbox failed: {error}"
+                xml = self.dump_xml()
+            if outcome == "pass":
+                if not self.tap_tab("Today"):
+                    outcome = "miss"
+                    detail = "Today tab not found"
+                else:
+                    deadline = time.time() + 15
+                    last_counts: tuple[int | None, int | None, int | None] = (None, None, None)
+                    settled = False
+                    crashed = False
+                    while time.time() < deadline:
+                        xml = self.dump_xml()
+                        crash_text = self.crash_buffer()
+                        if self.relay_crash_count(crash_text) > before_count:
+                            crashed = True
+                            crash_line = next(
+                                (
+                                    line.strip()
+                                    for line in reversed(crash_text.splitlines())
+                                    if "FATAL EXCEPTION" in line
+                                    or "Unable to find viewState" in line
+                                ),
+                                "Relay crash buffer entry",
+                            )
+                            detail = crash_line
+                            (evidence / f"trial-{trial}-crash.log").write_text(
+                                crash_text, encoding="utf-8"
+                            )
+                            (evidence / f"trial-{trial}-activity-exit-info.txt").write_text(
+                                self.activity_exit_info(), encoding="utf-8"
+                            )
+                            break
+                        if "Couldn't open today." in xml:
+                            outcome = "error"
+                            break
+                        last_counts = self.today_tile_counts(xml)
+                        if (
+                            last_counts == expected_counts
+                            and "Top sources" in xml
+                            and expected_source in xml
+                        ):
+                            detail = (
+                                f"Today shows captured/needs you/filed {last_counts[0]}/"
+                                f"{last_counts[1]}/{last_counts[2]} and old source card"
+                            )
+                            settled = True
+                            break
+                        time.sleep(0.7)
+                    if crashed:
+                        outcome = "crash"
+                    elif outcome == "error":
+                        pass
+                    elif settled:
+                        outcome = "pass"
+                    elif "Couldn't open today." in xml:
+                        outcome = "error"
+                    elif last_counts != (None, None, None):
+                        outcome = "wrong-numbers"
+                        detail = (
+                            f"Today shows {last_counts} without expected 5/1/4 and "
+                            "old source card"
+                        )
+                    else:
+                        outcome = "miss"
+                        detail = "Today content did not appear within 15s"
+            if outcome in ("error", "error-recovered", "error-stuck"):
+                try:
+                    png = evidence / f"trial-{trial}-error.png"
+                    with png.open("wb") as handle:
+                        subprocess.run(
+                            ["adb", "-s", SERIAL, "exec-out", "screencap", "-p"],
+                            stdout=handle,
+                            stderr=subprocess.DEVNULL,
+                            timeout=60,
+                        )
+                except Exception:
+                    pass
+            if outcome in ("miss", "wrong-numbers") and xml:
+                pass
+            full = self.full_logcat()
+            (evidence / f"trial-{trial}-full.log").write_text(full, encoding="utf-8")
+            (evidence / f"trial-{trial}-ui.xml").write_text(xml or self.dump_xml(), encoding="utf-8")
+            if outcome == "error":
+                db_lines = [line for line in full.splitlines() if "database." in line]
+                events = sorted(
+                    set(re.findall(r'"event":"(database\.[^"]+)"', "\n".join(db_lines)))
+                )
+                (evidence / f"trial-{trial}-database-lines.txt").write_text(
+                    "\n".join(db_lines) + ("\n" if db_lines else ""), encoding="utf-8"
+                )
+                database_events.extend(events or ["(no database.* event line found)"])
+                recovered = False
+                retry_xml = self.dump_xml()
+                if self.tap_text("Try again", retry_xml) or self.tap_desc("Try again", retry_xml):
+                    deadline = time.time() + 15
+                    while time.time() < deadline:
+                        retry_xml = self.dump_xml()
+                        counts = self.today_tile_counts(retry_xml)
+                        if counts == expected_counts and "Top sources" in retry_xml and expected_source in retry_xml:
+                            recovered = True
+                            break
+                        time.sleep(0.7)
+                full_after = self.full_logcat()
+                (evidence / f"trial-{trial}-after-retry-full.log").write_text(
+                    full_after, encoding="utf-8"
+                )
+                (evidence / f"trial-{trial}-after-retry-ui.xml").write_text(
+                    retry_xml, encoding="utf-8"
+                )
+                outcome = "error-recovered" if recovered else "error-stuck"
+                detail = (
+                    "Today showed Couldn't open today; database events: "
+                    + (", ".join(events) if events else "(none found)")
+                    + f"; Try again {'recovered' if recovered else 'did not recover'}"
+                )
+            elif outcome == "pass":
+                alive = self.adb_quiet("shell", f"pidof {PACKAGE}").strip()
+                if not alive:
+                    outcome = "dead-after-open"
+                    detail = "Today showed numbers but the Relay process exited"
+            self.log(f"TODAYPROBE {trial}/{trials}: {outcome}: {detail}")
+            results.append((trial, outcome, detail))
+        self.current_group = "today-probe"
+        passes = sum(1 for _, outcome, _ in results if outcome == "pass")
+        crashes = sum(1 for _, outcome, _ in results if outcome == "crash")
+        errors = sum(
+            1 for _, outcome, _ in results if outcome in ("error", "error-recovered", "error-stuck")
+        )
+        recovered = sum(1 for _, outcome, _ in results if outcome == "error-recovered")
+        misses = sum(
+            1
+            for _, outcome, _ in results
+            if outcome in ("miss", "wrong-numbers", "dead-after-open")
+        )
+        summary = (
+            f"TODAYPROBE SUMMARY: trials={trials} passes={passes} crashes={crashes} "
+            f"errors={errors} recovered_after_retry={recovered} misses={misses}\n"
+            + "\n".join(f"{trial}\t{outcome}\t{detail}" for trial, outcome, detail in results)
+            + "\n"
+            + "database events: "
+            + (", ".join(sorted(set(database_events))) if database_events else "none")
+            + "\n"
+        )
+        (self.out / "today-probe-summary.txt").write_text(summary, encoding="utf-8")
+        self.log(summary.splitlines()[0])
+        self.require(
+            passes == trials and crashes == 0 and errors == 0 and misses == 0,
+            "today probe",
+            f"{passes}/{trials} passes with real counts, {crashes} crash(es), {errors} error screen(s), "
+            f"{misses} miss(es)",
+        )
+
+    def full_logcat(self) -> str:
+        return self.adb_quiet("logcat", "-d", "-v", "threadtime", timeout=120)
+
     def group_update_seed(self) -> None:
         """Seed aa9315a with saved messages and capture app choices before the update."""
         self.start_group("update-seed", local_pkt(2027, 1, 1, 11, 0))
@@ -3695,6 +3886,7 @@ VALUES
             "settings-dark": self.group_settings_dark,
             "delete-all": self.group_delete_all,
             "tab-probe": self.group_tab_probe,
+            "today-probe": self.group_today_probe,
             "update-seed": self.group_update_seed,
             "phone-update": self.group_phone_update,
             "saving-notice": self.group_saving_notice,
