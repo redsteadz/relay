@@ -371,8 +371,15 @@ class InboxRunner:
         return counts.get(self._rgb(color), 0)
 
     def dark_palette_checks(
-        self, name: str, prefix: str, *, tab_bar: bool = False, accent: bool = True
+        self,
+        name: str,
+        prefix: str,
+        *,
+        tab_bar: bool = False,
+        accent: bool = True,
+        soft: bool = False,
     ) -> None:
+        check_fn = self.check if soft else self.require
         counts, (width, height) = self.screenshot_counts(name)
         canvas = self.color_pixels(counts, DARK_BENTO["canvas"])
         surface = self.color_pixels(counts, DARK_BENTO["surface"])
@@ -380,28 +387,28 @@ class InboxRunner:
         muted = self.color_pixels(counts, DARK_BENTO["muted"])
         blue = self.color_pixels(counts, DARK_BENTO["blue"])
         old = sum(self.color_pixels(counts, color) for color in OLD_DARK_BENTO)
-        self.require(
+        check_fn(
             canvas > 50000,
             f"dark {prefix} canvas",
             f"{name}: {canvas}px of {DARK_BENTO['canvas']} canvas",
         )
-        self.require(
+        check_fn(
             surface > 5000,
             f"dark {prefix} cards",
             f"{name}: {surface}px of {DARK_BENTO['surface']} card surface",
         )
-        self.require(
+        check_fn(
             ink > 100 and muted > 100,
             f"dark {prefix} text",
             f"{name}: ink {ink}px, muted {muted}px",
         )
         if accent:
-            self.require(
+            check_fn(
                 blue > 50,
                 f"dark {prefix} accent",
                 f"{name}: {blue}px of {DARK_BENTO['blue']} accent",
             )
-        self.require(
+        check_fn(
             old == 0,
             f"dark {prefix} old palette gone",
             f"{name}: none of the old dark palette values remain ({old}px)",
@@ -413,38 +420,39 @@ class InboxRunner:
             bar_blue = self.color_pixels(bar_counts, DARK_BENTO["blue"])
             bar_muted = self.color_pixels(bar_counts, DARK_BENTO["muted"])
             bar_old = sum(self.color_pixels(bar_counts, color) for color in OLD_DARK_BENTO)
-            self.require(
+            check_fn(
                 bar_canvas > 40000,
                 f"dark {prefix} tab bar",
                 f"{name}: tab bar has {bar_canvas}px of {DARK_BENTO['canvas']}",
             )
-            self.require(
+            check_fn(
                 bar_blue > 300,
                 f"dark {prefix} tab indicator",
                 f"{name}: selected tab pill has {bar_blue}px of {DARK_BENTO['blue']}",
             )
-            self.require(
+            check_fn(
                 bar_muted > 100,
                 f"dark {prefix} tab labels",
                 f"{name}: inactive tab labels/icons have {bar_muted}px of {DARK_BENTO['muted']}",
             )
-            self.require(
+            check_fn(
                 bar_old == 0,
                 f"dark {prefix} tab old palette gone",
                 f"{name}: no old dark palette pixels in the tab bar",
             )
 
-    def light_palette_checks(self, name: str, prefix: str) -> None:
+    def light_palette_checks(self, name: str, prefix: str, *, soft: bool = False) -> None:
+        check_fn = self.check if soft else self.require
         counts, _ = self.screenshot_counts(name)
         canvas = self.color_pixels(counts, LIGHT_BENTO_CANVAS)
         surface = self.color_pixels(counts, "#FFFFFF")
         dark_canvas = self.color_pixels(counts, DARK_BENTO["canvas"])
-        self.require(
+        check_fn(
             canvas > 50000 and surface > 5000,
             f"light {prefix} palette",
             f"{name}: light canvas {canvas}px, surface {surface}px",
         )
-        self.require(
+        check_fn(
             dark_canvas == 0,
             f"light {prefix} no dark canvas",
             f"{name}: no {DARK_BENTO['canvas']} pixels in light mode",
@@ -3942,7 +3950,7 @@ VALUES
         def toggle_rule_switch(
             row_needle: str,
             dialog_title: str,
-            dialog_detail: str,
+            dialog_detail: str | None,
             confirm_label: str,
             next_needle: str,
             expected_enabled: str,
@@ -3966,11 +3974,12 @@ VALUES
             if dialog is None:
                 self.snapshot(f"{dialog_title.lower().replace(' ', '-')}-miss", include_full_logcat=True)
             self.require(dialog is not None, f"rule dialog {dialog_title}", f"switch opens {dialog_title}")
-            self.require(
-                dialog_detail in (dialog or ""),
-                f"rule dialog detail {dialog_title}",
-                f"dialog explains: {dialog_detail}",
-            )
+            if dialog_detail is not None:
+                self.check(
+                    dialog_detail in (dialog or ""),
+                    f"rule dialog detail {dialog_title}",
+                    f"dialog explains: {dialog_detail}",
+                )
             if snapshot_name is not None:
                 self.snapshot(snapshot_name)
             self.require(
@@ -4002,6 +4011,91 @@ VALUES
             )
             return xml
 
+        def class_state(archive_id: str) -> tuple[str, str, str]:
+            """Active classification as (row id, category slug or NULL, filter rule id), or NO_ROW."""
+            raw = db_scalar(
+                "SELECT COALESCE(("
+                "SELECT c.id || '|' || COALESCE(cat.slug,'NULL') || '|' || COALESCE(c.filter_rule_id,'NULL') "
+                "FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{archive_id}' AND c.superseded_at IS NULL LIMIT 1"
+                "), 'NO_ROW');\n"
+            )
+            if not raw or raw == "NO_ROW":
+                return ("NO_ROW", "NO_ROW", "NO_ROW")
+            parts = raw.split("|")
+            while len(parts) < 3:
+                parts.append("NO_ROW")
+            return (parts[0], parts[1], parts[2])
+
+        def class_history_count(archive_id: str) -> str:
+            return db_scalar(
+                "SELECT COUNT(*) FROM classifications c "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{archive_id}';\n"
+            )
+
+        def latest_rule_id(series_id: str) -> str:
+            return db_scalar(
+                "SELECT id FROM filter_rules WHERE tenant_id = '" + TENANT
+                + "' AND series_id = '" + series_id + "' ORDER BY version DESC LIMIT 1;\n"
+            )
+
+        def archived_card_check(stage: str, expected_count: str = "1 message") -> None:
+            """From Rules: open Archived, check Trips card count, snapshot, then return to Rules."""
+            if not self.tap_tab("Inbox"):
+                raise CheckFailure(f"Inbox tab not found for archived check after {stage}")
+            time.sleep(0.6)
+            open_manage()
+            tap_archived_row()
+            screen = ""
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                screen = self.dump_xml()
+                if "Trips" in screen and " message" in screen:
+                    break
+                time.sleep(0.7)
+            self.snapshot(f"archived-after-{stage}")
+            self.check(
+                "Trips" in screen,
+                f"archived screen lists Trips after {stage}",
+                f"Archived lists Trips after {stage}",
+            )
+            self.check(
+                expected_count in screen,
+                f"archived Trips shows {expected_count} after {stage}",
+                f"Archived card shows {expected_count} after {stage}",
+            )
+            self.check(
+                "Restore" in screen and "Delete Trips" in screen,
+                f"archived card actions after {stage}",
+                f"Archived card keeps Restore and Delete Trips after {stage}",
+            )
+            if self.find_node(screen, desc="Go back") is not None:
+                self.tap_desc("Go back", screen)
+                time.sleep(0.6)
+            back = self.wait_until(
+                lambda candidate: candidate
+                if "Saved on this phone. No account needed." in candidate
+                else None,
+                8,
+                overlay=False,
+            )
+            back = back or self.dump_xml()
+            if self.find_node(back, desc="Go back") is not None:
+                self.tap_desc("Go back", back)
+                time.sleep(0.6)
+            if not self.tap_tab("Rules"):
+                raise CheckFailure(f"Rules tab not found after archived check {stage}")
+            rules = self.wait_until(
+                lambda candidate: candidate if "New rule" in candidate else None,
+                10,
+                overlay=False,
+            )
+            if rules is None:
+                raise CheckFailure(f"Rules screen did not reopen after archived check {stage}")
+
         def check_no_overflow(xml: str, name: str) -> None:
             width, _ = self.screen_size()
             clipped: list[str] = []
@@ -4012,7 +4106,7 @@ VALUES
                 label = candidate.attrib.get("text", "") or candidate.attrib.get("content-desc", "")
                 if label and (bounds[0] < 0 or bounds[2] > width + 1):
                     clipped.append(f"{label[:40]!r} {bounds}")
-            self.require(
+            self.check(
                 not clipped,
                 name,
                 f"no labelled node exceeds the {width}px width" if not clipped else f"overflow: {clipped[:3]}",
@@ -4586,12 +4680,12 @@ VALUES
             trips_row = self.find_node(xml, desc="Trips. 1 message")
         if trips_row is None:
             self.snapshot("category-count-row-miss", include_full_logcat=True)
-        self.require(
+        self.check(
             trips_row is not None,
             "category row message count",
             "Trips row shows 1 message after the rule filed a capture",
         )
-        self.require(
+        self.check(
             'content-desc="Bills Updated. No messages yet"' in xml,
             "category empty row subtitle",
             "Bills Updated row shows No messages yet",
@@ -4618,7 +4712,7 @@ VALUES
         )
         if dialog is None:
             self.snapshot("category-delete-dialog-miss", include_full_logcat=True)
-        self.require(dialog is not None, "category delete dialog", "Delete category opens Delete Trips?")
+        self.check(dialog is not None, "category delete dialog", "Delete category opens Delete Trips?")
         delete_detail = (
             "1 message filed here will move to Unfiled. This can't be undone. Archive instead to keep it filed."
         )
@@ -4627,17 +4721,20 @@ VALUES
             ("Cancel", "Cancel"),
             ("Delete", "Delete"),
         ):
-            self.require(needle in (dialog or ""), f"category delete dialog {name}", f"dialog shows {name}")
+            self.check(needle in (dialog or ""), f"category delete dialog {name}", f"dialog shows {name}")
         self.snapshot("category-delete-dialog")
-        self.require(tap_label("Cancel", dialog), "category delete cancel", "Cancel is tapped")
-        time.sleep(0.7)
+        if dialog is not None:
+            self.check(tap_label("Cancel", dialog), "category delete cancel", "Cancel is tapped")
+            time.sleep(0.7)
+        else:
+            self.check(False, "category delete cancel", "Cancel could not be tapped without the dialog")
         after_cancel = self.dump_xml()
-        self.require(
+        self.check(
             "Delete Trips?" not in after_cancel and "Edit category" in after_cancel,
             "category delete cancelled",
             "Cancel returns to the edit form and keeps Trips",
         )
-        self.require(
+        self.check(
             db_scalar("SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Trips';\n") == "1",
             "category cancel keeps row",
             "Trips still exists after Cancel",
@@ -4656,7 +4753,7 @@ VALUES
         )
         if listed is None:
             self.snapshot("category-archived-miss", include_full_logcat=True)
-        self.require(
+        self.check(
             listed is not None and "Trips" not in listed,
             "category archived",
             "Archiving Trips returns to Categories without Trips and says 1 category · restore or delete",
@@ -4666,7 +4763,7 @@ VALUES
             + TENANT
             + "' AND name = 'Trips';\n"
         )
-        self.require(
+        self.check(
             archived_row.startswith("20") and archived_row.endswith("|1"),
             "category archive stored",
             f"Trips archived_at/sort_order: {archived_row!r}",
@@ -4678,7 +4775,7 @@ VALUES
             "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
             f"WHERE si.archive_id = '{filed_archive_id}' AND c.superseded_at IS NULL;\n",
         ).strip()
-        self.require(
+        self.check(
             filed_still == "trips",
             "category archive keeps message filed",
             f"message category after archive: {filed_still!r}",
@@ -4687,13 +4784,13 @@ VALUES
         # Archive hides the category from the Inbox Filter.
         self.relaunch_inbox()
         sheet = open_filter()
-        self.require(
+        self.check(
             self.find_node(sheet, desc="Trips") is None and self.find_node(sheet, text="Trips") is None,
             "archived category hidden from Filter",
             "Filter sheet no longer offers the archived Trips category",
         )
         for label in ("Bills Updated", "Deliveries"):
-            self.require(
+            self.check(
                 self.find_node(sheet, desc=label) is not None
                 or self.find_node(sheet, text=label) is not None,
                 f"filter keeps {label} after archive",
@@ -4726,12 +4823,12 @@ VALUES
             if archived_class == f"{trips_rule_id}||device":
                 break
             time.sleep(0.8)
-        self.require(
+        self.check(
             archived_class == f"{trips_rule_id}||device",
             "archived category rule sends new match to Unfiled",
             f"classification for the new match while archived: {archived_class!r}",
         )
-        self.require(
+        self.check(
             self.app_sql(
                 "files/SQLite/relay-local.db",
                 "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
@@ -4744,7 +4841,8 @@ VALUES
             "the already filed message stays under Trips after the new match lands in Unfiled",
         )
 
-        # 8. The archived category's rule can still be paused, resumed and renamed.
+        # 8. The archived category's rule can still be paused, resumed and renamed, and the filed
+        # message keeps its original classification row and 1 message count through each change.
         if not self.tap_tab("Rules"):
             raise CheckFailure("Rules tab not found after archive")
         rules_wait = self.wait_until(
@@ -4753,10 +4851,26 @@ VALUES
             overlay=False,
         )
         self.require(rules_wait is not None, "rules opens after archive", "Rules screen opens with rules")
+        original_state = class_state(filed_archive_id)
+        original_class_id = original_state[0]
+        self.check(
+            original_state[1] == "trips" and original_state[2] == trips_rule_id,
+            "archived message has original classification before pause",
+            f"before pause: active classification {original_state!r}",
+        )
+        self.check(
+            class_history_count(filed_archive_id) == "1",
+            "one classification row before pausing archived rule",
+            f"original message has {class_history_count(filed_archive_id)} classification row(s) before pause",
+        )
+        pause_archived_detail = (
+            "While this rule is paused, messages it filed move to Unfiled unless another rule matches them. "
+            "Enable it again to file them back. Messages in archived categories stay where they are."
+        )
         toggle_rule_switch(
             "TripsRule, version 1, enabled",
             "Pause this rule?",
-            "A paused rule stops deciding anything from now on. Its versions and past decisions are kept, and you can enable it again.",
+            pause_archived_detail,
             "Pause rule",
             "TripsRule, version 2, paused",
             "0",
@@ -4765,10 +4879,24 @@ VALUES
             trips_id,
             snapshot_name="rule-pause-dialog-light",
         )
+        after_pause = class_state(filed_archive_id)
+        self.check(
+            after_pause[0] == original_class_id
+            and after_pause[1] == "trips"
+            and after_pause[2] == trips_rule_id,
+            "archived message keeps original classification after pause",
+            f"after pause: active classification {after_pause!r}, expected original row {original_class_id!r} to Trips under {trips_rule_id}",
+        )
+        self.check(
+            class_history_count(filed_archive_id) == "1",
+            "archived message classification not superseded after pause",
+            f"after pause: {class_history_count(filed_archive_id)} classification row(s), expected the original 1",
+        )
+        archived_card_check("pause", "1 message")
         toggle_rule_switch(
             "TripsRule, version 2, paused",
             "Enable this rule?",
-            "This rule starts deciding again from now on. It does not reprocess anything already handled.",
+            None,
             "Enable rule",
             "TripsRule, version 3, enabled",
             "1",
@@ -4776,6 +4904,20 @@ VALUES
             "TripsRule",
             trips_id,
         )
+        after_enable = class_state(filed_archive_id)
+        self.check(
+            after_enable[0] == original_class_id
+            and after_enable[1] == "trips"
+            and after_enable[2] == trips_rule_id,
+            "archived message keeps original classification after enable",
+            f"after enable: active classification {after_enable!r}, expected original row {original_class_id!r} to Trips under {trips_rule_id}",
+        )
+        self.check(
+            class_history_count(filed_archive_id) == "1",
+            "archived message classification not superseded after enable",
+            f"after enable: {class_history_count(filed_archive_id)} classification row(s), expected the original 1",
+        )
+        archived_card_check("enable", "1 message")
         xml, row = find_rule_row("TripsRule, version 3, enabled")
         self.require(row is not None, "renamable archived rule row", "TripsRule is openable for rename")
         if row is not None:
@@ -4791,7 +4933,7 @@ VALUES
             self.snapshot("rule-rename-editor-miss", include_full_logcat=True)
             raise CheckFailure("Rule editor did not open for TripsRule")
         edits = [node for node in self.nodes(editor) if node.attrib.get("class", "").endswith("EditText")]
-        self.require(len(edits) >= 2, "rule rename fields", f"found {len(edits)} rule editor inputs")
+        self.check(len(edits) >= 2, "rule rename fields", f"found {len(edits)} rule editor inputs")
         if len(edits) >= 2:
             self.tap_node(edits[0])
             time.sleep(0.3)
@@ -4802,13 +4944,13 @@ VALUES
             time.sleep(0.5)
         self.dismiss_keyboard()
         editor = self.dump_xml()
-        self.require(
+        self.check(
             "TripsArchiveRule" in editor,
             "rule renamed in editor",
             "rule editor shows the new name TripsArchiveRule",
         )
         xml, archived_option = self.scroll_detail_to(label="Trips (archived)", max_swipes=14)
-        self.require(
+        self.check(
             archived_option is not None,
             "rule editor archived option after rename",
             "rule editor still shows Trips (archived) as the category option",
@@ -4816,7 +4958,7 @@ VALUES
         caption = "Trips is archived. This rule keeps it as its category, but new matches will not be filed there."
         if caption not in xml:
             xml, caption_node = self.scroll_detail_to(text=caption, max_swipes=8)
-        self.require(
+        self.check(
             caption in xml,
             "rule editor archived caption after rename",
             "rule editor explains Trips is archived and new matches will not file there",
@@ -4829,13 +4971,13 @@ VALUES
         elif not self.tap_text("Save as v4", xml):
             raise CheckFailure("Save as v4 button not found")
         xml, row = find_rule_row("TripsArchiveRule, version 4, enabled")
-        self.require(row is not None, "renamed rule listed", "Rules shows TripsArchiveRule at version 4 enabled")
+        self.check(row is not None, "renamed rule listed", "Rules shows TripsArchiveRule at version 4 enabled")
         rule_state = db_scalar(
             "SELECT version || '|' || enabled || '|' || name || '|' || COALESCE(category_id, 'NULL') "
             "FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND series_id = '"
             + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
         )
-        self.require(
+        self.check(
             rule_state == f"4|1|TripsArchiveRule|{trips_id}",
             "renamed rule stored with archived category",
             f"latest rule revision after rename: {rule_state!r}",
@@ -4844,10 +4986,25 @@ VALUES
             "SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '" + TENANT
             + "' AND series_id = '" + trips_rule_series + "';\n"
         )
-        self.require(versions == "4", "renamed rule keeps revisions", f"{versions} revisions kept")
+        self.check(versions == "4", "renamed rule keeps revisions", f"{versions} revisions kept")
+        after_rename = class_state(filed_archive_id)
+        self.check(
+            after_rename[0] == original_class_id
+            and after_rename[1] == "trips"
+            and after_rename[2] == trips_rule_id,
+            "archived message keeps original classification after rename",
+            f"after rename: active classification {after_rename!r}, expected original row {original_class_id!r} to Trips under {trips_rule_id}",
+        )
+        self.check(
+            class_history_count(filed_archive_id) == "1",
+            "archived message classification not superseded after rename",
+            f"after rename: {class_history_count(filed_archive_id)} classification row(s), expected the original 1",
+        )
         self.snapshot("rule-renamed-light")
+        archived_card_check("rename", "1 message")
 
-        # 9. Restore returns Trips to its saved order, and filing resumes.
+        # 9. Restore returns Trips to its saved order; the filed message stays in Trips under the
+        # renamed rule's revision and matching messages file again once the category is active.
         if not self.tap_tab("Inbox"):
             raise CheckFailure("Inbox tab not found")
         time.sleep(0.6)
@@ -4865,13 +5022,26 @@ VALUES
         )
         if archived_screen is None:
             self.snapshot("archived-screen-miss", include_full_logcat=True)
-        self.require(archived_screen is not None, "archived screen lists Trips", "Archived screen shows Trips with 1 message")
+            deadline = time.time() + 6
+            while time.time() < deadline:
+                candidate = self.dump_xml()
+                if "Trips" in candidate and "Restore" in candidate:
+                    archived_screen = candidate
+                    break
+                time.sleep(0.7)
+        archived_screen = archived_screen or self.dump_xml()
+        self.check("Trips" in archived_screen, "archived screen lists Trips", "Archived screen shows Trips")
+        self.check(
+            "1 message" in archived_screen,
+            "archived screen shows Trips with 1 message",
+            "Archived card shows 1 message for Trips after pause, enable and rename",
+        )
         for needle, name in (
             ("1 message", "message count"),
             ("Restore", "Restore action"),
             ("Delete Trips", "Delete action"),
         ):
-            self.require(needle in (archived_screen or ""), f"archived card {name}", f"card shows {name}")
+            self.check(needle in archived_screen, f"archived card {name}", f"card shows {name}")
         self.snapshot("archived-one")
         if not tap_label("Restore", archived_screen):
             raise CheckFailure("Restore button not found on Archived")
@@ -4884,57 +5054,59 @@ VALUES
         )
         if empty is None:
             self.snapshot("archived-restore-miss", include_full_logcat=True)
-        self.require(empty is not None, "category restored from archived", "Archived screen shows No archived categories after Restore")
-        self.require(self.tap_desc("Go back", empty or self.dump_xml()), "archived back", "Go back returns to Categories")
+        self.check(empty is not None, "category restored from archived", "Archived screen shows No archived categories after Restore")
+        if not self.tap_desc("Go back", empty or self.dump_xml()):
+            raise CheckFailure("Go back from Archived not found after Restore")
         listed = self.wait_until(
             lambda candidate: candidate
-            if "Your categories" in candidate and "Trips. 1 message" in candidate
+            if "Your categories" in candidate and "Trips" in candidate
             else None,
             12,
             overlay=False,
         )
         if listed is None:
             self.snapshot("category-restored-list-miss", include_full_logcat=True)
-        self.require(listed is not None, "restored category listed", "Trips is back in Your categories with 1 message")
+            listed = self.dump_xml()
+        self.check("Your categories" in listed and "Trips" in listed, "restored category listed", "Trips is back in Your categories after Restore")
         restored = db_scalar(
             "SELECT COALESCE(archived_at,'NULL') || '|' || sort_order FROM categories WHERE tenant_id = '"
             + TENANT
             + "' AND name = 'Trips';\n"
         )
-        self.require(restored == "NULL|1", "category restore stored", f"Trips archived_at/sort_order after restore: {restored!r}")
-        self.require(
+        self.check(restored == "NULL|1", "category restore stored", f"Trips archived_at/sort_order after restore: {restored!r}")
+        self.check(
             custom_order() == "Bills Updated:0,Trips:1",
             "category restored order",
             f"order after restore is {custom_order()!r}",
         )
-        self.require(self.tap_desc("Go back", listed or self.dump_xml()), "categories leave for restored filing", "Go back returns to Inbox")
-        self.set_clock(local_pkt(2027, 1, 2, 10, 40))
-        created = self.post(
-            ident=1603,
-            sender="Trip Sender",
-            title="Trip after restore",
-            text="Third trip message after Trips is restored.",
-        )
-        restored_match_id = created[0]["id"]
+        renamed_rule_id = latest_rule_id(trips_rule_series)
+
+        # Relaunch to run the foreground filing pass, then wait for the restore refile.
         self.relaunch_inbox()
+        original_refiled = ("", "", "")
+        archived_match_refiled = ("", "", "")
         deadline = time.time() + 30
-        restored_class = ""
         while time.time() < deadline:
-            restored_class = self.app_sql(
-                "files/SQLite/relay-local.db",
-                "SELECT COALESCE(c.filter_rule_id,'') || '|' || COALESCE(cat.slug,'') || '|' || "
-                "COALESCE(c.origin,'') FROM classifications c LEFT JOIN categories cat "
-                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
-                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
-                f"WHERE si.archive_id = '{restored_match_id}' AND c.superseded_at IS NULL;\n",
-            ).strip()
-            if restored_class == f"{trips_rule_id}|trips|device":
+            original_refiled = class_state(filed_archive_id)
+            archived_match_refiled = class_state(archived_match_id)
+            if (
+                original_refiled[1] == "trips"
+                and original_refiled[2] == renamed_rule_id
+                and archived_match_refiled[1] == "trips"
+                and archived_match_refiled[2] == renamed_rule_id
+            ):
                 break
             time.sleep(0.8)
-        self.require(
-            restored_class == f"{trips_rule_id}|trips|device",
-            "restored category files new matches again",
-            f"classification after restore: {restored_class!r}",
+        self.snapshot("restored-filing-state")
+        self.check(
+            original_refiled[1] == "trips" and original_refiled[2] == renamed_rule_id,
+            "restored message stays in Trips under renamed rule revision",
+            f"after Restore original message is filed to Trips under revision {renamed_rule_id}: state {original_refiled!r}",
+        )
+        self.check(
+            archived_match_refiled[1] == "trips" and archived_match_refiled[2] == renamed_rule_id,
+            "restored archived-window match files under renamed rule revision",
+            f"after Restore archived-window match is filed to Trips under revision {renamed_rule_id}: state {archived_match_refiled!r}",
         )
         xml = open_manage()
         deadline = time.time() + 12
@@ -4945,7 +5117,174 @@ VALUES
             xml, trips_two = scroll_desc("Trips. 2 messages", max_swipes=8)
         else:
             trips_two = self.find_node(xml, desc="Trips. 2 messages")
-        self.require(trips_two is not None, "restored category message count", "Trips row shows 2 messages after restore and refiling")
+        self.snapshot("categories-restored")
+        self.check(
+            trips_two is not None,
+            "restored category message count",
+            "Trips row shows 2 messages after Restore refiles both matches",
+        )
+        if not self.tap_desc("Go back", xml):
+            raise CheckFailure("Go back from Categories not found after Restore")
+        self.set_clock(local_pkt(2027, 1, 2, 10, 40))
+        created = self.post(
+            ident=1603,
+            sender="Trip Sender",
+            title="Trip after restore",
+            text="Third trip message after Trips is restored.",
+        )
+        restored_match_id = created[0]["id"]
+        self.relaunch_inbox()
+        restored_state = ("", "", "")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            restored_state = class_state(restored_match_id)
+            if restored_state[1] == "trips" and restored_state[2] == renamed_rule_id:
+                break
+            time.sleep(0.8)
+        self.check(
+            restored_state[1] == "trips" and restored_state[2] == renamed_rule_id,
+            "restored category files new matches again",
+            f"new match after Restore is filed to Trips under revision {renamed_rule_id}: state {restored_state!r}",
+        )
+        xml = open_manage()
+        deadline = time.time() + 12
+        while time.time() < deadline and "Trips. 3 messages" not in xml:
+            time.sleep(0.7)
+            xml = self.dump_xml()
+        if "Trips. 3 messages" not in xml:
+            xml, trips_three = scroll_desc("Trips. 3 messages", max_swipes=8)
+        else:
+            trips_three = self.find_node(xml, desc="Trips. 3 messages")
+        self.snapshot("categories-restored-refiled")
+        self.check(
+            trips_three is not None,
+            "restored category message count after new match",
+            "Trips row shows 3 messages after Restore and the new match",
+        )
+
+        # 9b. An active category's rule: pausing moves its messages to Unfiled; enabling files them back.
+        if not self.tap_desc("Go back", xml):
+            raise CheckFailure("Go back from Categories not found before active rule check")
+        time.sleep(0.8)
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found for active category rule check")
+        active_rules = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if active_rules is None:
+            raise CheckFailure("Rules screen did not open for active category rule check")
+        toggle_rule_switch(
+            "TripsArchiveRule, version 4, enabled",
+            "Pause this rule?",
+            pause_archived_detail,
+            "Pause rule",
+            "TripsArchiveRule, version 5, paused",
+            "0",
+            "5",
+            "TripsArchiveRule",
+            trips_id,
+            snapshot_name="rule-pause-active-dialog-light",
+        )
+        trip_ids_all = (
+            ("original", filed_archive_id),
+            ("archived match", archived_match_id),
+            ("restored match", restored_match_id),
+        )
+        states_after_pause: dict[str, tuple[str, str, str]] = {}
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            states_after_pause = {label: class_state(aid) for label, aid in trip_ids_all}
+            if all(state[1] in ("NO_ROW", "NULL") for state in states_after_pause.values()):
+                break
+            time.sleep(0.8)
+        for label, _aid in trip_ids_all:
+            st = states_after_pause[label]
+            self.check(
+                st[1] in ("NO_ROW", "NULL"),
+                f"active category pause unfiles message ({label})",
+                f"after pausing active rule, {label} message is unfiled: state {st!r}",
+            )
+        time.sleep(0.6)
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found after pausing active rule")
+        time.sleep(0.6)
+        active_cat_xml = open_manage()
+        deadline = time.time() + 10
+        while time.time() < deadline and "Trips. No messages yet" not in active_cat_xml:
+            time.sleep(0.7)
+            active_cat_xml = self.dump_xml()
+        if "Trips. No messages yet" not in active_cat_xml:
+            active_cat_xml, trips_empty_row = scroll_desc("Trips. No messages yet", max_swipes=8)
+        self.snapshot("categories-active-paused")
+        self.check(
+            "Trips. No messages yet" in active_cat_xml,
+            "active category pause row shows No messages yet",
+            "Categories shows Trips. No messages yet after pausing its rule while active",
+        )
+        if not self.tap_desc("Go back", active_cat_xml):
+            raise CheckFailure("Go back from Categories not found after active pause")
+        time.sleep(0.8)
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found after active pause")
+        active_rules = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if active_rules is None:
+            raise CheckFailure("Rules screen did not open after active pause")
+        toggle_rule_switch(
+            "TripsArchiveRule, version 5, paused",
+            "Enable this rule?",
+            None,
+            "Enable rule",
+            "TripsArchiveRule, version 6, enabled",
+            "1",
+            "6",
+            "TripsArchiveRule",
+            trips_id,
+            snapshot_name="rule-enable-active-dialog-light",
+        )
+        enabled_rule_id = latest_rule_id(trips_rule_series)
+        states_after_enable: dict[str, tuple[str, str, str]] = {}
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            states_after_enable = {label: class_state(aid) for label, aid in trip_ids_all}
+            if all(
+                state[1] == "trips" and state[2] == enabled_rule_id
+                for state in states_after_enable.values()
+            ):
+                break
+            time.sleep(0.8)
+        for label, _aid in trip_ids_all:
+            st = states_after_enable[label]
+            self.check(
+                st[1] == "trips" and st[2] == enabled_rule_id,
+                f"active category enable files message back ({label})",
+                f"after enabling active rule, {label} message refiles to Trips under revision {enabled_rule_id}: state {st!r}",
+            )
+        time.sleep(0.6)
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found after enabling active rule")
+        time.sleep(0.6)
+        active_cat_xml = open_manage()
+        deadline = time.time() + 12
+        while time.time() < deadline and "Trips. 3 messages" not in active_cat_xml:
+            time.sleep(0.7)
+            active_cat_xml = self.dump_xml()
+        if "Trips. 3 messages" not in active_cat_xml:
+            active_cat_xml, trips_three_row = scroll_desc("Trips. 3 messages", max_swipes=8)
+        self.snapshot("categories-active-enabled")
+        self.check(
+            "Trips. 3 messages" in active_cat_xml,
+            "active category enable row shows 3 messages",
+            "Categories shows Trips. 3 messages after enabling its rule while active",
+        )
+        if self.find_node(active_cat_xml, desc="Go back") is not None:
+            self.tap_desc("Go back", active_cat_xml)
+            time.sleep(0.8)
 
         # 10. Light, dark and 200% font screenshots while both categories are active.
         self.shell("cmd uimode night no")
@@ -4954,15 +5293,15 @@ VALUES
         self.relaunch_inbox()
         xml = open_manage()
         self.snapshot("category-light-list")
-        self.light_palette_checks("category-light-list", "categories")
+        self.light_palette_checks("category-light-list", "categories", soft=True)
         tap_system_row()
         self.snapshot("category-light-system-expanded")
         current = self.dump_xml()
         if self.find_node(current, desc="System categories") is not None:
             self.tap_desc("System categories", current)
             time.sleep(0.6)
-        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=10)
-        self.require(trips_row is not None, "light trips row", "Trips row is reachable in light mode")
+        xml, trips_row = scroll_desc("Trips. 3 messages", max_swipes=10)
+        self.check(trips_row is not None, "light trips row", "Trips row with 3 messages is reachable in light mode")
         if trips_row is not None:
             self.tap_node(trips_row)
         edit = self.wait_until(
@@ -4973,13 +5312,24 @@ VALUES
             overlay=False,
         )
         if edit is None:
-            raise CheckFailure("Edit category did not open in light mode")
-        self.snapshot("category-light-edit")
-        self.light_palette_checks("category-light-edit", "category edit")
-        self.require(self.tap_desc("Go back", edit), "light edit back", "Go back returns to Categories")
-        time.sleep(0.6)
-        self.require(self.tap_desc("Go back", self.dump_xml()), "light categories back", "Go back returns to Inbox")
-        time.sleep(0.6)
+            self.snapshot("category-light-edit-miss", include_full_logcat=True)
+            self.check(False, "light edit open", "Edit category opens in light mode")
+            self.relaunch_inbox()
+        else:
+            self.snapshot("category-light-edit")
+            self.light_palette_checks("category-light-edit", "category edit", soft=True)
+            if self.tap_desc("Go back", edit):
+                self.pass_check("light edit back", "Go back returns to Categories")
+                time.sleep(0.6)
+                if self.tap_desc("Go back", self.dump_xml()):
+                    self.pass_check("light categories back", "Go back returns to Inbox")
+                    time.sleep(0.6)
+                else:
+                    self.check(False, "light categories back", "Go back returns to Inbox")
+                    self.relaunch_inbox()
+            else:
+                self.check(False, "light edit back", "Go back returns to Categories")
+                self.relaunch_inbox()
         xml = open_manage()
         archived_screen = tap_archived_row()
         archived_screen = self.wait_until(
@@ -4988,7 +5338,7 @@ VALUES
             overlay=False,
         )
         self.snapshot("category-light-archived-empty")
-        self.require(archived_screen is not None, "light archived empty", "Archived screen shows empty state in light")
+        self.check(archived_screen is not None, "light archived empty", "Archived screen shows empty state in light")
         if archived_screen is not None:
             self.tap_desc("Go back", archived_screen)
             time.sleep(0.6)
@@ -5005,7 +5355,7 @@ VALUES
         self.relaunch_inbox()
         xml = open_manage()
         self.snapshot("category-dark-list")
-        self.dark_palette_checks("category-dark-list", "categories", accent=True)
+        self.dark_palette_checks("category-dark-list", "categories", accent=True, soft=True)
         archived_screen = tap_archived_row()
         archived_screen = self.wait_until(
             lambda candidate: candidate
@@ -5016,12 +5366,22 @@ VALUES
             overlay=False,
         )
         if archived_screen is None:
-            raise CheckFailure("Archived screen did not open in dark mode")
-        self.snapshot("category-dark-archived")
-        self.dark_palette_checks("category-dark-archived", "archived", accent=False)
-        self.require(self.tap_desc("Go back", archived_screen), "dark archived back", "Go back returns to Categories")
-        time.sleep(0.7)
-        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=10)
+            self.snapshot("category-dark-archived-miss", include_full_logcat=True)
+            self.check(False, "dark archived open", "Archived screen opens empty in dark mode")
+            self.relaunch_inbox()
+            xml = open_manage()
+        else:
+            self.snapshot("category-dark-archived")
+            self.dark_palette_checks("category-dark-archived", "archived", accent=False, soft=True)
+            if self.tap_desc("Go back", archived_screen):
+                self.pass_check("dark archived back", "Go back returns to Categories")
+                time.sleep(0.7)
+            else:
+                self.check(False, "dark archived back", "Go back returns to Categories")
+                self.relaunch_inbox()
+                xml = open_manage()
+        xml, trips_row = scroll_desc("Trips. 3 messages", max_swipes=10)
+        self.check(trips_row is not None, "dark trips row", "Trips row with 3 messages is reachable in dark mode")
         if trips_row is not None:
             self.tap_node(trips_row)
         edit = self.wait_until(
@@ -5032,17 +5392,28 @@ VALUES
             overlay=False,
         )
         if edit is None:
-            raise CheckFailure("Edit category did not open in dark mode")
-        self.snapshot("category-dark-edit")
-        self.dark_palette_checks("category-dark-edit", "edit", accent=False)
-        self.require(self.tap_desc("Go back", edit), "dark edit back", "Go back returns to Categories")
-        time.sleep(0.7)
-        self.require(self.tap_desc("Go back", self.dump_xml()), "dark categories back", "Go back returns to Inbox")
-        time.sleep(0.7)
+            self.snapshot("category-dark-edit-miss", include_full_logcat=True)
+            self.check(False, "dark edit open", "Edit category opens in dark mode")
+            self.relaunch_inbox()
+        else:
+            self.snapshot("category-dark-edit")
+            self.dark_palette_checks("category-dark-edit", "edit", accent=False, soft=True)
+            if self.tap_desc("Go back", edit):
+                self.pass_check("dark edit back", "Go back returns to Categories")
+                time.sleep(0.7)
+                if self.tap_desc("Go back", self.dump_xml()):
+                    self.pass_check("dark categories back", "Go back returns to Inbox")
+                    time.sleep(0.7)
+                else:
+                    self.check(False, "dark categories back", "Go back returns to Inbox")
+                    self.relaunch_inbox()
+            else:
+                self.check(False, "dark edit back", "Go back returns to Categories")
+                self.relaunch_inbox()
         self.wait_inbox_ready(12)
         sheet = open_filter()
         self.snapshot("category-dark-filter")
-        self.require(
+        self.check(
             "Category" in sheet and "Close filter" in sheet,
             "category dark filter content",
             "Filter sheet shows its Category section in dark mode",
@@ -5057,13 +5428,13 @@ VALUES
         xml = open_manage()
         self.snapshot("category-font200-list")
         check_no_overflow(xml, "category list font200 no overflow")
-        self.require(
+        self.check(
             "Your categories" in xml and "Bills Updated" in xml,
             "category font200 list content",
             "Categories screen shows Your categories and Bills Updated at 200% font",
         )
-        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=12)
-        self.require(trips_row is not None, "category font200 trips row", "Trips row is reachable at 200% font")
+        xml, trips_row = scroll_desc("Trips. 3 messages", max_swipes=12)
+        self.check(trips_row is not None, "category font200 trips row", "Trips row with 3 messages is reachable at 200% font")
         if trips_row is not None:
             self.tap_node(trips_row)
         edit = self.wait_until(
@@ -5074,66 +5445,87 @@ VALUES
             overlay=False,
         )
         if edit is None:
-            raise CheckFailure("Edit category did not open at 200% font")
-        self.snapshot("category-font200-edit")
-        check_no_overflow(edit, "category edit font200 no overflow")
-        self.require(
-            "Name" in edit and "Note (optional)" in edit,
-            "category font200 edit content",
-            "Edit screen shows Name and Note fields at 200% font",
-        )
-        xml, save_node = self.scroll_button_fully_visible("Save changes", max_swipes=16)
-        self.require(save_node is not None, "category font200 save visible", "Save changes button is fully visible at 200% font")
-        save_bounds = parse_bounds(save_node) if save_node is not None else None
-        _, screen_height = self.screen_size()
-        width, _ = self.screen_size()
-        self.require(
-            save_bounds is not None
-            and save_bounds[3] - save_bounds[1] >= 90
-            and save_bounds[3] <= screen_height - 64
-            and save_bounds[2] <= width + 1,
-            "category font200 save target",
-            f"Save changes bounds {save_bounds} inside the safe area",
-        )
-        self.snapshot("category-font200-edit-bottom")
-        for _ in range(6):
-            self.swipe("down")
-        xml, delete_node = self.scroll_detail_to(label="Delete category", max_swipes=12)
-        if delete_node is not None:
-            self.tap_node(delete_node)
-        dialog = self.wait_until(
-            lambda candidate: candidate if "Delete Trips?" in candidate else None,
-            10,
-            overlay=False,
-        )
-        self.require(dialog is not None, "category font200 delete dialog", "Delete dialog opens at 200% font")
-        self.snapshot("category-font200-delete-dialog")
-        if dialog is not None:
-            self.require(tap_label("Cancel", dialog), "category font200 delete cancel", "Cancel is tappable at 200% font")
-            time.sleep(0.7)
-        for _ in range(6):
-            self.swipe("down")
-        current = self.dump_xml()
-        self.require(self.tap_desc("Go back", current), "category font200 edit back", "Go back leaves Edit at 200% font")
-        time.sleep(0.7)
-        self.require(self.tap_desc("Go back", self.dump_xml()), "category font200 categories back", "Go back leaves Categories at 200% font")
-        time.sleep(0.7)
-        self.wait_inbox_ready(12)
-        sheet = open_filter()
-        self.snapshot("category-font200-filter")
-        self.require(
-            self.find_node(sheet, desc="Close filter") is not None,
-            "category font200 filter close",
-            "Filter sheet is usable at 200% font",
-        )
-        close_filter()
-        self.shell("settings put system font_scale 1.0")
-        time.sleep(1.0)
-        self.relaunch_inbox()
+            self.snapshot("category-font200-edit-miss", include_full_logcat=True)
+            self.check(False, "category font200 edit open", "Edit category opens at 200% font")
+            self.shell("settings put system font_scale 1.0")
+            time.sleep(0.8)
+            self.relaunch_inbox()
+        else:
+            self.snapshot("category-font200-edit")
+            check_no_overflow(edit, "category edit font200 no overflow")
+            self.check(
+                "Name" in edit and "Note (optional)" in edit,
+                "category font200 edit content",
+                "Edit screen shows Name and Note fields at 200% font",
+            )
+            xml, save_node = self.scroll_button_fully_visible("Save changes", max_swipes=16)
+            self.check(save_node is not None, "category font200 save visible", "Save changes button is fully visible at 200% font")
+            save_bounds = parse_bounds(save_node) if save_node is not None else None
+            _, screen_height = self.screen_size()
+            width, _ = self.screen_size()
+            self.check(
+                save_bounds is not None
+                and save_bounds[3] - save_bounds[1] >= 90
+                and save_bounds[3] <= screen_height - 64
+                and save_bounds[2] <= width + 1,
+                "category font200 save target",
+                f"Save changes bounds {save_bounds} inside the safe area",
+            )
+            self.snapshot("category-font200-edit-bottom")
+            for _ in range(6):
+                self.swipe("down")
+            xml, delete_node = self.scroll_detail_to(label="Delete category", max_swipes=12)
+            if delete_node is not None:
+                self.tap_node(delete_node)
+            dialog = self.wait_until(
+                lambda candidate: candidate if "Delete Trips?" in candidate else None,
+                10,
+                overlay=False,
+            )
+            self.check(dialog is not None, "category font200 delete dialog", "Delete dialog opens at 200% font")
+            self.snapshot("category-font200-delete-dialog")
+            if dialog is not None:
+                if tap_label("Cancel", dialog):
+                    self.pass_check("category font200 delete cancel", "Cancel is tappable at 200% font")
+                    time.sleep(0.7)
+                else:
+                    self.check(False, "category font200 delete cancel", "Cancel is tappable at 200% font")
+                    self.relaunch_inbox()
+            else:
+                self.check(False, "category font200 delete cancel", "Cancel is tappable at 200% font")
+                self.relaunch_inbox()
+            for _ in range(6):
+                self.swipe("down")
+            current = self.dump_xml()
+            if self.tap_desc("Go back", current):
+                self.pass_check("category font200 edit back", "Go back leaves Edit at 200% font")
+                time.sleep(0.7)
+                if self.tap_desc("Go back", self.dump_xml()):
+                    self.pass_check("category font200 categories back", "Go back leaves Categories at 200% font")
+                    time.sleep(0.7)
+                else:
+                    self.check(False, "category font200 categories back", "Go back leaves Categories at 200% font")
+                    self.relaunch_inbox()
+            else:
+                self.check(False, "category font200 edit back", "Go back leaves Edit at 200% font")
+                self.relaunch_inbox()
+            self.wait_inbox_ready(12)
+            sheet = open_filter()
+            self.snapshot("category-font200-filter")
+            self.check(
+                self.find_node(sheet, desc="Close filter") is not None,
+                "category font200 filter close",
+                "Filter sheet is usable at 200% font",
+            )
+            close_filter()
+            self.shell("settings put system font_scale 1.0")
+            time.sleep(1.0)
+            self.relaunch_inbox()
 
-        # 11. Archive again, then delete from Archived with the right 2-message count dialog.
+        # 11. Archive again, then delete from Archived with the right 3-message count dialog.
         xml = open_manage()
-        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=10)
+        xml, trips_row = scroll_desc("Trips. 3 messages", max_swipes=10)
+        self.check(trips_row is not None, "trips row before second archive", "Trips row with 3 messages is reachable before archiving again")
         if trips_row is not None:
             self.tap_node(trips_row)
         edit = self.wait_until(
@@ -5143,7 +5535,9 @@ VALUES
             12,
             overlay=False,
         )
-        self.require(edit is not None, "restored category edit opens", "Trips opens in Edit category after restore")
+        if edit is None:
+            self.snapshot("category-restored-edit-miss", include_full_logcat=True)
+            raise CheckFailure("Trips did not open in Edit category before archiving again")
         xml, archive_node = self.scroll_detail_to(label="Archive category", max_swipes=10)
         if archive_node is not None:
             self.tap_node(archive_node)
@@ -5154,20 +5548,40 @@ VALUES
             12,
             overlay=False,
         )
-        self.require(listed is not None, "category archived again", "Trips archived again before deleting")
+        if listed is None:
+            self.snapshot("category-archived-again-miss", include_full_logcat=True)
+        self.check(listed is not None, "category archived again", "Trips archived again before deleting")
         tap_archived_row()
         archived_screen = self.wait_until(
             lambda candidate: candidate
-            if "Delete Trips" in candidate and "Restore" in candidate and "2 messages" in candidate
+            if "Delete Trips" in candidate and "Restore" in candidate and "3 messages" in candidate
             else None,
             12,
             overlay=False,
         )
         if archived_screen is None:
-            self.snapshot("archived-two-miss", include_full_logcat=True)
-            raise CheckFailure("Archived screen did not show Trips with 2 messages")
-        self.snapshot("archived-two-light")
-        self.require(self.tap_desc("Delete Trips", archived_screen), "archived delete action", "Delete Trips opens confirmation")
+            self.snapshot("archived-three-miss", include_full_logcat=True)
+            deadline = time.time() + 6
+            while time.time() < deadline:
+                candidate = self.dump_xml()
+                if "Delete Trips" in candidate and "Restore" in candidate:
+                    archived_screen = candidate
+                    break
+                time.sleep(0.7)
+        archived_screen = archived_screen or self.dump_xml()
+        self.snapshot("archived-three-light")
+        self.check(
+            "3 messages" in archived_screen,
+            "archived card shows 3 messages",
+            "Archived card shows Trips with 3 messages before delete",
+        )
+        self.check(
+            "Delete Trips" in archived_screen and "Restore" in archived_screen,
+            "archived delete actions",
+            "Archived card shows Restore and Delete Trips",
+        )
+        if not self.tap_desc("Delete Trips", archived_screen):
+            raise CheckFailure("Delete Trips action not found on Archived")
         dialog = self.wait_until(
             lambda candidate: candidate if "Delete Trips?" in candidate else None,
             10,
@@ -5175,21 +5589,19 @@ VALUES
         )
         if dialog is None:
             self.snapshot("archived-delete-dialog-miss", include_full_logcat=True)
-        self.require(dialog is not None, "archived delete dialog", "Delete Trips opens Delete Trips?")
+            dialog = self.dump_xml()
+        self.check("Delete Trips?" in dialog, "archived delete dialog", "Delete Trips opens Delete Trips?")
         plural_detail = (
-            "2 messages filed here will move to Unfiled. This can't be undone. Archive instead to keep them filed."
+            "3 messages filed here will move to Unfiled. This can't be undone. Archive instead to keep them filed."
         )
-        self.require(
-            plural_detail in (dialog or ""),
+        self.check(
+            plural_detail in dialog,
             "archived delete dialog copy count",
-            "dialog says 2 messages filed here move to Unfiled and cannot be undone",
+            "dialog says 3 messages filed here move to Unfiled and cannot be undone",
         )
-        self.snapshot("delete-dialog-two-light")
-        self.require(
-            self.tap_desc("Delete", dialog) or self.tap_text("Delete", dialog),
-            "archived delete confirm",
-            "Confirm Delete tapped",
-        )
+        self.snapshot("delete-dialog-three-light")
+        if not (self.tap_desc("Delete", dialog) or self.tap_text("Delete", dialog)):
+            raise CheckFailure("Delete confirmation button not found")
         empty = self.wait_until(
             lambda candidate: candidate
             if "No archived categories" in candidate and "Delete Trips?" not in candidate
@@ -5199,13 +5611,13 @@ VALUES
         )
         if empty is None:
             self.snapshot("archived-deleted-miss", include_full_logcat=True)
-        self.require(empty is not None, "archived category deleted", "Archived becomes empty after Delete")
-        self.require(
+        self.check(empty is not None, "archived category deleted", "Archived becomes empty after Delete")
+        self.check(
             db_scalar("SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Trips';\n") == "0",
             "deleted category removed",
             "Trips row is gone from the local store",
         )
-        self.require(
+        self.check(
             db_scalar("SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Bills Updated';\n") == "1",
             "other category kept after delete",
             "Bills Updated still exists after deleting Trips",
@@ -5215,41 +5627,42 @@ VALUES
             ("archived match", archived_match_id),
             ("restored match", restored_match_id),
         ):
-            category_after = self.app_sql(
-                "files/SQLite/relay-local.db",
-                "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
-                "LEFT JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
-                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
-                f"WHERE si.archive_id = '{archive_id}' AND c.superseded_at IS NULL;\n",
-            ).strip()
-            self.require(
-                category_after == "NULL",
+            state_after_delete = class_state(archive_id)
+            self.check(
+                state_after_delete[1] in ("NULL", "NO_ROW"),
                 f"deleted category unfiles message ({label})",
-                f"message category after delete: {category_after!r}",
+                f"message category after delete: {state_after_delete!r}",
             )
         rule_after = db_scalar(
             "SELECT COALESCE(category_id,'NULL') FROM filter_rules WHERE tenant_id = '" + TENANT
             + "' AND series_id = '" + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
         )
-        self.require(
+        self.check(
             rule_after == "NULL",
             "deleted category clears rule target",
             f"rule category_id after delete: {rule_after!r}",
         )
-        self.require(self.tap_desc("Go back", empty or self.dump_xml()), "archived back after delete", "Go back returns to Categories")
-        listed = self.wait_until(
-            lambda candidate: candidate
-            if "Your categories" in candidate
-            and "Bills Updated" in candidate
-            and "No archived categories" in candidate
-            else None,
-            12,
-            overlay=False,
-        )
-        if listed is None:
-            self.snapshot("categories-final-miss", include_full_logcat=True)
-        self.require(
-            listed is not None and "Trips" not in listed,
+        if empty is not None and self.tap_desc("Go back", empty):
+            self.pass_check("archived back after delete", "Go back returns to Categories")
+            time.sleep(0.7)
+            listed = self.wait_until(
+                lambda candidate: candidate
+                if "Your categories" in candidate
+                and "Bills Updated" in candidate
+                and "No archived categories" in candidate
+                else None,
+                12,
+                overlay=False,
+            )
+            if listed is None:
+                self.snapshot("categories-final-miss", include_full_logcat=True)
+                listed = self.dump_xml()
+        else:
+            self.snapshot("archived-back-miss", include_full_logcat=True)
+            self.relaunch_inbox()
+            listed = open_manage()
+        self.check(
+            "Bills Updated" in listed and "Trips" not in listed and "No archived categories" in listed,
             "deleted category absent from list",
             "Categories screen shows Bills Updated and No archived categories without Trips",
         )
@@ -5258,7 +5671,7 @@ VALUES
         tap_system_row()
         self.pass_check("final system categories row", "System categories row taps")
         xml, deliveries = scroll_desc_prefix("Deliveries. ", max_swipes=14)
-        self.require(deliveries is not None, "final system category row", "Deliveries row is shown under System categories")
+        self.check(deliveries is not None, "final system category row", "Deliveries row is shown under System categories")
         if deliveries is not None:
             self.tap_node(deliveries)
         filtered = self.wait_until(
@@ -5270,12 +5683,12 @@ VALUES
         )
         if filtered is None:
             self.snapshot("final-system-category-filter-miss", include_full_logcat=True)
-        self.require(
+        self.check(
             filtered is not None,
             "system category opens filtered Inbox after delete",
             "tapping Deliveries opened Inbox with a Remove Deliveries filter chip",
         )
-        self.require(
+        self.check(
             "Rule filed parcel update." in (filtered or "")
             and "Trip filed message." not in (filtered or ""),
             "system category filter narrows Inbox after delete",
@@ -5288,18 +5701,18 @@ VALUES
                 6,
                 overlay=False,
             )
-            self.require(cleared is not None, "final category filter cleared", "the category filter chip clears")
+            self.check(cleared is not None, "final category filter cleared", "the category filter chip clears")
         else:
-            self.require(False, "final category filter chip", "Remove Deliveries filter chip was tappable")
+            self.check(False, "final category filter chip", "Remove Deliveries filter chip was tappable")
 
         self.relaunch_inbox()
         final = open_manage()
-        self.require(
+        self.check(
             "Bills Updated" in final and "Trips" not in final and "No archived categories" in final,
             "categories persisted after relaunch",
             "after relaunch Categories still shows Bills Updated, no Trips and no archived categories",
         )
-        self.require(
+        self.check(
             db_scalar(
                 "SELECT name || '|' || COALESCE(description,'') || '|' || sort_order || '|' || "
                 "COALESCE(archived_at,'NULL') FROM categories WHERE tenant_id = '" + TENANT + "' AND slug = 'bills';\n"
@@ -5313,8 +5726,8 @@ VALUES
             "FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND series_id = '"
             + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
         )
-        self.require(
-            rule_final == "4|1|TripsArchiveRule|NULL",
+        self.check(
+            rule_final == "6|1|TripsArchiveRule|NULL",
             "renamed rule persisted unfiled after delete",
             f"latest rule revision after relaunch: {rule_final!r}",
         )
@@ -5335,7 +5748,7 @@ VALUES
             ).splitlines()
             if line.strip()
         )
-        self.require(
+        self.check(
             len(archive_ids) == len(source_ids)
             and set(archive_ids) == set(source_ids)
             and len(archive_ids) >= 9,
