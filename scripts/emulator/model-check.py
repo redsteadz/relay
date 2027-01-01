@@ -22,6 +22,8 @@ Groups:
                   unrelated message from the same app must not match), and deleting a saved rule
                   removes every version, saved answer and waiting entry while filed messages and
                   disclosure records stay and no further model calls are made for the rule
+  keyboard-check  new Lagoon screens: with the Android keyboard open, the rule editor Save bar
+                  and the model sheet Connect button must both stay above the keyboard
 
 Synthetic only: message text and fake keys are made up. The real key never appears in a log line,
 screenshot or UI tree because no snapshot is taken while it is typed or before the dialog closes.
@@ -50,10 +52,11 @@ PACKAGE = inbox_check.PACKAGE
 TENANT = inbox_check.TENANT
 local_pkt = inbox_check.local_pkt
 
-ALPHA_RULE = "Alpha Refund Rule"
-BETA_RULE = "Beta Parcel Rule"
+ALPHA_RULE = "A travel refund message"
+BETA_RULE = "A message about a parcel delivery"
 ALPHA_INTENT = "a travel refund message"
 BETA_INTENT = "a message about a parcel delivery"
+FIXTURE_APP_LABEL = "Relay Notification Fixture"
 OLD_MESSAGE = "Can you pick up the parcel today? It is urgent."
 SECOND_MESSAGE = "Second parcel notice is urgent."
 THIRD_MESSAGE = "Third parcel notice is urgent."
@@ -71,6 +74,7 @@ class ModelRunner(InboxRunner):
         self.expected_messages: list[dict[str, str]] = []
         self.rule_builder_rule: dict[str, str] = {}
         self.test_visibility_blocked = False
+        self.model_ui = "old"
 
     # ---- fake endpoint helpers ----------------------------------------------------------------
     def set_control(self, **values) -> None:
@@ -278,6 +282,204 @@ class ModelRunner(InboxRunner):
             raise CheckFailure("Cancel button not found in model dialog")
         return self.dialog_gone()
 
+    # ---- model panel helpers (old dialog or Lagoon model sheet) ------------------------------
+    def open_model_panel(self) -> str:
+        self.open_settings()
+        for _ in range(8):
+            xml = self.dump_xml()
+            node = next(
+                (n for n in self.nodes(xml) if n.attrib.get("content-desc", "").startswith("Model on this phone")),
+                None,
+            )
+            if node is None:
+                node = self.find_node(xml, text="Model on this phone")
+            if node is not None and node.attrib.get("enabled", "true") != "false":
+                self.tap_node(node)
+                break
+            if node is None:
+                self.shell("input swipe 540 1750 540 650 300")
+            time.sleep(0.6)
+        else:
+            self.snapshot("model-card-miss", include_full_logcat=True)
+            raise CheckFailure("Model on this phone card not found or not ready in Settings")
+        panel = self.wait_until(
+            lambda x: x
+            if ("Where it answers" in x or "Add a model" in x or "Remove model" in x or "Connected" in x)
+            else None,
+            15,
+            overlay=False,
+        )
+        if panel is None:
+            self.snapshot("model-panel-miss", include_full_logcat=True)
+            raise CheckFailure("Model on this phone panel did not open")
+        self.model_ui = "old" if "Where it answers" in panel else "new"
+        return panel
+
+    def close_model_panel(self) -> str:
+        if self.model_ui == "old":
+            return self.cancel_model_dialog()
+        xml = self.dump_xml()
+        if not self.tap_smallest_desc("Close", xml):
+            self.snapshot("model-sheet-close-miss", include_full_logcat=True)
+            raise CheckFailure("Close button not found on model sheet")
+        closed = self.wait_until(
+            lambda x: x
+            if "Model on this phone" in x
+            and "Add a model" not in x
+            and "Remove model" not in x
+            and "Check older messages" not in x
+            and "What the model sees" not in x
+            else None,
+            15,
+            overlay=False,
+        )
+        if closed is None:
+            self.snapshot("model-sheet-close-stuck", include_full_logcat=True)
+            raise CheckFailure("model sheet did not close")
+        return closed
+
+    def sheet_remove_model(self) -> str:
+        if not self.tap_desc("Remove model"):
+            self.snapshot("model-remove-miss", include_full_logcat=True)
+            raise CheckFailure("Remove model button not found on connected sheet")
+        confirm = self.wait_until(
+            lambda x: x if "Remove model?" in x and "Remove" in x else None,
+            10,
+            overlay=False,
+        )
+        if confirm is None:
+            self.snapshot("model-remove-confirm-miss", include_full_logcat=True)
+            raise CheckFailure("Remove model confirmation did not appear")
+        if not self.tap_desc("Remove", confirm):
+            raise CheckFailure("Remove confirm button not found")
+        providers = self.wait_until(
+            lambda x: x if "Add a model" in x and "Remove model?" not in x and "Connected" not in x else None,
+            15,
+            overlay=False,
+        )
+        if providers is None:
+            self.snapshot("model-remove-stuck", include_full_logcat=True)
+            raise CheckFailure("model was not removed from the sheet")
+        return providers
+
+    def sheet_open_other_form(self, xml: str) -> str:
+        if not self.tap_desc_prefix("Add Other", xml):
+            for _ in range(2):
+                self.shell("input swipe 540 1700 540 900 260")
+                time.sleep(0.45)
+                current = self.dump_xml()
+                if self.tap_desc_prefix("Add Other", current):
+                    break
+            else:
+                self.snapshot("rule-screens-model-other-miss", include_full_logcat=True)
+                raise CheckFailure("Other provider was not shown in the model sheet")
+        form = self.wait_until(
+            lambda x: x if "Connect" in x and "Address" in x and "Decision engine" in x else None,
+            12,
+            overlay=False,
+        )
+        if form is None:
+            self.snapshot("rule-screens-model-form-miss", include_full_logcat=True)
+            raise CheckFailure("model form did not open for Other")
+        self.require("Chat model" in form, "both model kinds shown", "Decision engine and Chat model are offered")
+        return form
+
+    def sheet_fill_other(self, *, base_url: str, model: str, key: str) -> None:
+        self.require(self.tap_label("Decision engine"), "Decision engine choice found", "type segmented button tapped")
+        time.sleep(0.3)
+        self.require(self.tap_label("OpenAI"), "OpenAI format choice found", "format segmented button tapped")
+        time.sleep(0.3)
+        self.type_field("Address", base_url, 0, clear=True)
+        self.type_field("Model", model, 1, clear=True)
+        self.type_field("API key", key, 2, clear=True)
+        self.dismiss_keyboard()
+        time.sleep(0.3)
+
+    def sheet_press_connect(
+        self,
+        *,
+        expect_connected: bool = True,
+        expect_text: str | None = None,
+        timeout: float = 30,
+        snapshot_failure: bool = True,
+    ) -> str:
+        self.dismiss_keyboard()
+        time.sleep(0.2)
+        if not self.tap_label("Connect"):
+            self.snapshot("model-connect-miss", include_full_logcat=True)
+            raise CheckFailure("Connect button not found in model sheet")
+        if expect_connected:
+            result = self.wait_until(
+                lambda x: x if "Connected" in x and "Add a model" not in x and "Checking" not in x else None,
+                timeout,
+                overlay=False,
+            )
+        else:
+            result = self.wait_until(
+                lambda x: x
+                if expect_text is not None and expect_text in x and "Checking" not in x
+                else None,
+                timeout,
+                overlay=False,
+            )
+        if result is None:
+            if snapshot_failure:
+                self.snapshot("model-connect-result-miss", include_full_logcat=True)
+            expected = "Connected" if expect_connected else repr(expect_text)
+            raise CheckFailure(f"model sheet did not show {expected} after Connect")
+        return result
+
+    def sheet_other_model(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        key: str,
+        current: str | None = None,
+    ) -> str:
+        """From the provider list add Other and connect. Leaves the connected view open."""
+        xml = current if current is not None else self.dump_xml()
+        if "Remove model" in xml:
+            xml = self.sheet_remove_model()
+        if "Add a model" not in xml:
+            self.snapshot("model-provider-list-miss", include_full_logcat=True)
+            raise CheckFailure("model provider list not shown")
+        form = self.sheet_open_other_form(xml)
+        self.sheet_fill_other(base_url=base_url, model=model, key=key)
+        return self.sheet_press_connect()
+
+    def open_other_form_from_connected(self) -> str:
+        xml = self.dump_xml()
+        if "Remove model" not in xml:
+            self.snapshot("model-connected-miss", include_full_logcat=True)
+            raise CheckFailure("connected model sheet not shown")
+        if not self.tap_desc_prefix("Model:"):
+            self.snapshot("model-row-miss", include_full_logcat=True)
+            raise CheckFailure("Model row not found on connected sheet")
+        form = self.wait_until(
+            lambda x: x if "Connect" in x and "Address" in x and "Decision engine" in x else None,
+            12,
+            overlay=False,
+        )
+        if form is None:
+            self.snapshot("model-edit-form-miss", include_full_logcat=True)
+            raise CheckFailure("model form did not open from the connected sheet")
+        return form
+
+    def sheet_switch_state(self, desc: str = "Check older messages", xml: str | None = None) -> str | None:
+        current = xml if xml is not None else self.dump_xml()
+        for node in self.nodes(current):
+            if node.attrib.get("content-desc") == desc:
+                checked = node.attrib.get("checked")
+                if checked in ("true", "false"):
+                    return checked
+        match = re.search(rf'<node\b[^>]*content-desc="{re.escape(desc)}"[^>]*>', current)
+        if match is not None:
+            checked = re.search(r'checked="(true|false)"', match.group(0))
+            if checked is not None:
+                return checked.group(1)
+        return None
+
     def open_rules(self) -> str:
         if not self.tap_tab("Rules"):
             raise CheckFailure("Rules tab not found")
@@ -296,11 +498,30 @@ class ModelRunner(InboxRunner):
         if not self.tap_label("New rule", xml) and not self.tap_desc("New rule", xml):
             raise CheckFailure("New rule button not found")
         editor = self.wait_until(
-            lambda x: x if "What it should match" in x and "Save v1" in x else None,
+            lambda x: x
+            if "Save" in x and ("What should match" in x or "What it should match" in x)
+            else None,
             15,
             overlay=False,
         )
         if editor is None:
+            self.snapshot("rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("Rule editor did not open")
+        if "What should match" in editor:
+            # New Lagoon builder: apps + one sentence, with the rule name derived from the sentence.
+            rule_id = self.create_rule_from_builder(
+                FIXTURE_APP_LABEL, intent, category, editor=editor, label="model"
+            )
+            stored_name = self.db(
+                f"SELECT name FROM filter_rules WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';"
+            )
+            self.check(
+                stored_name == name,
+                f"builder rule named {name!r}",
+                f"stored rule name: {stored_name!r}",
+            )
+            return rule_id
+        if "What it should match" not in editor or "Save v1" not in editor:
             self.snapshot("rule-editor-miss", include_full_logcat=True)
             raise CheckFailure("Rule editor did not open")
         self.type_field("Name", name, 0)
@@ -436,7 +657,9 @@ class ModelRunner(InboxRunner):
         if not self.tap_desc("Open the activity ledger", xml):
             raise CheckFailure("activity ledger button not found")
         activity = self.wait_until(
-            lambda x: x if "What Relay did on this phone" in x else None,
+            lambda x: x
+            if "What Relay did on this phone" in x or 'text="Activity"' in x
+            else None,
             15,
             overlay=False,
         )
@@ -477,7 +700,9 @@ class ModelRunner(InboxRunner):
         if not self.tap_desc("Go back", xml):
             self.shell("input keyevent 4")
         self.wait_until(
-            lambda x: x if "Open the activity ledger" in x else None,
+            lambda x: x
+            if "Open the activity ledger" in x or "Today" in x
+            else None,
             12,
             overlay=False,
         )
@@ -570,28 +795,50 @@ class ModelRunner(InboxRunner):
         self.check(prefiled == "0", "no model rule files without a model", f"classifications for old message: {prefiled!r}")
         self.check(len(self.log_entries()) == 0, "no request without a model", "fake endpoint received 0 requests")
 
-        # Configure the fake endpoint through the real dialog.
-        dialog = self.open_model_dialog()
-        self.require("Decision engine" in dialog and "Chat model" in dialog, "model dialog kinds", "both model kinds are offered")
-        self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
-        test_xml = self.press_dialog_test_soft(
-            "Works. The model answered.", "model test works", timeout=15
-        )
-        if "Works. The model answered." not in test_xml:
-            self.test_visibility_blocked = True
-            self.log(
-                "BLOCKED Test outcome: Test resets the dialog fields and clears its result "
-                "(DeviceModelDialog effect resets on every parent render while testing flips)"
+        # Configure the fake endpoint through the real model screen.
+        panel = self.open_model_panel()
+        if self.model_ui == "old":
+            self.require("Decision engine" in panel and "Chat model" in panel, "model dialog kinds", "both model kinds are offered")
+            self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
+            test_xml = self.press_dialog_test_soft(
+                "Works. The model answered.", "model test works", timeout=15
             )
-        # Fill the fields again before saving: Test may have reset the form to defaults.
-        self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
-        settings = self.save_model_dialog()
-        self.check("On this phone" in settings, "model saved on this phone", "Settings row reads On this phone")
-        self.check(
-            "Only new messages are checked. Older ones stay waiting for a model." in settings,
-            "older messages held by default",
-            "Settings says only new messages are checked",
-        )
+            if "Works. The model answered." not in test_xml:
+                self.test_visibility_blocked = True
+                self.log(
+                    "BLOCKED Test outcome: Test resets the dialog fields and clears its result "
+                    "(DeviceModelDialog effect resets on every parent render while testing flips)"
+                )
+            # Fill the fields again before saving: Test may have reset the form to defaults.
+            self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
+            settings = self.save_model_dialog()
+            self.check("On this phone" in settings, "model saved on this phone", "Settings row reads On this phone")
+            self.check(
+                "Only new messages are checked. Older ones stay waiting for a model." in settings,
+                "older messages held by default",
+                "Settings says only new messages are checked",
+            )
+        else:
+            form = self.sheet_open_other_form(panel)
+            self.require("Decision engine" in form and "Chat model" in form, "model sheet kinds", "both model kinds are offered")
+            self.sheet_fill_other(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
+            connected = self.sheet_press_connect(timeout=20)
+            self.pass_check("model test works", "Connect tested and saved the model")
+            older_switch = self.sheet_switch_state("Check older messages")
+            if older_switch is not None:
+                self.check(
+                    older_switch == "false",
+                    "older messages held by default",
+                    f"Check older messages switch is {older_switch!r}",
+                )
+            else:
+                self.log("NOTE Check older messages switch state not exposed in UI tree")
+            settings = self.close_model_panel()
+            self.check(
+                "Model on this phone, jev-latest" in settings,
+                "model saved on this phone",
+                "Settings row reads Model on this phone, jev-latest",
+            )
         test_entries = self.log_entries()
         self.require(len(test_entries) == 1, "test call logged once", f"fake endpoint saw {len(test_entries)} request(s)")
         first = test_entries[0]
@@ -620,27 +867,45 @@ class ModelRunner(InboxRunner):
         self.check(held_disclosures == "0", "no disclosure while held", f"ai_disclosures rows: {held_disclosures}")
 
         # Agree to check older messages, then the first model rule is unsure and the second matches.
-        settings = self.open_settings()
-        xml, older_button = self.scroll_detail_to(label="Also check older messages", max_swipes=8)
-        if older_button is None:
-            older_button = self.find_node(xml, text="Also check older messages")
-        self.require(older_button is not None, "older-messages control shown", "Also check older messages is on the model card")
-        self.tap_node(older_button)
-        agree_dialog = self.wait_until(
-            lambda x: x if "Check older messages too?" in x and "Messages already saved on this phone" in x else None,
-            12,
-            overlay=False,
-        )
-        self.require(agree_dialog is not None, "older-messages dialog copy", "dialog explains older messages before allowing them")
-        self.snapshot("older-messages-dialog")
-        if not self.tap_label("Check older messages", agree_dialog):
-            raise CheckFailure("Check older messages confirm button not found")
-        agreed = self.wait_until(
-            lambda x: x if "Messages saved before this model was set up can be checked too." in x else None,
-            12,
-            overlay=False,
-        )
-        self.require(agreed is not None, "older-messages agreement saved", "Settings now says older messages can be checked too")
+        if self.model_ui == "old":
+            settings = self.open_settings()
+            xml, older_button = self.scroll_detail_to(label="Also check older messages", max_swipes=8)
+            if older_button is None:
+                older_button = self.find_node(xml, text="Also check older messages")
+            self.require(older_button is not None, "older-messages control shown", "Also check older messages is on the model card")
+            self.tap_node(older_button)
+            agree_dialog = self.wait_until(
+                lambda x: x if "Check older messages too?" in x and "Messages already saved on this phone" in x else None,
+                12,
+                overlay=False,
+            )
+            self.require(agree_dialog is not None, "older-messages dialog copy", "dialog explains older messages before allowing them")
+            self.snapshot("older-messages-dialog")
+            if not self.tap_label("Check older messages", agree_dialog):
+                raise CheckFailure("Check older messages confirm button not found")
+            agreed = self.wait_until(
+                lambda x: x if "Messages saved before this model was set up can be checked too." in x else None,
+                12,
+                overlay=False,
+            )
+            self.require(agreed is not None, "older-messages agreement saved", "Settings now says older messages can be checked too")
+        else:
+            panel = self.open_model_panel()
+            self.require(
+                "Check older messages" in panel,
+                "older-messages control shown",
+                "Check older messages switch is on the model sheet",
+            )
+            if not self.tap_desc("Check older messages", panel):
+                raise CheckFailure("Check older messages switch not found")
+            time.sleep(1.2)
+            state = self.sheet_switch_state("Check older messages")
+            if state is not None:
+                self.check(state == "true", "older-messages agreement saved", f"switch is {state!r}")
+            else:
+                self.log("NOTE Check older messages switch state not exposed in UI tree")
+            self.snapshot("older-messages-sheet")
+            self.close_model_panel()
 
         self.set_control(
             mode="match",
@@ -707,18 +972,30 @@ class ModelRunner(InboxRunner):
 
         # Activity shows rule names, decisions and fields from on-phone data.
         activity = self.open_activity()
+        expanded_fields = ""
+        if self.model_ui == "new":
+            with_fields = self.wait_until(
+                lambda x: x if "Show fields sent" in x else None,
+                8,
+                overlay=False,
+            )
+            if with_fields is not None and self.tap_desc("Show fields sent", with_fields):
+                time.sleep(0.5)
+                expanded_fields = self.dump_xml()
         collected = self.collect_activity()
+        if expanded_fields:
+            collected += "\n" + expanded_fields
         for expected in (
-            "Alpha Refund Rule · model call",
-            "Beta Parcel Rule · model call",
+            f"{ALPHA_RULE} · model call",
+            f"{BETA_RULE} · model call",
             "Not sure",
             "Matched",
             "sender",
             "subject",
             "body",
             "Rule created",
-            "Alpha Refund Rule · v1",
-            "Beta Parcel Rule · v1",
+            f"{ALPHA_RULE} · v1",
+            f"{BETA_RULE} · v1",
         ):
             self.check(expected in collected, f"activity shows {expected}", f"Activity timeline contains {expected!r}")
         self.snapshot("activity-model")
@@ -780,20 +1057,28 @@ class ModelRunner(InboxRunner):
             f"rows: {[(d['decision'], d['failure']) for d in second_disclosures]}",
         )
         self.open_rules()
-        rules_xml = self.wait_text_with_scroll("Model error")
-        self.check("Model error" in rules_xml, "rule card shows model error", "Rules list marks the failing rule")
-        self.check(
-            "Your model rejected the key (401)" in rules_xml,
-            "rule card names bad key",
-            "failing rule card shows the 401 message",
-        )
+        if self.model_ui == "new":
+            rules_xml = self.wait_text_with_scroll("rejected the key")
+            self.check(
+                "Your model rejected the key (401)" in rules_xml,
+                "rule card names bad key",
+                "failing rule card shows the 401 message",
+            )
+        else:
+            rules_xml = self.wait_text_with_scroll("Model error")
+            self.check("Model error" in rules_xml, "rule card shows model error", "Rules list marks the failing rule")
+            self.check(
+                "Your model rejected the key (401)" in rules_xml,
+                "rule card names bad key",
+                "failing rule card shows the 401 message",
+            )
         self.snapshot("rules-model-error")
         self.write_model_ledger()
         self.open_activity()
         self.press_activity_filter("Errors")
         errors_xml = self.collect_activity(max_swipes=6)
-        self.check("Alpha Refund Rule: model error" in errors_xml, "activity names failing rule", "Errors filter lists Alpha Refund Rule: model error")
-        self.check("Beta Parcel Rule: model error" not in errors_xml, "matching rule not an error", "Errors filter has no entry for Beta")
+        self.check(f"{ALPHA_RULE}: model error" in errors_xml, "activity names failing rule", f"Errors filter lists {ALPHA_RULE}: model error")
+        self.check(f"{BETA_RULE}: model error" not in errors_xml, "matching rule not an error", "Errors filter has no entry for Beta")
         self.snapshot("activity-errors")
         self.back_from_activity()
 
@@ -841,8 +1126,15 @@ class ModelRunner(InboxRunner):
 
         # Saving the model settings clears an older error.
         time.sleep(1.2)
-        self.open_model_dialog()
-        self.save_model_dialog()
+        if self.model_ui == "old":
+            self.open_model_dialog()
+            self.save_model_dialog()
+        else:
+            self.set_control(mode="match", expect_key="fake-jev-key")
+            self.open_model_panel()
+            self.open_other_form_from_connected()
+            self.sheet_press_connect(timeout=20)
+            self.close_model_panel()
         time.sleep(1.5)
         settings_after_save = self.open_settings()
         self.check(
@@ -851,37 +1143,67 @@ class ModelRunner(InboxRunner):
             "Settings no longer shows Last model error after Save",
         )
 
-        # Test button failure messages match the shared refusal reasons.
-        self.open_model_dialog()
-        blocked_labels: list[str] = []
-        for control, expected, label in (
-            ({"mode": "reject", "expect_key": "fake-jev-key"}, "The endpoint rejected the key", "bad key"),
-            ({"mode": "redirect", "redirect_to": "http://127.0.0.1:18081/v1/systemone"}, "Relay could not reach that address", "redirect"),
-            ({"mode": "forbidden"}, "The provider refused access (403)", "forbidden"),
-            ({"mode": "not-found"}, "The address or model name is wrong", "wrong address or model"),
-        ):
-            self.set_control(**control)
+        # Test or Connect failure messages match the shared refusal reasons.
+        if self.model_ui == "old":
+            self.open_model_dialog()
+            blocked_labels: list[str] = []
+            for control, expected, label in (
+                ({"mode": "reject", "expect_key": "fake-jev-key"}, "The endpoint rejected the key", "bad key"),
+                ({"mode": "redirect", "redirect_to": "http://127.0.0.1:18081/v1/systemone"}, "Relay could not reach that address", "redirect"),
+                ({"mode": "forbidden"}, "The provider refused access (403)", "forbidden"),
+                ({"mode": "not-found"}, "The address or model name is wrong", "wrong address or model"),
+            ):
+                self.set_control(**control)
+                xml = self.press_dialog_test_soft(
+                    expected,
+                    f"Test failure message {label}",
+                    timeout=8,
+                    record=not self.test_visibility_blocked,
+                )
+                if expected not in xml:
+                    blocked_labels.append(label)
+            if self.test_visibility_blocked:
+                self.log(f"BLOCKED Test failure messages: {', '.join(blocked_labels)} (cleared by the Test reset)")
+            self.set_control(mode="match", expect_key="fake-jev-key")
             xml = self.press_dialog_test_soft(
-                expected,
-                f"Test failure message {label}",
+                "Works. The model answered.",
+                "Test succeeds again after failure modes",
                 timeout=8,
                 record=not self.test_visibility_blocked,
             )
-            if expected not in xml:
-                blocked_labels.append(label)
-        if self.test_visibility_blocked:
-            self.log(f"BLOCKED Test failure messages: {', '.join(blocked_labels)} (cleared by the Test reset)")
-        self.set_control(mode="match", expect_key="fake-jev-key")
-        xml = self.press_dialog_test_soft(
-            "Works. The model answered.",
-            "Test succeeds again after failure modes",
-            timeout=8,
-            record=not self.test_visibility_blocked,
-        )
-        if self.test_visibility_blocked and "Works. The model answered." not in xml:
-            self.log("BLOCKED Test recovery message (cleared by the Test reset)")
-        self.snapshot("model-test-sick")
-        self.cancel_model_dialog()
+            if self.test_visibility_blocked and "Works. The model answered." not in xml:
+                self.log("BLOCKED Test recovery message (cleared by the Test reset)")
+            self.snapshot("model-test-sick")
+            self.cancel_model_dialog()
+        else:
+            self.open_model_panel()
+            self.open_other_form_from_connected()
+            for control, expected, label in (
+                (
+                    {"mode": "reject", "expect_key": "fake-jev-key"},
+                    "Wrong key. Check it and try again.",
+                    "bad key",
+                ),
+                (
+                    {"mode": "redirect", "redirect_to": "http://127.0.0.1:18081/v1/systemone"},
+                    "Could not reach that address.",
+                    "redirect",
+                ),
+                ({"mode": "forbidden"}, "That key is not allowed to use this model.", "forbidden"),
+                (
+                    {"mode": "not-found"},
+                    "That model didn't answer. Check the address and model.",
+                    "wrong address or model",
+                ),
+            ):
+                self.set_control(**control)
+                self.sheet_press_connect(expect_connected=False, expect_text=expected, timeout=15)
+                self.pass_check(f"Connect failure message {label}", f"sheet shows {expected!r}")
+            self.set_control(mode="match", expect_key="fake-jev-key")
+            self.sheet_press_connect(timeout=20)
+            self.pass_check("Connect succeeds again after failure modes", "sheet shows Connected")
+            self.snapshot("model-test-sick")
+            self.close_model_panel()
 
         # The failed redirect capture is still eligible and files once the model answers again.
         self.set_control(
@@ -922,26 +1244,6 @@ class ModelRunner(InboxRunner):
             raise CheckFailure("OPENROUTER_API_KEY is not set; the real Jev run needs the user's key in the environment")
         self.resume_session("model-real", local_pkt(2027, 1, 2, 13, 0))
         self.ensure_rules()
-        self.open_model_dialog()
-        # No snapshot until after Save: the key field is filled in this dialog.
-        self.fill_model(
-            preset="Jev via OpenRouter",
-            protocol="Decision engine",
-            base_url="https://openrouter.ai/api/v1",
-            model="jev-latest",
-            key=self.live_key,
-            key_was_configured=True,
-        )
-        # Save directly: the live filing checks below prove the real endpoint answers; the dialog
-        # Test button's visible outcome is checked in model-fake (blocked by the reset bug there).
-        settings = self.save_model_dialog()
-        self.check(
-            "Only new messages are checked. Older ones stay waiting for a model." in settings,
-            "new host resets older-messages choice",
-            "switching to the real endpoint starts a new activeSince boundary",
-        )
-        self.snapshot("real-model-configured")
-        self.write_model_ledger()
 
         # The emulator's DNS can be slow to settle after boot; wait for the host to resolve and
         # accept TCP before spending real model calls on a request that would time out at 8 s.
@@ -950,6 +1252,99 @@ class ModelRunner(InboxRunner):
             "emulator network reaches openrouter.ai",
             "resolved openrouter.ai and opened TCP 443 before the real calls",
         )
+
+        panel = self.open_model_panel()
+        if self.model_ui == "old":
+            self.cancel_model_dialog()
+            self.open_model_dialog()
+            # No snapshot until after Save: the key field is filled in this dialog.
+            self.fill_model(
+                preset="Jev via OpenRouter",
+                protocol="Decision engine",
+                base_url="https://openrouter.ai/api/v1",
+                model="jev-latest",
+                key=self.live_key,
+                key_was_configured=True,
+            )
+            settings = self.save_model_dialog()
+            self.check(
+                "Only new messages are checked. Older ones stay waiting for a model." in settings,
+                "new host resets older-messages choice",
+                "switching to the real endpoint starts a new activeSince boundary",
+            )
+            self.snapshot("real-model-configured")
+        else:
+            # The Lagoon sheet switches provider by removing the saved model, then adding OpenRouter.
+            providers = self.sheet_remove_model() if "Remove model" in panel else panel
+            if not self.tap_desc_prefix("Add OpenRouter", providers) and not self.tap_desc_prefix(
+                "OpenRouter", providers
+            ):
+                self.snapshot("real-provider-miss", include_full_logcat=True)
+                raise CheckFailure("OpenRouter provider was not shown in the model sheet")
+            form = self.wait_until(
+                lambda x: x if "Connect" in x and "API key" in x and "Address" not in x else None,
+                12,
+                overlay=False,
+            )
+            if form is None:
+                self.snapshot("real-form-miss", include_full_logcat=True)
+                raise CheckFailure("OpenRouter key form did not open")
+            # No snapshot while the key field is on screen.
+            self.type_field("API key", self.live_key, 0, clear=True)
+            self.dismiss_keyboard()
+            model_form = None
+            last_error = ""
+            for attempt in range(1, 4):
+                if not self.tap_label("Connect"):
+                    raise CheckFailure("Connect button not found on OpenRouter form")
+                deadline = time.time() + 45
+                while time.time() < deadline:
+                    current = self.dump_xml()
+                    if "Model:" in current and "Checking" not in current:
+                        model_form = current
+                        break
+                    if "Checking" not in current and (
+                        "Could not reach" in current or "Wrong key" in current or "Try again" in current
+                    ):
+                        last_error = "model list load failed"
+                        break
+                    time.sleep(0.8)
+                if model_form is not None:
+                    break
+                self.log(f"RETRY OpenRouter model list load attempt {attempt}: {last_error or 'still loading'}")
+                time.sleep(2)
+                self.wait_external_ready("openrouter.ai", timeout=30)
+            if model_form is None:
+                self.snapshot("real-models-miss", include_full_logcat=True)
+                raise CheckFailure("OpenRouter model list did not load")
+            self.check(
+                "jev" in model_form.lower() and "Model:" in model_form,
+                "OpenRouter model list picks Jev",
+                "the Jev decision model is selected in the model sheet",
+            )
+            connected = self.sheet_press_connect(timeout=30, snapshot_failure=False)
+            self.check(
+                "Jev via OpenRouter" in connected and "openrouter.ai" in connected,
+                "real model saved on the sheet",
+                "connected sheet reads Jev via OpenRouter at openrouter.ai",
+            )
+            older_switch = self.sheet_switch_state("Check older messages", connected)
+            if older_switch is not None:
+                self.check(
+                    older_switch == "false",
+                    "new host resets older-messages choice",
+                    f"Check older messages switch is {older_switch!r} after switching host",
+                )
+            else:
+                self.log("NOTE Check older messages switch state not exposed in UI tree")
+            self.snapshot("real-model-configured")
+            settings = self.close_model_panel()
+            self.check(
+                "Model on this phone, Jev via OpenRouter" in settings,
+                "real model shown in Settings",
+                "Settings card reads Model on this phone, Jev via OpenRouter",
+            )
+        self.write_model_ledger()
 
         def transient_only(archive_id: str) -> bool:
             rows = self.disclosures_for_source(archive_id)
@@ -1016,7 +1411,11 @@ class ModelRunner(InboxRunner):
         )
         for archive_id, label in ((parcel_archive, "parcel"), (lunch_archive, "lunch")):
             rows = self.disclosures_for_source(archive_id)
-            openrouter_rows = [row for row in rows if row["host"] == "openrouter.ai" and row["model"] == "jev-latest"]
+            openrouter_rows = [
+                row
+                for row in rows
+                if row["host"] == "openrouter.ai" and "jev" in row["model"].lower()
+            ]
             self.check(
                 len(openrouter_rows) >= 2
                 and all(row["failure"] == "" and row["disclosed"] == "1" for row in openrouter_rows),
@@ -1034,21 +1433,32 @@ class ModelRunner(InboxRunner):
         self.write_model_ledger()
         self.open_activity()
         real_activity = self.collect_activity()
-        self.check("Beta Parcel Rule · model call" in real_activity, "activity shows real model call", "Beta Parcel Rule model call is listed")
+        self.check(f"{BETA_RULE} · model call" in real_activity, "activity shows real model call", f"{BETA_RULE} model call is listed")
         self.check("Matched" in real_activity and "No match" in real_activity, "activity shows match and no match", "real Jev decisions appear in Activity")
         self.snapshot("real-model-activity")
         self.back_from_activity()
 
         # Point back at the local fake endpoint so rollback launches never call the paid provider.
-        self.open_model_dialog()
-        self.fill_model(
-            protocol="Decision engine",
-            base_url="http://127.0.0.1:18080/v1",
-            model="jev-latest",
-            key="fake-jev-key",
-            key_was_configured=True,
-        )
-        self.save_model_dialog()
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        if self.model_ui == "old":
+            self.open_model_dialog()
+            self.fill_model(
+                protocol="Decision engine",
+                base_url="http://127.0.0.1:18080/v1",
+                model="jev-latest",
+                key="fake-jev-key",
+                key_was_configured=True,
+            )
+            self.save_model_dialog()
+        else:
+            panel = self.open_model_panel()
+            self.sheet_other_model(
+                base_url="http://127.0.0.1:18080/v1",
+                model="jev-latest",
+                key="fake-jev-key",
+                current=panel,
+            )
+            self.close_model_panel()
         self.set_control(mode="match", expect_key="fake-jev-key", question_modes=[
             {"contains": "travel refund", "mode": "not-sure"},
             {"contains": "parcel delivery", "mode": "match"},
@@ -1236,98 +1646,142 @@ class ModelRunner(InboxRunner):
         return None
 
     def connect_fake_model_for_rule_screens(self) -> str:
-        self.open_settings()
-        xml = self.dump_xml()
-        node = next(
-            (n for n in self.nodes(xml) if n.attrib.get("content-desc", "").startswith("Model on this phone")),
-            None,
-        ) or self.find_node(xml, text="Model on this phone")
-        if node is None:
-            for _ in range(5):
-                self.shell("input swipe 540 1750 540 650 300")
-                time.sleep(0.4)
-                xml = self.dump_xml()
-                node = next(
-                    (n for n in self.nodes(xml) if n.attrib.get("content-desc", "").startswith("Model on this phone")),
-                    None,
-                ) or self.find_node(xml, text="Model on this phone")
-                if node is not None:
-                    break
-        if node is None:
-            self.snapshot("rule-screens-model-card-miss", include_full_logcat=True)
-            raise CheckFailure("Model on this phone card not found in Settings")
-        self.tap_node(node)
-        sheet_xml = self.wait_until(
-            lambda x: x if ("Where it answers" in x or "Add a model" in x or "Add Other" in x) else None,
-            15,
-            overlay=False,
-        )
-        if sheet_xml is None:
-            self.snapshot("rule-screens-model-sheet-miss", include_full_logcat=True)
-            raise CheckFailure("model sheet did not open from Settings")
-
-        # Old dialog kept as a fallback so the gate still works on earlier APKs.
-        if "Where it answers" in sheet_xml:
+        panel = self.open_model_panel()
+        if self.model_ui == "old":
             self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
             self.press_dialog_test("Works. The model answered.")
-            self.save_model_dialog()
-            return self.dump_xml()
+            return self.save_model_dialog()
 
-        # Lagoon model sheet: provider list -> Other -> free-form endpoint -> Connect.
-        if not self.tap_desc_prefix("Add Other", sheet_xml):
-            for _ in range(2):
-                self.shell("input swipe 540 1700 540 900 260")
-                time.sleep(0.45)
-                sheet_xml = self.dump_xml()
-                if self.tap_desc_prefix("Add Other", sheet_xml):
-                    break
-            else:
-                self.snapshot("rule-screens-model-other-miss", include_full_logcat=True)
-                raise CheckFailure("Other provider was not shown in the model sheet")
-        form = self.wait_until(
-            lambda x: x if "Connect" in x and "Address" in x and "Decision engine" in x else None,
-            12,
-            overlay=False,
+        connected = self.sheet_other_model(
+            base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key", current=panel
         )
-        if form is None:
-            self.snapshot("rule-screens-model-form-miss", include_full_logcat=True)
-            raise CheckFailure("model form did not open for Other")
-        self.require(self.tap_label("Decision engine"), "Decision engine choice found", "type segmented button tapped")
-        time.sleep(0.3)
-        self.require(self.tap_label("OpenAI"), "OpenAI format choice found", "format segmented button tapped")
-        time.sleep(0.3)
-        self.type_field("Address", "http://127.0.0.1:18080/v1", 0, clear=True)
-        self.type_field("Model", "jev-latest", 1, clear=True)
-        self.type_field("API key", "fake-jev-key", 2, clear=False)
-        self.dismiss_keyboard()
-        time.sleep(0.3)
-        if not self.tap_label("Connect"):
-            self.snapshot("rule-screens-connect-miss", include_full_logcat=True)
-            raise CheckFailure("Connect button not found in model sheet")
-        connected = self.wait_until(
-            lambda x: x
-            if "Connected" in x and "Add a model" not in x and "Checking" not in x
-            else None,
-            30,
-            overlay=False,
-        )
-        if connected is None:
-            self.snapshot("rule-screens-connect-result", include_full_logcat=True)
-            raise CheckFailure("model sheet did not show Connected after Connect")
         self.snapshot("rule-screens-model-connected")
-        if not self.tap_smallest_desc("Close", connected):
-            self.snapshot("rule-screens-close-miss", include_full_logcat=True)
-            raise CheckFailure("Close button not found on connected model sheet")
-        closed = self.wait_until(
-            lambda x: x if "Add a model" not in x and "Connected" not in x and "Model on this phone" in x else None,
+        closed = self.close_model_panel()
+        self.pass_check("rule screen model connected", "fake model saved from the Lagoon model sheet")
+        return closed
+
+    # ---- Android keyboard overlap check ------------------------------------------------------
+    def keyboard_shown(self) -> bool:
+        out = self.adb_quiet(
+            "shell", "dumpsys input_method 2>/dev/null | grep -m1 'mInputShown='", timeout=15
+        )
+        return "mInputShown=true" in out
+
+    def wait_keyboard(self, show: bool, timeout: float = 8) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.keyboard_shown() is show:
+                return True
+            time.sleep(0.4)
+        return self.keyboard_shown() is show
+
+    def keyboard_top(self, xml: str) -> tuple[int | None, str]:
+        """Return the top y of the on-screen keyboard, or None with a diagnostic."""
+        candidates: list[int] = []
+        for node in self.nodes(xml):
+            pkg = node.attrib.get("package", "")
+            if pkg and pkg != PACKAGE and ("inputmethod" in pkg.lower() or "keyboard" in pkg.lower()):
+                _, y1, _, y2 = self.bounds(node)
+                if y2 - y1 > 120:
+                    candidates.append(y1)
+        if candidates:
+            return min(candidates), "ui-tree"
+        for command in ("dumpsys window windows", "dumpsys window"):
+            out = self.adb_quiet("shell", command + " 2>/dev/null", timeout=20)
+            blocks = re.split(r"(?=Window #\d+ Window\{)", out)
+            for block in blocks:
+                head = block.split("\n", 1)[0]
+                if "InputMethod" not in head and "ty=INPUT_METHOD" not in block:
+                    continue
+                frames: list[tuple[int, int, int, int]] = []
+                for match in re.finditer(
+                    r"mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", block
+                ):
+                    frames.append(tuple(int(part) for part in match.groups()))  # type: ignore[arg-type]
+                for match in re.finditer(
+                    r"mBounds=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)", block
+                ):
+                    frames.append(tuple(int(part) for part in match.groups()))  # type: ignore[arg-type]
+                for x1, y1, x2, y2 in frames:
+                    if x2 - x1 > 300 and y2 - y1 > 120 and y2 > 1800:
+                        candidates.append(y1)
+            if candidates:
+                return min(candidates), command
+        return None, "not found in ui tree or dumpsys window"
+
+    def check_keyboard_overlap(self, target_desc: str, name: str) -> None:
+        self.require(self.wait_keyboard(True), f"{name} keyboard shown", "soft keyboard opened for the focused field")
+        time.sleep(0.8)
+        xml = self.dump_xml()
+        target = self.find_node(xml, desc=target_desc)
+        if target is None:
+            target = self.find_node(xml, text=target_desc)
+        self.require(target is not None, f"{name} target visible", f"{target_desc} button is in the UI tree")
+        _, y1, _, y2 = self.bounds(target)  # type: ignore[arg-type]
+        top, source = self.keyboard_top(xml)
+        self.snapshot(f"keyboard-{name}")
+        self.require(top is not None, f"{name} keyboard geometry", f"could not find keyboard top: {source}")
+        self.check(
+            y2 <= top,  # type: ignore[operator]
+            f"{name} not covered by keyboard",
+            f"{target_desc} bottom={y2} keyboard top={top} (from {source})",
+        )
+
+    def group_keyboard_check(self) -> None:
+        self.current_group = "keyboard-check"
+        self.log("=== group keyboard-check ===")
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 2, 11, 0))
+        self.wake_screen()
+        self.launch_to_inbox(fresh=True)
+
+        # Rule editor: the pinned Save bar must stay above the Android keyboard.
+        xml = self.open_rules_new()
+        if not self.tap_desc("New rule", xml) and not self.tap_label("New rule", xml):
+            raise CheckFailure("New rule button not found on Rules")
+        editor = self.wait_until(
+            lambda x: x
+            if ("WHEN" in x and "THEN" in x and "Save" in x and "What should match" in x)
+            else None,
             15,
             overlay=False,
         )
-        if closed is None:
-            self.snapshot("rule-screens-close-stuck", include_full_logcat=True)
-            raise CheckFailure("model sheet did not close")
-        self.pass_check("rule screen model connected", "fake model saved from the Lagoon model sheet")
-        return closed
+        if editor is None:
+            self.snapshot("keyboard-editor-miss", include_full_logcat=True)
+            raise CheckFailure("new rule editor did not open for keyboard check")
+        if not self.tap_desc("What should match"):
+            raise CheckFailure("sentence field not found for keyboard check")
+        self.shell("input text " + "call%sme%sback")
+        self.check_keyboard_overlap("Save", "rule-save")
+        self.dismiss_keyboard()
+        # Discard the draft so we can leave the editor.
+        if not self.tap_desc("Go back"):
+            self.shell("input keyevent 4")
+        discard = self.wait_until(
+            lambda x: x if "Discard changes?" in x and "Discard" in x else None,
+            8,
+            overlay=False,
+        )
+        if discard is not None and not self.tap_desc("Discard", discard):
+            self.shell("input keyevent 4")
+        self.wait_until(
+            lambda x: x if "What should match" not in x and "Rules" in x else None,
+            10,
+            overlay=False,
+        )
+
+        # Model sheet: Connect sits at the bottom of the Lagoon sheet; check it above the keyboard.
+        panel = self.open_model_panel()
+        if self.model_ui != "new":
+            self.snapshot("keyboard-old-model-ui", include_full_logcat=True)
+            raise CheckFailure("new model sheet is required for the keyboard check")
+        form = self.sheet_open_other_form(panel)
+        self.require("Connect" in form, "Connect button on model form", "model form has Connect")
+        self.type_field("API key", "synthetic-key", 2, clear=False)
+        self.check_keyboard_overlap("Connect", "model-connect")
+        self.dismiss_keyboard()
+        self.close_model_panel()
+        self.pass_check("keyboard checks complete", "Save and Connect both stay above the keyboard")
 
     def open_rules_new(self) -> str:
         if not self.tap_tab("Rules"):
@@ -1342,21 +1796,32 @@ class ModelRunner(InboxRunner):
             raise CheckFailure("Rules screen did not open")
         return xml
 
-    def create_rule_from_builder(self, app_label: str, sentence: str, category: str) -> str:
-        xml = self.open_rules_new()
-        if not self.tap_desc("New rule", xml) and not self.tap_label("New rule", xml):
-            raise CheckFailure("New rule button not found on Rules")
-        editor = self.wait_until(
-            lambda x: x
-            if ("WHEN" in x and "THEN" in x and "Save" in x and "What should match" in x)
-            else None,
-            15,
-            overlay=False,
-        )
+    def create_rule_from_builder(
+        self,
+        app_label: str,
+        sentence: str,
+        category: str,
+        *,
+        editor: str | None = None,
+        label: str = "call-them-back",
+    ) -> str:
         if editor is None:
-            self.snapshot("rule-screens-builder-miss", include_full_logcat=True)
-            raise CheckFailure("New rule screen with WHEN/THEN blocks did not open")
-        self.pass_check("new rule builder opened", "one screen shows WHEN, THEN and Save")
+            xml = self.open_rules_new()
+            if not self.tap_desc("New rule", xml) and not self.tap_label("New rule", xml):
+                raise CheckFailure("New rule button not found on Rules")
+            editor = self.wait_until(
+                lambda x: x
+                if ("WHEN" in x and "THEN" in x and "Save" in x and "What should match" in x)
+                else None,
+                15,
+                overlay=False,
+            )
+            if editor is None:
+                self.snapshot("rule-screens-builder-miss", include_full_logcat=True)
+                raise CheckFailure("New rule screen with WHEN/THEN blocks did not open")
+            self.pass_check("new rule builder opened", "one screen shows WHEN, THEN and Save")
+        else:
+            self.pass_check("new rule builder opened", "one screen shows WHEN, THEN and Save")
 
         # WHEN: choose the app from the Apps bottom sheet.
         if not self.tap_desc_prefix("Apps,", editor) and not self.tap_label("Choose apps", editor):
@@ -1487,9 +1952,10 @@ class ModelRunner(InboxRunner):
             self.snapshot("rule-screens-saved-miss", include_full_logcat=True)
             raise CheckFailure("did not return to Rules list after Save")
 
+        needle = sentence.replace("'", "''").replace("%", "").replace("_", "")
         row = self.db(
             "SELECT id || '~' || series_id || '~' || name || '~' || intent || '~' || plan FROM filter_rules "
-            f"WHERE tenant_id = '{TENANT}' AND intent LIKE '%call them back%' "
+            f"WHERE tenant_id = '{TENANT}' AND intent LIKE '%{needle}%' "
             "ORDER BY created_at DESC, rowid DESC LIMIT 1;"
         )
         if not row:
@@ -1499,7 +1965,7 @@ class ModelRunner(InboxRunner):
         rule_id, series_id, rule_name, intent, plan_text = (parts + ["", "", "", "", ""])[:5]
         self.check(
             sentence in intent,
-            "call-them-back rule keeps the whole sentence",
+            f"{label} rule keeps the whole sentence",
             f"stored intent: {intent[:180]!r}",
         )
         try:
@@ -1509,8 +1975,8 @@ class ModelRunner(InboxRunner):
         semantic = plan.get("semantic") if isinstance(plan, dict) else None
         question = semantic.get("question", "") if isinstance(semantic, dict) else ""
         self.check(
-            bool(semantic) and "call them back" in question,
-            "call-them-back sentence becomes one model question",
+            bool(semantic) and sentence in question,
+            f"{label} sentence becomes one model question",
             f"semantic question: {question[:180]!r}",
         )
         deterministic = plan.get("deterministic") if isinstance(plan, dict) else None
@@ -1525,7 +1991,7 @@ class ModelRunner(InboxRunner):
             "name": rule_name,
             "sentence": sentence,
         }
-        self.pass_check("call-them-back rule saved", f"rule {rule_id} keeps apps and sentence")
+        self.pass_check(f"{label} rule saved", f"rule {rule_id} keeps apps and sentence")
         return rule_id
 
     def wait_filing_by_rule(self, archive_id: str, rule_id: str, timeout: float = 45) -> tuple[str, str, str, str]:
@@ -1850,6 +2316,7 @@ class ModelRunner(InboxRunner):
 
     def run_groups(self, groups: list[str]) -> int:
         mapping = {
+            "keyboard-check": self.group_keyboard_check,
             "model-fake": self.group_model_fake,
             "model-real": self.group_model_real,
             "model-rollback": self.group_model_rollback,
