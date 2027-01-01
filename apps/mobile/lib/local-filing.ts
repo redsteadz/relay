@@ -369,8 +369,22 @@ async function fileProfile(
 ): Promise<{ changed: number; failed: number }> {
   await ensureBuiltInCategories(database, profileId);
   const revisions = await listLocalFilterRevisions(database, profileId);
-  const rules = classifiableRules(revisions);
-  const rulesKey = filingRulesKey(rules);
+  const baseRules = classifiableRules(revisions);
+  // The fingerprint follows the rule's own target so archiving a category does not re-open every
+  // already settled capture. Filing itself releases an archived target: existing classifications
+  // stay where they were filed, while a new capture matching such a rule lands in Unfiled rather
+  // than being filed into a category that has been archived.
+  const rulesKey = filingRulesKey(baseRules);
+  const archivedRows = await database.getAllAsync<{ id: string }>(
+    "SELECT id FROM categories WHERE tenant_id = ? AND archived_at IS NOT NULL",
+    [profileId],
+  );
+  const archivedIds = new Set(archivedRows.map((row) => row.id));
+  const rules = baseRules.map((rule) =>
+    rule.categoryId !== undefined && archivedIds.has(rule.categoryId)
+      ? { ...rule, categoryId: undefined }
+      : rule,
+  );
   const hasSemanticRules = rules.some((rule) => rule.plan.semantic !== undefined);
   const config = hasSemanticRules ? await readDeviceSemanticConfig(profileId) : undefined;
   const profile = await capturesForProfile(

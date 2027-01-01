@@ -700,6 +700,33 @@ describe("Bento categories, options and pages", () => {
     expect(categories.map((category) => category.label)).toEqual(["Deliveries", "Travel"]);
   });
 
+  it("keeps archived categories for their messages but not as filter choices, in saved order", () => {
+    const totals = {
+      categories: [
+        { id: "cat-work", name: "Work", slug: "work", count: 2 },
+        { id: "cat-bills", name: "Bills", slug: "bills", count: 3, archived: true },
+        { id: "cat-delivery", name: "Deliveries", slug: "delivery", count: 4 },
+      ],
+      unfiledCount: 0,
+      apps: [],
+    };
+    const summaries = summariseBentoCategoriesFromTotals(totals, [], new Map(), undefined);
+    expect(summaries.map((entry) => entry.name)).toEqual(["Work", "Bills", "Deliveries"]);
+    expect(categoryOptionsFromTotals(totals.categories).map((category) => category.label)).toEqual([
+      "Work",
+      "Deliveries",
+    ]);
+    const loaded = [
+      item({
+        id: "archived-row",
+        category: { id: "cat-bills", name: "Bills", slug: "bills" },
+      }),
+    ];
+    expect(
+      categoryOptionsFromTotals(totals.categories, loaded).map((category) => category.label),
+    ).toEqual(["Work", "Deliveries"]);
+  });
+
   it("merges pages by profile and archive id without duplicates", () => {
     const first = item({ id: "a" });
     const second = item({ id: "b" });

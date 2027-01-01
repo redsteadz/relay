@@ -1,260 +1,230 @@
-import type { Category, CategoryCreateRequest } from "@relay/contracts";
-import { router } from "expo-router";
+import type { Category } from "@relay/contracts";
+import { useRouter } from "expo-router";
 import { useState } from "react";
-import { View } from "react-native";
+import { ScrollView, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { ReceiptScreen } from "@/components/ReceiptScreen";
+import { AppText } from "@/components/ui";
+import { BentoCategoryLinkRow } from "@/features/categories/components/BentoCategoryLinkRow";
 import {
-  ActionRow,
-  AppButton,
-  AppText,
-  ConfirmationDialog,
-  ContextualNotice,
-  EditorialSurface,
-  FeedbackState,
-  LoadingState,
-  StatusMessage,
-} from "@/components/ui";
-import { CategoryCard } from "@/features/categories/components/CategoryCard";
-import { CategoryEditorDialog } from "@/features/categories/components/CategoryEditorDialog";
+  BentoCategoryLoadingRows,
+  BentoCategoryNote,
+  BentoCategorySectionLabel,
+  BentoCategoryStateCard,
+} from "@/features/categories/components/BentoCategoryStates";
+import { BentoCategoryTopBar } from "@/features/categories/components/BentoCategoryTopBar";
 import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
-import { categoryErrorMessage } from "@/features/categories/models/categoryPresentation";
+import {
+  archivedCategoriesSubtitle,
+  categoryManagementPhase,
+  categoryMessageCount,
+  systemCategoriesSubtitle,
+} from "@/features/categories/models/categoryManagementPresentation";
+import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
+import { BentoCategoryRow } from "@/features/inbox/components/bento/BentoCategoryRow";
+import { BentoCenterState } from "@/features/inbox/components/bento/BentoCenterState";
+import { useArchiveTotals } from "@/features/inbox/hooks/useArchiveVisuals";
+import {
+  categoryTone,
+  type BentoCategorySummary,
+} from "@/features/inbox/models/archiveInboxPresentation";
 import { useAuth } from "@/lib/auth-context";
-import { reportUnexpectedUiError } from "@/lib/observability";
 import { useRelayTheme } from "@/theme";
 
-function reportCategoryUiFailure(error: unknown, operation: string): void {
-  reportUnexpectedUiError(error, "ui.category_operation_failed", {
-    code: "CATEGORY_UI_OPERATION_FAILED",
-    integration: "supabase-postgrest",
-    operation,
-  });
+function categorySummary(
+  category: Category,
+  totals: Parameters<typeof categoryMessageCount>[1],
+): BentoCategorySummary {
+  const count = categoryMessageCount(category, totals);
+  return {
+    key: category.id,
+    id: category.id,
+    name: category.name,
+    slug: category.slug,
+    count,
+    appNames: [],
+    subtitle:
+      count === 0 ? "No messages yet" : `${String(count)} ${count === 1 ? "message" : "messages"}`,
+    tone: categoryTone(category),
+  };
 }
 
+/**
+ * Manage categories in Lagoon: saved on this phone, no account needed.
+ *
+ * Custom categories come first and open the shared edit form. System categories stay behind a
+ * disclosure and only show their messages; archived categories keep their messages and are
+ * restored or deleted from their own screen. Loading, empty and read failures never hide the New
+ * action or take away categories already saved.
+ */
 export default function CategoriesScreen() {
+  const router = useRouter();
   const theme = useRelayTheme();
+  const insets = useSafeAreaInsets();
+  const { bento, layout, sizes, spacing } = theme.relay;
   const { client, session } = useAuth();
   const categories = useCategoryManagement(client, session?.user.id);
-  const [editorCategory, setEditorCategory] = useState<Category | null>();
-  const [deleteTarget, setDeleteTarget] = useState<Category>();
-  const [archiveTarget, setArchiveTarget] = useState<Category>();
+  const archiveTotals = useArchiveTotals();
+  const [systemOpen, setSystemOpen] = useState(false);
 
-  async function saveCategory(request: CategoryCreateRequest) {
-    try {
-      if (editorCategory === undefined) return;
-      if (editorCategory === null) await categories.create(request);
-      else await categories.save(editorCategory, request);
-      setEditorCategory(undefined);
-    } catch (error: unknown) {
-      // The fixed category error remains visible in the editor.
-      reportCategoryUiFailure(error, "saveCategory");
-    }
+  const totals = archiveTotals.totals?.categories ?? [];
+  const phase = categoryManagementPhase({
+    activeCustomCount: categories.activeCustom.length,
+    available: categories.available,
+    hasData: categories.hasData,
+    loadError: categories.loadError,
+  });
+
+  function openNewCategory() {
+    categories.clearError();
+    router.push({ pathname: "/categories/edit" });
   }
 
-  async function archiveSelectedCategory() {
-    if (archiveTarget === undefined) return;
-    try {
-      await categories.setArchived(archiveTarget);
-    } finally {
-      setArchiveTarget(undefined);
-    }
+  function openCategory(category: Category) {
+    categories.clearError();
+    router.push({ pathname: "/categories/edit", params: { id: category.id } });
   }
 
-  async function deleteSelectedCategory() {
-    if (deleteTarget === undefined) return;
-    try {
-      await categories.remove(deleteTarget);
-    } finally {
-      setDeleteTarget(undefined);
-    }
+  function openSystemCategoryMessages(category: Category) {
+    const total =
+      totals.find((entry) => entry.id === category.id) ??
+      totals.find((entry) => entry.slug === category.slug);
+    categories.clearError();
+    router.push({ pathname: "/inbox", params: { categoryId: total?.id ?? category.id } });
   }
-
-  const errorMessage =
-    categories.error === null ? undefined : categoryErrorMessage(categories.error);
-  const editorErrorMessage =
-    categories.operationError === null
-      ? undefined
-      : categoryErrorMessage(categories.operationError);
 
   return (
-    <ReceiptScreen
-      action={
-        <AppButton
-          accessibilityLabel="New category"
-          disabled={!categories.available}
-          label="New"
-          onPress={() => {
-            categories.clearError();
-            setEditorCategory(null);
-          }}
-        />
-      }
-      onBack={() => router.back()}
-      title="Categories"
-    >
-      <AppText tone="muted" variant="caption">
-        Shape your own taxonomy without changing Relay's stable system vocabulary.
-      </AppText>
-      {!categories.available ? (
-        <ContextualNotice
-          accessibilityLabel="Why category management is unavailable"
-          tone="warning"
-        >
-          Sign in to manage account categories.
-        </ContextualNotice>
-      ) : null}
-      {errorMessage === undefined || editorCategory !== undefined ? null : (
-        <View style={{ gap: theme.relay.spacing.sm }}>
-          <StatusMessage tone="error">{errorMessage}</StatusMessage>
-          <ActionRow>
-            <AppButton
-              label={categories.loadError === null ? "Dismiss" : "Retry category loading"}
-              onPress={() => {
-                if (categories.loadError === null) categories.clearError();
-                else void categories.refresh();
-              }}
-              tone="secondary"
-            />
-          </ActionRow>
-        </View>
-      )}
-      <EditorialSurface
-        icon="shape-plus-outline"
-        title="Custom categories"
-        meta={`${categories.activeCustom.length.toString()} active`}
-        variant="raised"
+    <View style={[styles.root, { backgroundColor: bento.canvas, paddingTop: insets.top }]}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.content,
+          {
+            gap: spacing.md,
+            maxWidth: sizes.contentMaxWidth,
+            paddingBottom: layout.screenBottom,
+            paddingHorizontal: spacing.lg,
+            paddingTop: spacing.sm,
+          },
+        ]}
+        showsVerticalScrollIndicator={false}
       >
-        <AppText tone="muted">
-          Reorder affects presentation. Quiet changes emphasis only; it cannot dismiss a source
-          notification without a separately approved rule.
-        </AppText>
-        <View style={{ gap: theme.relay.spacing.md }}>
-          {categories.isLoading ? <LoadingState label="Loading categories..." /> : null}
-          {!categories.isLoading && categories.activeCustom.length === 0 ? (
-            <FeedbackState
-              detail="Create one when the protected system set is not enough."
-              title="No custom categories yet"
+        <BentoCategoryTopBar
+          onBack={() => router.back()}
+          right={
+            <BentoButton
+              accessibilityLabel="New category"
+              icon="plus"
+              label="New"
+              onPress={openNewCategory}
+              tone="blue"
             />
-          ) : null}
-          {categories.activeCustom.map((category, index) => (
-            <CategoryCard
-              category={category}
-              disableMoveDown={index === categories.activeCustom.length - 1}
-              disableMoveUp={index === 0}
-              disabled={categories.isMutating}
-              key={category.id}
-              onArchive={() => {
-                categories.clearError();
-                setArchiveTarget(category);
-              }}
-              onEdit={() => {
-                categories.clearError();
-                setEditorCategory(category);
-              }}
-              onMoveDown={() =>
-                void categories
-                  .move(category, 1)
-                  .catch((error: unknown) => reportCategoryUiFailure(error, "moveCategoryDown"))
-              }
-              onMoveUp={() =>
-                void categories
-                  .move(category, -1)
-                  .catch((error: unknown) => reportCategoryUiFailure(error, "moveCategoryUp"))
-              }
-              onQuietChange={(quiet) =>
-                void categories
-                  .setQuiet(category, quiet)
-                  .catch((error: unknown) => reportCategoryUiFailure(error, "setCategoryQuiet"))
-              }
-            />
-          ))}
-        </View>
-      </EditorialSurface>
-      {categories.archivedCustom.length === 0 ? null : (
-        <EditorialSurface
-          icon="archive-outline"
-          title="Archived categories"
-          meta={`${categories.archivedCustom.length.toString()} retained`}
-        >
-          <AppText tone="muted">
-            Archived categories preserve historical classifications. Permanent deletion is only
-            available when no history references the category.
-          </AppText>
-          <View style={{ gap: theme.relay.spacing.md }}>
-            {categories.archivedCustom.map((category) => (
-              <CategoryCard
-                category={category}
-                disabled={categories.isMutating}
-                key={category.id}
-                onDelete={() => setDeleteTarget(category)}
-                onRestore={() =>
-                  void categories
-                    .restore(category)
-                    .catch((error: unknown) => reportCategoryUiFailure(error, "restoreCategory"))
-                }
-              />
-            ))}
-          </View>
-        </EditorialSurface>
-      )}
-      <EditorialSurface icon="shield-check-outline" title="System categories" meta="Stable">
-        <AppText tone="muted">
-          System slugs are protected machine identities. They remain visible but cannot be edited,
-          archived, or deleted here.
-        </AppText>
-        <View style={{ gap: theme.relay.spacing.md }}>
-          {categories.systemCategories.map((category) => (
-            <CategoryCard category={category} disabled key={category.id} />
-          ))}
-        </View>
-      </EditorialSurface>
-      <CategoryEditorDialog
-        category={editorCategory ?? null}
-        errorMessage={editorCategory === undefined ? undefined : editorErrorMessage}
-        onDismiss={() => {
-          if (!categories.isMutating) {
-            categories.clearError();
-            setEditorCategory(undefined);
           }
-        }}
-        onSave={saveCategory}
-        saving={categories.isMutating}
-        visible={editorCategory !== undefined}
-      />
-      <ConfirmationDialog
-        confirmLabel="Archive category"
-        detail={
-          archiveTarget === undefined
-            ? ""
-            : `Archive ${archiveTarget.name}? It stops appearing when classifying new items, and the classifications it already explains are kept. You can restore it.`
-        }
-        loading={categories.isMutating}
-        onCancel={() => setArchiveTarget(undefined)}
-        onConfirm={() =>
-          void archiveSelectedCategory().catch((error: unknown) =>
-            reportCategoryUiFailure(error, "archiveCategory"),
-          )
-        }
-        title="Archive this category?"
-        visible={archiveTarget !== undefined}
-      />
-      <ConfirmationDialog
-        confirmLabel="Delete permanently"
-        detail={
-          deleteTarget === undefined
-            ? ""
-            : `Delete ${deleteTarget.name}? If it explains historical classifications, Relay will refuse and keep it archived.`
-        }
-        loading={categories.isMutating}
-        onCancel={() => setDeleteTarget(undefined)}
-        onConfirm={() =>
-          void deleteSelectedCategory().catch((error: unknown) =>
-            reportCategoryUiFailure(error, "deleteCategory"),
-          )
-        }
-        title="Delete archived category?"
-        visible={deleteTarget !== undefined}
-      />
-    </ReceiptScreen>
+        />
+
+        <View style={{ gap: spacing.xxs }}>
+          <AppText accessibilityRole="header" style={{ color: bento.ink }} variant="display">
+            Categories
+          </AppText>
+          <AppText style={{ color: bento.muted }} variant="caption">
+            Saved on this phone. No account needed.
+          </AppText>
+        </View>
+
+        {phase === "loading" ? (
+          <View style={{ gap: spacing.md, paddingTop: spacing.xs }}>
+            <BentoCategorySectionLabel label="Your categories" />
+            <BentoCategoryLoadingRows />
+          </View>
+        ) : phase === "error" ? (
+          <View style={{ paddingTop: spacing.xs }}>
+            <BentoCategoryStateCard>
+              <BentoCenterState
+                actions={
+                  <BentoButton
+                    label="Try again"
+                    onPress={() => void categories.refresh()}
+                    tone="ghost"
+                  />
+                }
+                detail="Your messages and categories are still safe on this phone."
+                icon="alert-outline"
+                title="Couldn't open categories"
+                tone="coral"
+              />
+            </BentoCategoryStateCard>
+          </View>
+        ) : (
+          <>
+            {phase === "ready" ? (
+              <View style={{ gap: spacing.sm }}>
+                <BentoCategorySectionLabel
+                  label="Your categories"
+                  trailing={String(categories.activeCustom.length)}
+                />
+                <View style={{ gap: spacing.sm }}>
+                  {categories.activeCustom.map((category) => (
+                    <BentoCategoryRow
+                      key={category.id}
+                      onPress={() => openCategory(category)}
+                      summary={categorySummary(category, totals)}
+                    />
+                  ))}
+                </View>
+              </View>
+            ) : (
+              <BentoCategoryStateCard>
+                <BentoCenterState
+                  actions={
+                    <BentoButton label="New category" onPress={openNewCategory} tone="primary" />
+                  }
+                  detail="Make one for messages your rules file into. System categories still work."
+                  icon="folder-outline"
+                  title="No categories yet"
+                  tone="neutral"
+                />
+              </BentoCategoryStateCard>
+            )}
+
+            <View style={{ gap: spacing.sm, paddingTop: spacing.xs }}>
+              <BentoCategoryLinkRow
+                accessibilityLabel="System categories"
+                expanded={systemOpen}
+                icon="lock-outline"
+                onPress={() => setSystemOpen((open) => !open)}
+                subtitle={systemCategoriesSubtitle(categories.systemCategories.length)}
+                title="System categories"
+                trailingIcon={systemOpen ? "chevron-up" : "chevron-down"}
+              />
+              {systemOpen ? (
+                <View style={{ gap: spacing.sm }}>
+                  {categories.systemCategories.map((category) => (
+                    <BentoCategoryRow
+                      key={category.id}
+                      onPress={() => openSystemCategoryMessages(category)}
+                      summary={categorySummary(category, totals)}
+                    />
+                  ))}
+                </View>
+              ) : null}
+              <BentoCategoryLinkRow
+                accessibilityLabel="Archived categories"
+                icon="archive-outline"
+                onPress={() => router.push("/categories/archived")}
+                subtitle={archivedCategoriesSubtitle(categories.archivedCustom.length)}
+                title="Archived"
+                trailingIcon="chevron-right"
+              />
+            </View>
+
+            <BentoCategoryNote text="Categories are used by rules and the Filter menu as soon as you save them." />
+          </>
+        )}
+      </ScrollView>
+    </View>
   );
 }
+
+const styles = StyleSheet.create({
+  content: { alignSelf: "center", width: "100%" },
+  root: { flex: 1 },
+});

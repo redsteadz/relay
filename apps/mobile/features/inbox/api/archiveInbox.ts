@@ -152,6 +152,8 @@ export type ArchiveCategoryTotal = {
   name: string;
   slug: string;
   count: number;
+  /** Archived categories keep their messages but are no longer offered as filter choices. */
+  archived?: boolean;
 };
 
 /** Count of visible archive messages from one application or source kind. */
@@ -2108,9 +2110,14 @@ export async function listArchiveTotals(
         id: string;
         name: string;
         slug: string;
+        archived_at: string | null;
+        is_system: number;
+        sort_order: number;
         item_count: number;
       }>(
         `SELECT cat.tenant_id AS tenant_id, cat.id AS id, cat.name AS name, cat.slug AS slug,
+                cat.archived_at AS archived_at, cat.is_system AS is_system,
+                cat.sort_order AS sort_order,
                 COUNT(classified.archive_key) AS item_count
            FROM categories cat
            LEFT JOIN (
@@ -2125,8 +2132,11 @@ export async function listArchiveTotals(
                 AND ${appWhere}
            ) classified
              ON classified.tenant_id = cat.tenant_id AND classified.category_id = cat.id
-          GROUP BY cat.tenant_id, cat.id, cat.name, cat.slug
-          ORDER BY cat.name COLLATE NOCASE, cat.id`,
+          GROUP BY cat.tenant_id, cat.id, cat.name, cat.slug, cat.archived_at, cat.is_system,
+                   cat.sort_order
+          ORDER BY cat.is_system ASC,
+                   CASE WHEN cat.archived_at IS NULL THEN 0 ELSE 1 END ASC,
+                   cat.sort_order ASC, cat.id ASC`,
         appSql.args,
       ),
       database.getAllAsync<{
@@ -2174,7 +2184,13 @@ export async function listArchiveTotals(
       const existing = categoriesById.get(row.id);
       const count = Number(row.item_count);
       if (existing === undefined) {
-        categoriesById.set(row.id, { id: row.id, name: row.name, slug: row.slug, count });
+        categoriesById.set(row.id, {
+          id: row.id,
+          name: row.name,
+          slug: row.slug,
+          count,
+          ...(row.archived_at === null ? {} : { archived: true }),
+        });
       } else {
         existing.count += count;
       }

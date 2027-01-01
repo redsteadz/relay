@@ -16,6 +16,8 @@ import {
   updateLocalCategory,
 } from "@/lib/local-store";
 
+import { nextCategorySortOrder } from "../models/categoryManagementPresentation";
+
 type CategoryAction = {
   categoryId?: string;
   run: () => Promise<void>;
@@ -85,25 +87,28 @@ export function useCategoryManagement(
     archivedCustom,
     available,
     clearError: mutation.reset,
-    create: (request: CategoryCreateRequest) =>
-      run({
+    create: (request: CategoryCreateRequest) => {
+      const sortOrder = nextCategorySortOrder(categories);
+      return run({
         run: async () => {
           if (isLocal) {
             const database = await openLocalStore();
             await createLocalCategory(database, localTenantId, {
               ...request,
-              sortOrder: activeCustom.length,
+              sortOrder,
             });
             return;
           }
           if (client === undefined || userId === undefined) throw new Error("Not authenticated");
           await createCategory(client, userId, {
             ...request,
-            sortOrder: activeCustom.length,
+            sortOrder,
           });
         },
-      }),
+      });
+    },
     error: mutation.error ?? query.error,
+    hasData: query.data !== undefined,
     isLoading: query.isFetching && query.data === undefined,
     isMutating: mutation.isPending,
     loadError: query.error,

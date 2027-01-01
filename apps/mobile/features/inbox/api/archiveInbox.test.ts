@@ -1811,6 +1811,10 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
          VALUES (?, 'cat-bills', 'bills', 'Bills', 'bills', 0, 0, 0), (?, 'cat-empty', 'empty', 'Empty', 'empty', 0, 0, 1)`,
         [TENANT, TENANT],
       );
+      await database.runAsync(
+        "UPDATE categories SET archived_at = ? WHERE tenant_id = ? AND id = 'cat-empty'",
+        [new Date(base).toISOString(), TENANT],
+      );
       for (const [index, sourceId] of [bankOne, bankTwo, hiddenId].entries()) {
         await database.runAsync(
           `INSERT INTO classifications
@@ -1826,6 +1830,9 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       const empty = totals.categories.find((category) => category.id === "cat-empty");
       expect(bills?.count).toBe(2);
       expect(empty?.count).toBe(0);
+      expect(bills?.archived).toBeUndefined();
+      expect(empty?.archived).toBe(true);
+      expect(totals.categories.map((category) => category.id)).toEqual(["cat-bills", "cat-empty"]);
       expect(totals.unfiledCount).toBe(2);
       expect(
         Object.fromEntries(
@@ -1839,6 +1846,57 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(native.getArchiveEnvelopes).toHaveBeenCalledWith([
         { id: newsId, profileId: OTHER_TENANT },
       ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("returns categories in saved order and marks archived ones while keeping their counts", async () => {
+    const base = Date.parse("2026-09-01T00:00:00Z");
+    const capture = "20000000-0000-4000-8000-000000000811";
+    const envelope = archiveEnvelope(capture);
+    native.rows = [item(capture, base + 1_000)];
+    const { close, database } = localStore();
+    try {
+      await persistDerivedCapture(
+        database,
+        TENANT,
+        envelope,
+        derivationFor(envelope),
+        new Date(base).toISOString(),
+      );
+      await database.runAsync(
+        `INSERT INTO categories
+           (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'cat-system', 'delivery', 'Deliveries', 'deliveries', 1, 0, 0),
+                (?, 'cat-work', 'work', 'Work', 'work', 0, 0, 0),
+                (?, 'cat-archived', 'old', 'Old', 'old', 0, 0, 1)`,
+        [TENANT, TENANT, TENANT],
+      );
+      await database.runAsync(
+        "UPDATE categories SET archived_at = ? WHERE tenant_id = ? AND id = 'cat-archived'",
+        ["2027-01-01T00:00:00.000Z", TENANT],
+      );
+      await database.runAsync(
+        `INSERT INTO classifications
+           (tenant_id, id, source_item_id, category_id, method, origin, created_at)
+         VALUES (?, 'class-archived', ?, 'cat-archived', 'deterministic', 'device', ?)`,
+        [TENANT, capture, new Date(base).toISOString()],
+      );
+
+      const totals = await listArchiveTotals();
+      expect(totals.categories.map((category) => category.id)).toEqual([
+        "cat-work",
+        "cat-archived",
+        "cat-system",
+      ]);
+      expect(totals.categories.find((category) => category.id === "cat-archived")).toMatchObject({
+        archived: true,
+        count: 1,
+      });
+      expect(totals.categories.find((category) => category.id === "cat-work")).not.toHaveProperty(
+        "archived",
+      );
     } finally {
       close();
     }

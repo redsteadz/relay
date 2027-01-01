@@ -677,10 +677,9 @@ export function summariseBentoCategoriesFromTotals(
       tone: categoryTone(category),
     });
   }
-  return summaries.sort((left, right) => {
-    if (right.count !== left.count) return right.count - left.count;
-    return left.name.localeCompare(right.name);
-  });
+  // The archive totals already come in the saved category order (custom, archived custom, then
+  // built-in), which is the order Manage categories sets and the Inbox Categories list keeps.
+  return summaries;
 }
 
 export type BentoAppOption = {
@@ -950,12 +949,19 @@ export function categoryOptionsFromTotals(
   knownItems: readonly ArchiveInboxItem[] = [],
 ): { id: string; label: string; slug: string }[] {
   const options = new Map<string, { id: string; label: string; slug: string }>();
+  // Archived categories keep their messages but are no longer a filter choice, including when
+  // one is still attached to a loaded message.
+  const archived = categories.filter((category) => category.archived === true);
+  const archivedIds = new Set(archived.map((category) => category.id));
+  const archivedSlugs = new Set(archived.map((category) => category.slug));
   for (const category of categories) {
     if (category.id.length === 0) continue;
+    if (category.archived === true) continue;
     options.set(category.id, { id: category.id, label: category.name, slug: category.slug });
   }
   for (const item of knownItems) {
     if (item.category === null) continue;
+    if (archivedIds.has(item.category.id) || archivedSlugs.has(item.category.slug)) continue;
     if (!options.has(item.category.id)) {
       options.set(item.category.id, {
         id: item.category.id,
@@ -964,5 +970,5 @@ export function categoryOptionsFromTotals(
       });
     }
   }
-  return [...options.values()].sort((left, right) => left.label.localeCompare(right.label));
+  return [...options.values()];
 }

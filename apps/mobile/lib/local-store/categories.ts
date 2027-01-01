@@ -197,13 +197,13 @@ export async function createLocalCategory(
   try {
     let sortOrder = input.sortOrder;
     if (sortOrder === undefined) {
-      const countRow = await database.getFirstAsync<{ count: number }>(
-        `SELECT COUNT(*) AS count
+      const orderRow = await database.getFirstAsync<{ next: number }>(
+        `SELECT COALESCE(MAX(sort_order) + 1, 0) AS next
            FROM categories
-          WHERE tenant_id = ? AND is_system = 0 AND archived_at IS NULL`,
+          WHERE tenant_id = ? AND is_system = 0`,
         [tenantId],
       );
-      sortOrder = Number(countRow?.count ?? 0);
+      sortOrder = Number(orderRow?.next ?? 0);
     }
 
     const id = randomUUID();

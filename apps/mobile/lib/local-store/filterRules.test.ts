@@ -13,7 +13,7 @@ vi.mock("expo-crypto", () => {
   };
 });
 
-const { createLocalCategory } = await import("./categories");
+const { createLocalCategory, updateLocalCategory } = await import("./categories");
 const { listLocalFilterRevisions, saveLocalFilterRule } = await import("./filterRules");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("./node-sqlite");
 
@@ -178,6 +178,25 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
     }
   });
 
+  it("refuses to file a new rule into an archived category", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const bills = await createLocalCategory(store, TENANT, { slug: "bills", name: "Bills" });
+      await updateLocalCategory(store, TENANT, bills.id, { archived: true }, () => NOW);
+
+      await expect(
+        saveLocalFilterRule(
+          store,
+          TENANT,
+          { name: "Bills", intent: "sender contains bills", categoryId: bills.id },
+          () => NOW,
+        ),
+      ).rejects.toMatchObject({ reason: "unavailable" });
+    } finally {
+      close();
+    }
+  });
+
   it("accepts a semantic rule and refuses invalid or foreign references", async () => {
     const { close, store } = localStoreDouble();
     try {
@@ -208,6 +227,24 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
             intent: "sender contains bank",
             categoryId: "99999999-9999-4999-8999-999999999999",
           },
+          () => NOW,
+        ),
+      ).rejects.toMatchObject({ reason: "unavailable" });
+    } finally {
+      close();
+    }
+  });
+
+  it("refuses to file a rule into an archived category", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const bills = await createLocalCategory(store, TENANT, { slug: "bills", name: "Bills" });
+      await updateLocalCategory(store, TENANT, bills.id, { archived: true }, () => NOW);
+      await expect(
+        saveLocalFilterRule(
+          store,
+          TENANT,
+          { name: "Bills", intent: "sender contains bills", categoryId: bills.id },
           () => NOW,
         ),
       ).rejects.toMatchObject({ reason: "unavailable" });

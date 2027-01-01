@@ -303,6 +303,94 @@ describe.skipIf(sqlite === undefined)("local category storage", () => {
     }
   });
 
+  it("archives a category without moving its messages and restores its saved order", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const first = await createLocalCategory(store, TENANT, { slug: "first", name: "First" });
+      const second = await createLocalCategory(store, TENANT, { slug: "second", name: "Second" });
+      const third = await createLocalCategory(store, TENANT, { slug: "third", name: "Third" });
+      await store.runAsync(
+        `INSERT INTO classifications
+           (tenant_id, id, source_item_id, category_id, method, origin, created_at, profile_id)
+         VALUES (?, 'class-second', 'capture-second', ?, 'deterministic', 'device', ?, ?)`,
+        [TENANT, second.id, "2027-01-01T09:00:00.000Z", TENANT],
+      );
+
+      await updateLocalCategory(store, TENANT, second.id, { archived: true }, () => ARCHIVED_AT);
+
+      expect((await activeCustom(store)).map((category) => category.id)).toEqual([
+        first.id,
+        third.id,
+      ]);
+      expect((await listLocalCategories(store, TENANT)).some((c) => c.id === second.id)).toBe(
+        false,
+      );
+      const archived = await listLocalCategories(store, TENANT, { includeArchived: true });
+      expect(archived.find((category) => category.id === second.id)?.archivedAt).toBe(ARCHIVED_AT);
+      const kept = await store.getFirstAsync<{ category_id: string | null }>(
+        "SELECT category_id FROM classifications WHERE tenant_id = ? AND id = 'class-second'",
+        [TENANT],
+      );
+      expect(kept?.category_id).toBe(second.id);
+
+      const fourth = await createLocalCategory(store, TENANT, { slug: "fourth", name: "Fourth" });
+      expect(fourth.sortOrder).toBe(3);
+
+      await updateLocalCategory(store, TENANT, second.id, { archived: false });
+      expect((await activeCustom(store)).map((category) => category.id)).toEqual([
+        first.id,
+        second.id,
+        third.id,
+        fourth.id,
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps archived messages filed, restores the saved order, and puts new categories after archived slots", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const first = await createLocalCategory(store, TENANT, { slug: "first", name: "First" });
+      const second = await createLocalCategory(store, TENANT, { slug: "second", name: "Second" });
+      const third = await createLocalCategory(store, TENANT, { slug: "third", name: "Third" });
+      const createdAt = "2027-01-01T09:00:00.000Z";
+      await store.runAsync(
+        `INSERT INTO classifications
+           (tenant_id, id, source_item_id, category_id, method, origin, created_at, profile_id)
+         VALUES (?, 'class-second', 'capture-second', ?, 'deterministic', 'device', ?, ?)`,
+        [TENANT, second.id, createdAt, TENANT],
+      );
+
+      await updateLocalCategory(store, TENANT, second.id, { archived: true }, () => ARCHIVED_AT);
+
+      expect((await activeCustom(store)).map((category) => category.id)).toEqual([
+        first.id,
+        third.id,
+      ]);
+      const listed = await listLocalCategories(store, TENANT, { includeArchived: true });
+      expect(listed.find((category) => category.id === second.id)?.archivedAt).toBe(ARCHIVED_AT);
+      const kept = await store.getFirstAsync<{ category_id: string | null }>(
+        "SELECT category_id FROM classifications WHERE tenant_id = ? AND id = 'class-second'",
+        [TENANT],
+      );
+      expect(kept?.category_id).toBe(second.id);
+
+      const fourth = await createLocalCategory(store, TENANT, { slug: "fourth", name: "Fourth" });
+      expect(fourth.sortOrder).toBe(3);
+
+      await updateLocalCategory(store, TENANT, second.id, { archived: false });
+      expect((await activeCustom(store)).map((category) => category.id)).toEqual([
+        first.id,
+        second.id,
+        third.id,
+        fourth.id,
+      ]);
+    } finally {
+      close();
+    }
+  });
+
   it("adds the built-ins again after all data is cleared", async () => {
     const { close, store } = localStoreDouble();
     try {

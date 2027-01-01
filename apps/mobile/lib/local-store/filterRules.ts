@@ -212,7 +212,7 @@ export async function saveLocalFilterRule(
 
     if (input.categoryId !== null && input.categoryId !== undefined) {
       const category = await database.getFirstAsync<{ id: string }>(
-        "SELECT id FROM categories WHERE tenant_id = ? AND id = ?",
+        "SELECT id FROM categories WHERE tenant_id = ? AND id = ? AND archived_at IS NULL",
         [tenantId, input.categoryId],
       );
       if (category === null) {

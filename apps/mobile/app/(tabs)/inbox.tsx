@@ -1,4 +1,4 @@
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, FlatList, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -57,8 +57,12 @@ const SEARCH_DEBOUNCE_MS = 250;
 export default function InboxScreen() {
   const router = useRouter();
   const theme = useRelayTheme();
-  const { bento, layout, radii, sizes, spacing } = theme.relay;
+  const { bento, layout, radii, spacing } = theme.relay;
   const insets = useSafeAreaInsets();
+  const params = useLocalSearchParams<{ categoryId?: string | string[] }>();
+  const incomingCategoryId = Array.isArray(params.categoryId)
+    ? params.categoryId[0]
+    : params.categoryId;
 
   const [list, setList] = useState<BentoInboxList>("all");
   const [filter, setFilter] = useState<BentoFilterState>({});
@@ -77,6 +81,14 @@ export default function InboxScreen() {
     const timer = setTimeout(() => setQuery(searchValue), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [searchValue, query]);
+
+  // Tapping a system category in Manage categories opens the Inbox already filtered to it.
+  useEffect(() => {
+    if (incomingCategoryId === undefined || incomingCategoryId.length === 0) return;
+    setList("all");
+    setFilter((current) => ({ ...current, categoryId: incomingCategoryId }));
+    router.setParams({ categoryId: "" });
+  }, [incomingCategoryId, router]);
 
   const now = new Date();
   // Categories search looks at category names only, never at message text.
@@ -125,16 +137,16 @@ export default function InboxScreen() {
         : filter.sourceKind !== undefined
           ? appOptions.find((option) => option.sourceKind === filter.sourceKind)
           : undefined;
-    const optionMatch =
+    const categoryName =
       filter.categoryId === undefined
         ? undefined
-        : categoryOptions.find((option) => option.id === filter.categoryId);
-    const categoryName = optionMatch?.label;
+        : (totals?.categories.find((category) => category.id === filter.categoryId)?.name ??
+          items.find((item) => item.category?.id === filter.categoryId)?.category?.name);
     return activeFilterChips(filter, {
       appName: app?.label,
       categoryName,
     });
-  }, [appOptions, categoryOptions, filter]);
+  }, [appOptions, filter, items, totals]);
   const filterCount = activeFilterCount(filter);
 
   const rows = useMemo<BentoRowView[]>(
@@ -226,6 +238,10 @@ export default function InboxScreen() {
     setFilter((current) => ({ ...current, categoryId }));
     setList("all");
   }, []);
+
+  const openManageCategories = useCallback(() => {
+    router.push("/categories");
+  }, [router]);
 
   const openRow = useCallback(
     (row: BentoRowView) => {
@@ -403,31 +419,51 @@ export default function InboxScreen() {
     );
   };
 
+  const categoriesContent = showLoading ? (
+    <View style={{ paddingTop: spacing.sm }}>
+      <BentoLoadingRows />
+    </View>
+  ) : showError ? (
+    <View style={styles.fill}>{listEmpty()}</View>
+  ) : categorySummaries.length === 0 ? (
+    <View style={styles.fill}>{listEmpty()}</View>
+  ) : (
+    <FlatList
+      contentContainerStyle={{
+        gap: spacing.sm,
+        paddingBottom: spacing.sm,
+        paddingHorizontal: spacing.lg,
+        paddingTop: spacing.sm,
+      }}
+      data={categorySummaries}
+      keyExtractor={(item) => item.key}
+      ref={categoryListRef}
+      renderItem={renderCategory}
+      showsVerticalScrollIndicator={false}
+      style={styles.fill}
+    />
+  );
+
   const listContent =
     list === "categories" ? (
-      showLoading ? (
-        <View style={{ paddingTop: spacing.sm }}>
-          <BentoLoadingRows />
-        </View>
-      ) : showError ? (
-        <View style={styles.fill}>{listEmpty()}</View>
-      ) : categorySummaries.length === 0 ? (
-        <View style={styles.fill}>{listEmpty()}</View>
-      ) : (
-        <FlatList
-          contentContainerStyle={{
-            gap: spacing.sm,
-            paddingBottom: sizes.touchTarget,
+      <View style={styles.fill}>
+        <View style={styles.fill}>{categoriesContent}</View>
+        <View
+          style={{
+            paddingBottom: spacing.sm,
             paddingHorizontal: spacing.lg,
             paddingTop: spacing.sm,
           }}
-          data={categorySummaries}
-          keyExtractor={(item) => item.key}
-          ref={categoryListRef}
-          renderItem={renderCategory}
-          showsVerticalScrollIndicator={false}
-        />
-      )
+        >
+          <BentoButton
+            fullWidth
+            icon="folder-outline"
+            label="Manage categories"
+            onPress={openManageCategories}
+            tone="ghost"
+          />
+        </View>
+      </View>
     ) : showLoading ? (
       inbox.stillSearching ? (
         <View style={styles.fill}>
