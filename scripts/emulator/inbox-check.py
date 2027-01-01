@@ -2502,7 +2502,7 @@ VALUES
         )
         self.adb_quiet("shell", f"am force-stop {PACKAGE}")
         time.sleep(0.5)
-        self.app_sql(
+        self.write_app_sql(
             "databases/relay-capture.db",
             f"UPDATE capture_archive SET byte_count = 1600000 WHERE envelope_id = '{oversized_id}';\n",
         )
