@@ -112,29 +112,40 @@ python3 "$here/model-check.py" --out "$out/model" --device-sh "$here/device.sh" 
 echo "model_status=$model_status" >> "$SUMMARY"
 echo "model_result=$(head -1 "$out/model/RESULT" 2>/dev/null)" >> "$SUMMARY"
 
-downgrade_status="skipped"
-if [[ "$run_downgrade" == "1" && -f "$out/model/model-ledger.json" && "$model_status" == "0" ]]; then
-  echo "[gate] installing previous APK over model run data" | tee -a "$SUMMARY"
-  cp "$out/model/model-ledger.json" "$out/rollback/model-ledger.json"
-  install_status=0
-  adbd install -r "$old_apk" > "$out/rollback/install.log" 2>&1 || install_status=$?
-  if [[ "$install_status" != "0" ]]; then
-    if grep -q "INSTALL_FAILED_VERSION_DOWNGRADE" "$out/rollback/install.log"; then
-      adbd install -r -d "$old_apk" >> "$out/rollback/install.log" 2>&1 || install_status=$?
-    fi
-  fi
-  if [[ "$install_status" != "0" ]]; then
-    echo "downgrade_install=failed" >> "$SUMMARY"
+downgrade_status="not-run"
+if [[ "$run_downgrade" == "1" ]]; then
+  if [[ "$model_status" != "0" ]]; then
+    echo "downgrade_status=not-run reason=model-group-failed" >> "$SUMMARY"
+  elif [[ ! -f "$out/model/model-ledger.json" ]]; then
+    echo "downgrade_status=not-run reason=missing-model-ledger" >> "$SUMMARY"
     downgrade_status=1
   else
-    python3 "$here/model-check.py" --out "$out/rollback" --device-sh "$here/device.sh" \
-      --bundled --groups model-rollback > "$out/rollback.log" 2>&1 || downgrade_status=$?
-    echo "downgrade_status=$downgrade_status" >> "$SUMMARY"
-    echo "downgrade_result=$(head -1 "$out/rollback/RESULT" 2>/dev/null)" >> "$SUMMARY"
+    echo "[gate] installing previous APK over model run data" | tee -a "$SUMMARY"
+    cp "$out/model/model-ledger.json" "$out/rollback/model-ledger.json"
+    install_status=0
+    adbd install -r "$old_apk" > "$out/rollback/install.log" 2>&1 || install_status=$?
+    if [[ "$install_status" != "0" ]]; then
+      if grep -q "INSTALL_FAILED_VERSION_DOWNGRADE" "$out/rollback/install.log"; then
+        adbd install -r -d "$old_apk" >> "$out/rollback/install.log" 2>&1 || install_status=$?
+      fi
+    fi
+    if [[ "$install_status" != "0" ]]; then
+      echo "downgrade_install=failed" >> "$SUMMARY"
+      echo "downgrade_status=1" >> "$SUMMARY"
+      downgrade_status=1
+    else
+      downgrade_status=0
+      python3 "$here/model-check.py" --out "$out/rollback" --device-sh "$here/device.sh" \
+        --bundled --groups model-rollback > "$out/rollback.log" 2>&1 || downgrade_status=$?
+      echo "downgrade_status=$downgrade_status" >> "$SUMMARY"
+      echo "downgrade_result=$(head -1 "$out/rollback/RESULT" 2>/dev/null)" >> "$SUMMARY"
+    fi
   fi
+else
+  echo "downgrade_status=skipped reason=no-downgrade-flag" >> "$SUMMARY"
 fi
 
-if [[ "$model_status" == "0" && ( "$downgrade_status" == "skipped" || "$downgrade_status" == "0" ) ]]; then
+if [[ "$model_status" == "0" && ( ( "$run_downgrade" == "0" && "$downgrade_status" == "skipped" ) || ( "$run_downgrade" == "1" && "$downgrade_status" == "0" ) ) ]]; then
   echo "gate_status=pass" >> "$SUMMARY"
   echo "finished=$(date -Is)" >> "$SUMMARY"
   exit 0
