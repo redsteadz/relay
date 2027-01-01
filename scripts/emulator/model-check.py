@@ -123,6 +123,9 @@ class ModelRunner(InboxRunner):
         return edits[index] if index < len(edits) else None
 
     def type_field(self, label: str, text: str, index: int = 0, clear: bool = False) -> None:
+        # The soft keyboard covers the lower dialog fields, so close it before tapping the next one.
+        self.dismiss_keyboard()
+        time.sleep(0.25)
         xml = self.dump_xml()
         node = self.input_node(xml, label, index)
         if node is None:
