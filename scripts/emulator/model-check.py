@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+"""Drive device model-rule checks on the Android emulator and record evidence.
+
+This runs on the same emulator harness as inbox-check.py and reuses its helpers. A fake
+OpenAI-compatible endpoint (fake-jev-server.py) is started by model-gate.sh at
+127.0.0.1:18080 (a second sink endpoint at 127.0.0.1:18081), and adb reverse makes them reachable
+from the app. Every request is written to a JSONL log; the control file switches modes between
+cases.
+
+Groups:
+  model-fake      fresh install: rules before a model, older-message agreement, unsure first rule
+                  then matching second rule, failing first rule does not block the second,
+                  redirect refusal with an empty sink log, retry, error display and clearing,
+                  Activity, Disclosure history and Test button failure messages
+  model-real      real Jev through OpenRouter with the user's key (env OPENROUTER_API_KEY, never
+                  logged or put in evidence) on two synthetic messages, then switch back to the
+                  fake endpoint so rollback never calls a paid provider
+  model-rollback  run after the previous APK is installed over the data: check saved messages,
+                  rules and conversations still open and the schema was not damaged
+
+Synthetic only: message text and fake keys are made up. The real key never appears in a log line,
+screenshot or UI tree because no snapshot is taken while it is typed or before the dialog closes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_SPEC = importlib.util.spec_from_file_location("inbox_check", HERE / "inbox-check.py")
+assert _SPEC is not None and _SPEC.loader is not None
+inbox_check = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(inbox_check)
+
+CheckFailure = inbox_check.CheckFailure
+InboxRunner = inbox_check.InboxRunner
+FIXTURE_PACKAGE = inbox_check.FIXTURE_PACKAGE
+PACKAGE = inbox_check.PACKAGE
+TENANT = inbox_check.TENANT
+local_pkt = inbox_check.local_pkt
+
+ALPHA_RULE = "Alpha Refund Rule"
+BETA_RULE = "Beta Parcel Rule"
+ALPHA_INTENT = "a travel refund message"
+BETA_INTENT = "a message about a parcel delivery"
+OLD_MESSAGE = "Can you pick up the parcel today? It is urgent."
+SECOND_MESSAGE = "Second parcel notice is urgent."
+THIRD_MESSAGE = "Third parcel notice is urgent."
+LIVE_PARCEL_MESSAGE = "Your parcel is out for delivery today."
+LIVE_LUNCH_MESSAGE = "Team lunch moved to Thursday at noon."
+
+
+class ModelRunner(InboxRunner):
+    def __init__(self, out_dir: Path, device_sh: Path, bundled: bool = False) -> None:
+        super().__init__(out_dir, device_sh, bundled)
+        self.control = Path(os.environ.get("RELAY_FAKE_MODEL_CONTROL", str(out_dir / "fake-model-control.json")))
+        self.fake_log = Path(os.environ.get("RELAY_FAKE_MODEL_LOG", str(out_dir / "fake-model-requests.jsonl")))
+        self.sink_log = Path(os.environ.get("RELAY_FAKE_MODEL_SINK_LOG", str(out_dir / "redirect-sink-requests.jsonl")))
+        self.live_key = os.environ.get("OPENROUTER_API_KEY", "")
+        self.expected_messages: list[dict[str, str]] = []
+
+    # ---- fake endpoint helpers ----------------------------------------------------------------
+    def set_control(self, **values) -> None:
+        self.control.write_text(json.dumps(values), encoding="utf-8")
+        time.sleep(0.15)
+
+    def log_entries(self, path: Path | None = None) -> list[dict]:
+        target = path if path is not None else self.fake_log
+        if not target.exists():
+            return []
+        entries: list[dict] = []
+        for line in target.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+        return entries
+
+    def clear_logs(self) -> None:
+        for path in (self.fake_log, self.sink_log):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+
+    def wait_request_count(self, count: int, timeout: float = 45) -> list[dict]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            entries = self.log_entries()
+            if len(entries) >= count:
+                return entries
+            time.sleep(0.5)
+        return self.log_entries()
+
+    def db(self, sql: str) -> str:
+        return self.app_sql("files/SQLite/relay-local.db", sql).strip()
+
+    # ---- UI helpers --------------------------------------------------------------------------
+    def input_node(self, xml: str, label: str, index: int):
+        node = self.find_node(xml, desc=label)
+        if node is None:
+            node = self.find_node(xml, text=label)
+            if node is not None and node.attrib.get("class", "").endswith("EditText"):
+                return node
+            node = None
+        if node is not None and node.attrib.get("class", "").endswith("EditText"):
+            return node
+        edits = [n for n in self.nodes(xml) if n.attrib.get("class", "").endswith("EditText")]
+        return edits[index] if index < len(edits) else None
+
+    def type_field(self, label: str, text: str, index: int = 0, clear: bool = False) -> None:
+        xml = self.dump_xml()
+        node = self.input_node(xml, label, index)
+        if node is None:
+            self.snapshot("input-miss", include_full_logcat=True)
+            raise CheckFailure(f"input {label!r} not found")
+        self.tap_node(node)
+        time.sleep(0.35)
+        if clear:
+            self.shell("input keyevent 123")
+            self.shell("for i in $(seq 1 220); do input keyevent 67; done")
+            time.sleep(0.3)
+        self.shell("input text " + text.replace(" ", "%s"))
+        time.sleep(0.45)
+
+    def tap_label(self, label: str, xml: str | None = None) -> bool:
+        current = xml if xml is not None else self.dump_xml()
+        if self.tap_desc(label, current):
+            return True
+        return self.tap_text(label, current)
+
+    def tap_desc_prefix(self, prefix: str, xml: str | None = None) -> bool:
+        current = xml if xml is not None else self.dump_xml()
+        for node in self.nodes(current):
+            if node.attrib.get("content-desc", "").startswith(prefix):
+                self.tap_node(node)
+                return True
+        return False
+
+    def open_model_dialog(self) -> str:
+        self.open_settings()
+        for _ in range(8):
+            xml = self.dump_xml()
+            node = next(
+                (n for n in self.nodes(xml) if n.attrib.get("content-desc", "").startswith("Model on this phone")),
+                None,
+            )
+            if node is None:
+                node = self.find_node(xml, text="Model on this phone")
+            if node is not None:
+                self.tap_node(node)
+                break
+            self.shell("input swipe 540 1750 540 650 300")
+            time.sleep(0.5)
+        else:
+            self.snapshot("model-card-miss", include_full_logcat=True)
+            raise CheckFailure("Model on this phone card not found in Settings")
+        dialog = self.wait_until(
+            lambda x: x if "Where it answers" in x and "Save" in x and "Cancel" in x else None,
+            15,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("model-dialog-miss", include_full_logcat=True)
+            raise CheckFailure("Model on this phone dialog did not open")
+        return dialog
+
+    def dialog_gone(self, timeout: float = 15) -> str:
+        xml = self.wait_until(
+            lambda x: x if "Where it answers" not in x and "Model on this phone" in x else None,
+            timeout,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot("model-dialog-stuck", include_full_logcat=True)
+            raise CheckFailure("Model on this phone dialog did not close")
+        return xml
+
+    def settings_xml(self) -> str:
+        return self.open_settings()
+
+    def fill_model(
+        self,
+        *,
+        preset: str | None = None,
+        protocol: str = "Decision engine",
+        base_url: str,
+        model: str,
+        key: str | None = None,
+        key_was_configured: bool = False,
+    ) -> None:
+        if preset is not None:
+            xml = self.dump_xml()
+            if not self.tap_label(preset, xml):
+                # Presets can sit below the fold on a smaller screen; scroll the dialog content.
+                found = False
+                for _ in range(3):
+                    self.shell("input swipe 540 1700 540 800 250")
+                    time.sleep(0.4)
+                    if self.tap_label(preset):
+                        found = True
+                        break
+                if not found:
+                    self.snapshot("preset-miss", include_full_logcat=True)
+                    raise CheckFailure(f"model preset {preset!r} not found")
+        if not self.tap_label(protocol):
+            raise CheckFailure(f"model protocol chip {protocol!r} not found")
+        self.type_field("Where it answers", base_url, 0, clear=True)
+        self.type_field("Model", model, 1, clear=True)
+        if key is not None:
+            key_label = (
+                "Key (leave blank to keep the saved one)" if key_was_configured else "Key (optional)"
+            )
+            self.type_field(key_label, key, 2, clear=False)
+        self.dismiss_keyboard()
+
+    def press_dialog_test(self, expected: str, timeout: float = 25) -> str:
+        xml = self.dump_xml()
+        if not self.tap_label("Test", xml):
+            raise CheckFailure("Test button not found in model dialog")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            xml = self.dump_xml()
+            if expected in xml:
+                return xml
+            time.sleep(0.6)
+        self.snapshot("model-test-miss", include_full_logcat=True)
+        raise CheckFailure(f"Test result did not show {expected!r}")
+
+    def save_model_dialog(self) -> str:
+        xml = self.dump_xml()
+        if not self.tap_desc("Save", xml) and not self.tap_text("Save", xml):
+            raise CheckFailure("Save button not found in model dialog")
+        return self.dialog_gone()
+
+    def cancel_model_dialog(self) -> str:
+        xml = self.dump_xml()
+        if not self.tap_desc("Cancel", xml) and not self.tap_text("Cancel", xml):
+            raise CheckFailure("Cancel button not found in model dialog")
+        return self.dialog_gone()
+
+    def open_rules(self) -> str:
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        xml = self.wait_until(
+            lambda x: x if "New rule" in x and "Rules" in x else None,
+            15,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot("rules-miss", include_full_logcat=True)
+            raise CheckFailure("Rules screen did not open")
+        return xml
+
+    def create_rule(self, name: str, intent: str, category: str) -> str:
+        xml = self.open_rules()
+        if not self.tap_label("New rule", xml) and not self.tap_desc("New rule", xml):
+            raise CheckFailure("New rule button not found")
+        editor = self.wait_until(
+            lambda x: x if "What it should match" in x and "Save v1" in x else None,
+            15,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("Rule editor did not open")
+        self.type_field("Name", name, 0)
+        self.type_field("What it should match", intent, 1)
+        self.dismiss_keyboard()
+        time.sleep(0.6)
+        xml = self.dump_xml()
+        if "Model clause" not in xml:
+            self.snapshot("rule-compile-miss", include_full_logcat=True)
+            raise CheckFailure(f"rule editor did not show a model clause for {intent!r}")
+        found_category = False
+        for _ in range(4):
+            xml = self.dump_xml()
+            node = self.find_node(xml, desc=category) or self.find_node(xml, text=category)
+            if node is not None:
+                self.tap_node(node)
+                found_category = True
+                break
+            self.shell("input swipe 540 1750 540 700 280")
+            time.sleep(0.5)
+        if not found_category:
+            self.snapshot("rule-category-miss", include_full_logcat=True)
+            raise CheckFailure(f"category chip {category!r} not found")
+        xml, save_node = self.scroll_detail_to(label="Save v1", max_swipes=16)
+        if save_node is None:
+            save_node = self.find_node(xml, desc="Save v1") or self.find_node(xml, text="Save v1")
+        if save_node is None:
+            self.snapshot("rule-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save v1 button not found")
+        self.tap_node(save_node)
+        saved = self.wait_until(
+            lambda x: x if name in x and "Rules" in x and "Save v1" not in x else None,
+            20,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("rule-saved-miss", include_full_logcat=True)
+            raise CheckFailure(f"Rules list did not show {name!r} after save")
+        row = self.db(
+            "SELECT id || '|' || enabled || '|' || COALESCE(category_id, '') || '|' || plan "
+            f"FROM filter_rules WHERE tenant_id = '{TENANT}' AND name = '{name}' "
+            "ORDER BY version DESC LIMIT 1;"
+        )
+        if not row or "semantic" not in row:
+            self.snapshot("rule-row-miss", include_full_logcat=True)
+            raise CheckFailure(f"saved rule {name!r} has no semantic plan: {row[:200]!r}")
+        self.pass_check(f"rule saved {name}", "stored active with a semantic plan")
+        return row.split("|", 1)[0]
+
+    def rule_id(self, name: str) -> str:
+        return self.db(
+            f"SELECT id FROM filter_rules WHERE tenant_id = '{TENANT}' AND name = '{name}' "
+            "ORDER BY version DESC LIMIT 1;"
+        )
+
+    def ensure_rules(self) -> tuple[str, str]:
+        alpha = self.rule_id(ALPHA_RULE)
+        if not alpha:
+            alpha = self.create_rule(ALPHA_RULE, ALPHA_INTENT, "Bills")
+        beta = self.rule_id(BETA_RULE)
+        if not beta:
+            beta = self.create_rule(BETA_RULE, BETA_INTENT, "Deliveries")
+        return alpha, beta
+
+    def post_and_record(self, ident: int, title: str, text: str, sender: str = "Parcel Shop") -> str:
+        created = self.post(ident=ident, sender=sender, title=title, text=text)
+        archive_id = created[0]["id"]
+        self.expected_messages.append({"archive_id": archive_id, "text": text})
+        return archive_id
+
+    def wait_classification(self, archive_id: str, timeout: float = 40) -> tuple[str, str, str, str]:
+        deadline = time.time() + timeout
+        query = (
+            "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+            "COALESCE(c.method, '') || '|' || COALESCE(c.origin, '') "
+            "FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{archive_id}' AND c.superseded_at IS NULL;"
+        )
+        while time.time() < deadline:
+            row = self.db(query)
+            if row:
+                parts = (row + "|||").split("|")
+                return parts[0], parts[1], parts[2], parts[3]
+            time.sleep(0.8)
+        return "", "", "", ""
+
+    def source_id(self, archive_id: str) -> str:
+        return self.db(
+            f"SELECT id FROM source_items WHERE tenant_id = '{TENANT}' AND archive_id = '{archive_id}';"
+        )
+
+    def disclosures_for_source(self, archive_id: str) -> list[dict[str, str]]:
+        source = self.source_id(archive_id)
+        raw = self.db(
+            "SELECT filter_rule_id || '~' || decision || '~' || disclosed || '~' || "
+            "COALESCE(failure_reason, '') || '~' || disclosed_fields || '~' || endpoint_host || "
+            "'~' || model || '~' || COALESCE(confidence, '') "
+            f"FROM ai_disclosures WHERE tenant_id = '{TENANT}' AND source_item_id = '{source}' "
+            "ORDER BY created_at, rowid;"
+        )
+        rows: list[dict[str, str]] = []
+        for line in raw.splitlines():
+            parts = line.split("~")
+            if len(parts) < 8:
+                continue
+            rows.append(
+                {
+                    "rule": parts[0],
+                    "decision": parts[1],
+                    "disclosed": parts[2],
+                    "failure": parts[3],
+                    "fields": parts[4],
+                    "host": parts[5],
+                    "model": parts[6],
+                    "confidence": parts[7],
+                }
+            )
+        return rows
+
+    def open_activity(self) -> str:
+        if not self.tap_tab("Today"):
+            raise CheckFailure("Today tab not found")
+        xml = self.wait_until(
+            lambda x: x if "Open the activity ledger" in x else None,
+            15,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot("today-miss", include_full_logcat=True)
+            raise CheckFailure("Today screen did not show the activity ledger button")
+        if not self.tap_desc("Open the activity ledger", xml):
+            raise CheckFailure("activity ledger button not found")
+        activity = self.wait_until(
+            lambda x: x if "What Relay did on this phone" in x else None,
+            15,
+            overlay=False,
+        )
+        if activity is None:
+            self.snapshot("activity-miss", include_full_logcat=True)
+            raise CheckFailure("Activity screen did not open")
+        return activity
+
+    def collect_activity(self, max_swipes: int = 12) -> str:
+        chunks = [self.dump_xml()]
+        for _ in range(max_swipes):
+            self.shell("input swipe 540 1750 540 700 350")
+            time.sleep(0.55)
+            current = self.dump_xml()
+            chunks.append(current)
+            if "No more" in current:
+                break
+        return "\n".join(chunks)
+
+    def press_activity_filter(self, label: str) -> str:
+        xml = self.dump_xml()
+        node = None
+        for candidate in self.nodes(xml):
+            desc = candidate.attrib.get("content-desc", "")
+            if desc == label or desc.startswith(label + ","):
+                node = candidate
+                break
+        if node is None:
+            node = self.find_node(xml, text=label)
+        if node is None:
+            raise CheckFailure(f"activity filter {label!r} not found")
+        self.tap_node(node)
+        time.sleep(0.8)
+        return self.dump_xml()
+
+    def back_from_activity(self) -> None:
+        xml = self.dump_xml()
+        if not self.tap_desc("Go back", xml):
+            self.shell("input keyevent 4")
+        self.wait_until(
+            lambda x: x if "Open the activity ledger" in x else None,
+            12,
+            overlay=False,
+        )
+
+    def open_disclosures_from_message(self, needle: str) -> str:
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found")
+        self.wait_inbox_ready(20)
+        detail = self.open_message_detail(needle)
+        for _ in range(8):
+            xml = self.dump_xml()
+            if "Why Relay did this" in xml:
+                break
+            self.shell("input swipe 540 1750 540 650 300")
+            time.sleep(0.5)
+        if not self.tap_label("Why Relay did this"):
+            self.snapshot("why-card-miss", include_full_logcat=True)
+            raise CheckFailure("Why Relay did this card not found on the message")
+        time.sleep(0.6)
+        xml = self.dump_xml()
+        if not self.tap_label("See what was disclosed", xml):
+            self.snapshot("disclose-link-miss", include_full_logcat=True)
+            raise CheckFailure("See what was disclosed link not found")
+        screen = self.wait_until(
+            lambda x: x if "Disclosure history" in x and "What rules on this phone sent" in x else None,
+            15,
+            overlay=False,
+        )
+        if screen is None:
+            self.snapshot("disclosures-miss", include_full_logcat=True)
+            raise CheckFailure("Disclosure history screen did not open")
+        return screen
+
+    def collect_disclosures(self, max_swipes: int = 10) -> str:
+        chunks = [self.dump_xml()]
+        for _ in range(max_swipes):
+            self.shell("input swipe 540 1750 540 650 350")
+            time.sleep(0.55)
+            current = self.dump_xml()
+            chunks.append(current)
+            if "No more" in current:
+                break
+        return "\n".join(chunks)
+
+    # ---- ledger for rollback -----------------------------------------------------------------
+    def write_model_ledger(self) -> None:
+        rows = self.db(
+            "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+            "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' ORDER BY id;"
+        )
+        ledger = {
+            "message_texts": [item["text"] for item in self.expected_messages],
+            "archive_ids": [item["archive_id"] for item in self.expected_messages],
+            "rule_rows": [line for line in rows.splitlines() if line.strip()],
+            "disclosure_count": self.db(
+                f"SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = '{TENANT}';"
+            ),
+            "classification_count": self.db(
+                f"SELECT COUNT(*) FROM classifications WHERE tenant_id = '{TENANT}';"
+            ),
+            "schema_version": self.db("PRAGMA user_version;"),
+        }
+        (self.out / "model-ledger.json").write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+
+    # ---- groups ------------------------------------------------------------------------------
+    def group_model_fake(self) -> None:
+        self.current_group = "model-fake"
+        self.log("=== group model-fake ===")
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 2, 12, 0))
+        self.wake_screen()
+        self.clear_logs()
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        self.launch_to_inbox(fresh=True)
+
+        # Rules exist before the model, so a message saved now is an "older" message later.
+        alpha_id, beta_id = self.ensure_rules()
+        self.require(bool(alpha_id and beta_id), "two model rules created", "Alpha and Beta rules saved before a model")
+        self.set_clock(local_pkt(2027, 1, 2, 12, 5))
+        old_archive = self.post_and_record(2001, "Parcel notice", OLD_MESSAGE)
+        time.sleep(3)
+        self.relaunch_inbox()
+        time.sleep(2)
+        prefiled = self.db(
+            "SELECT COUNT(*) FROM classifications c JOIN source_items si "
+            "ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{old_archive}' AND c.superseded_at IS NULL;"
+        )
+        self.check(prefiled == "0", "no model rule files without a model", f"classifications for old message: {prefiled!r}")
+        self.check(len(self.log_entries()) == 0, "no request without a model", "fake endpoint received 0 requests")
+
+        # Configure the fake endpoint through the real dialog.
+        dialog = self.open_model_dialog()
+        self.require("Decision engine" in dialog and "Chat model" in dialog, "model dialog kinds", "both model kinds are offered")
+        self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
+        self.press_dialog_test("Works. The model answered.")
+        self.pass_check("model test works", "Test answered the fake decision-engine endpoint")
+        settings = self.save_model_dialog()
+        self.check("On this phone" in settings, "model saved on this phone", "Settings row reads On this phone")
+        self.check(
+            "Only new messages are checked. Older ones stay waiting for a model." in settings,
+            "older messages held by default",
+            "Settings says only new messages are checked",
+        )
+        test_entries = self.log_entries()
+        self.require(len(test_entries) == 1, "test call logged once", f"fake endpoint saw {len(test_entries)} request(s)")
+        first = test_entries[0]
+        self.check(
+            first.get("path", "").endswith("/systemone")
+            and first.get("body_shape", {}).get("model") == "jev-latest"
+            and first.get("key_matches") is True
+            and "Does this test message say Relay?" in (first.get("question") or ""),
+            "test request shape",
+            f"path={first.get('path')} model={first.get('body_shape', {}).get('model')} key_matches={first.get('key_matches')}",
+        )
+        self.snapshot("model-configured")
+
+        # A message saved before the model is still held back until the agreement is given.
+        time.sleep(3)
+        self.relaunch_inbox()
+        time.sleep(3)
+        held_entries = self.log_entries()
+        self.check(
+            len(held_entries) == 1,
+            "older message not sent without agreement",
+            f"fake endpoint still has {len(held_entries)} request(s) since setup",
+        )
+        held_disclosures = self.db(f"SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = '{TENANT}';")
+        self.check(held_disclosures == "0", "no disclosure while held", f"ai_disclosures rows: {held_disclosures}")
+
+        # Agree to check older messages, then the first model rule is unsure and the second matches.
+        settings = self.open_settings()
+        xml, older_button = self.scroll_detail_to(label="Also check older messages", max_swipes=8)
+        if older_button is None:
+            older_button = self.find_node(xml, text="Also check older messages")
+        self.require(older_button is not None, "older-messages control shown", "Also check older messages is on the model card")
+        self.tap_node(older_button)
+        agree_dialog = self.wait_until(
+            lambda x: x if "Check older messages too?" in x and "Messages already saved on this phone" in x else None,
+            12,
+            overlay=False,
+        )
+        self.require(agree_dialog is not None, "older-messages dialog copy", "dialog explains older messages before allowing them")
+        self.snapshot("older-messages-dialog")
+        if not self.tap_label("Check older messages", agree_dialog):
+            raise CheckFailure("Check older messages confirm button not found")
+        agreed = self.wait_until(
+            lambda x: x if "Messages saved before this model was set up can be checked too." in x else None,
+            12,
+            overlay=False,
+        )
+        self.require(agreed is not None, "older-messages agreement saved", "Settings now says older messages can be checked too")
+
+        self.set_control(
+            mode="match",
+            expect_key="fake-jev-key",
+            question_modes=[
+                {"contains": "travel refund", "mode": "not-sure"},
+                {"contains": "urgent parcel", "mode": "match"},
+            ],
+        )
+        before_count = len(self.log_entries())
+        self.set_clock(local_pkt(2027, 1, 2, 12, 10))
+        self.relaunch_inbox()
+        rule, slug, method, origin = self.wait_classification(old_archive)
+        self.require(
+            rule == beta_id and slug == "delivery",
+            "first model rule unsure, second one matches",
+            f"old message filed by Beta into {slug!r} (rule {rule!r}, expected {beta_id!r})",
+        )
+        entries = self.wait_request_count(before_count + 2)
+        self.require(len(entries) >= before_count + 2, "two model call requests", f"fake endpoint saw {len(entries) - before_count} new request(s)")
+        alpha_call, beta_call = entries[before_count], entries[before_count + 1]
+        alpha_question = alpha_call.get("question") or ""
+        beta_question = beta_call.get("question") or ""
+        self.check(
+            "Does this message match the rule" in alpha_question and "travel refund" in alpha_question,
+            "first rule question wording",
+            f"question: {alpha_question[:140]!r}",
+        )
+        self.check(
+            "Does this message match the rule" in beta_question and "urgent parcel" in beta_question,
+            "second rule question wording",
+            f"question: {beta_question[:140]!r}",
+        )
+        self.check(
+            alpha_call.get("mode") == "not-sure" and beta_call.get("mode") == "match",
+            "rule order with unsure first",
+            f"modes in order: {alpha_call.get('mode')} then {beta_call.get('mode')}",
+        )
+        for name, call in (("first", alpha_call), ("second", beta_call)):
+            state = (call.get("body") or {}).get("state") or {}
+            self.check(
+                "sender" in state and "subject" in state and "body" in state,
+                f"{name} request sends sender subject body",
+                f"state fields: {sorted(state.keys())}",
+            )
+        disclosures = self.disclosures_for_source(old_archive)
+        self.check(
+            len(disclosures) >= 2
+            and disclosures[0]["decision"] == "undecided"
+            and disclosures[0]["failure"] == ""
+            and disclosures[1]["decision"] == "match",
+            "disclosures record unsure then match",
+            f"rows: {[(d['decision'], d['failure']) for d in disclosures]}",
+        )
+        if disclosures:
+            fields = json.loads(disclosures[1]["fields"])
+            self.check(
+                {"sender", "subject", "body"}.issubset(set(fields)),
+                "disclosure records full fields",
+                f"disclosed fields: {fields}",
+            )
+        self.snapshot("model-rules-filed")
+
+        # Activity shows rule names, decisions and fields from on-phone data.
+        activity = self.open_activity()
+        collected = self.collect_activity()
+        for expected in (
+            "Alpha Refund Rule · model call",
+            "Beta Parcel Rule · model call",
+            "Not sure",
+            "Matched",
+            "sender",
+            "subject",
+            "body",
+            "Rule created",
+            "Alpha Refund Rule · v1",
+            "Beta Parcel Rule · v1",
+        ):
+            self.check(expected in collected, f"activity shows {expected}", f"Activity timeline contains {expected!r}")
+        self.snapshot("activity-model")
+        self.back_from_activity()
+
+        # Disclosure history is reachable from a model-filed message and shows metadata only.
+        disclosures_screen = self.open_disclosures_from_message("Can you pick up the parcel")
+        self.check("Rule checked by your model" in disclosures_screen, "disclosure card purpose", "shows Rule checked by your model")
+        self.check("Model: jev-latest" in disclosures_screen, "disclosure card model", "shows jev-latest")
+        self.check("Sent to 127.0.0.1" in disclosures_screen, "disclosure card host", "shows the endpoint host")
+        self.check(
+            "sender" in disclosures_screen and "subject" in disclosures_screen and "body" in disclosures_screen,
+            "disclosure card field names",
+            "renders sender, subject and body chips",
+        )
+        self.snapshot("disclosures")
+        # Disclosure history was opened from the message detail; step back twice to the Inbox.
+        for _ in range(2):
+            self.tap_desc("Go back") or self.shell("input keyevent 4")
+            time.sleep(0.7)
+        self.wait_inbox_ready(15)
+        leaked = self.db(
+            "SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = '"
+            + TENANT
+            + "' AND (disclosed_fields LIKE '%parcel%' OR disclosed_fields LIKE '%Can you pick up%' "
+            "OR redactions LIKE '%Can you pick up%');"
+        )
+        self.check(leaked == "0", "disclosure history stores metadata only", "no message text in ai_disclosures")
+
+        # A failing first rule does not block the second.
+        self.set_control(
+            mode="match",
+            expect_key="fake-jev-key",
+            question_modes=[{"contains": "travel refund", "mode": "reject"}],
+        )
+        before_count = len(self.log_entries())
+        self.set_clock(local_pkt(2027, 1, 2, 12, 15))
+        second_archive = self.post_and_record(2002, "Second parcel", SECOND_MESSAGE)
+        self.relaunch_inbox()
+        rule, slug, _, _ = self.wait_classification(second_archive)
+        self.require(
+            rule == beta_id and slug == "delivery",
+            "failing first rule does not block second",
+            f"second message filed by Beta into {slug!r} (rule {rule!r})",
+        )
+        entries = self.wait_request_count(before_count + 2)
+        self.require(len(entries) >= before_count + 2, "requests for failing first rule", f"new requests: {len(entries) - before_count}")
+        self.check(
+            entries[before_count].get("status") == 401 and entries[before_count + 1].get("status") == 200,
+            "first request refused second answered",
+            f"statuses: {entries[before_count].get('status')} then {entries[before_count + 1].get('status')}",
+        )
+        second_disclosures = self.disclosures_for_source(second_archive)
+        self.check(
+            len(second_disclosures) >= 2
+            and second_disclosures[0]["failure"] == "bad-key"
+            and second_disclosures[1]["decision"] == "match",
+            "filing stores specific failure reason",
+            f"rows: {[(d['decision'], d['failure']) for d in second_disclosures]}",
+        )
+        self.open_rules()
+        rules_xml = self.wait_text_with_scroll("Model error")
+        self.check("Model error" in rules_xml, "rule card shows model error", "Rules list marks the failing rule")
+        self.check(
+            "Your model rejected the key (401)" in rules_xml,
+            "rule card names bad key",
+            "failing rule card shows the 401 message",
+        )
+        self.snapshot("rules-model-error")
+        self.open_activity()
+        self.press_activity_filter("Errors")
+        errors_xml = self.collect_activity(max_swipes=6)
+        self.check("Alpha Refund Rule: model error" in errors_xml, "activity names failing rule", "Errors filter lists Alpha Refund Rule: model error")
+        self.check("Beta Parcel Rule: model error" not in errors_xml, "matching rule not an error", "Errors filter has no entry for Beta")
+        self.snapshot("activity-errors")
+        self.back_from_activity()
+
+        # Redirect refusal: 307 from the main endpoint to a second address must reach nothing.
+        sink_before = len(self.log_entries(self.sink_log))
+        self.set_control(
+            mode="redirect",
+            redirect_to="http://127.0.0.1:18081/v1/systemone",
+        )
+        before_count = len(self.log_entries())
+        self.set_clock(local_pkt(2027, 1, 2, 12, 20))
+        third_archive = self.post_and_record(2003, "Third parcel", THIRD_MESSAGE)
+        self.relaunch_inbox()
+        entries = self.wait_request_count(before_count + 2, timeout=45)
+        self.require(len(entries) >= before_count + 2, "redirect attempts logged", f"new requests: {len(entries) - before_count}")
+        time.sleep(2.5)
+        self.check(
+            all(entry.get("status") == 307 for entry in entries[before_count : before_count + 2]),
+            "redirect answered 307",
+            f"statuses: {[entry.get('status') for entry in entries[before_count:before_count + 2]]}",
+        )
+        sink_after = self.log_entries(self.sink_log)
+        self.require(
+            len(sink_after) == sink_before,
+            "redirect sends nothing to the second address",
+            f"second address request count stayed {sink_before}",
+        )
+        third_disclosures = self.disclosures_for_source(third_archive)
+        self.check(
+            len(third_disclosures) >= 2
+            and all(row["failure"] == "endpoint-unreachable" for row in third_disclosures),
+            "redirect reported as failure",
+            f"reasons: {[row['failure'] for row in third_disclosures]}",
+        )
+        settings = self.open_settings()
+        settings = self.wait_text_with_scroll("Last model error")
+        self.check("Last model error" in settings, "settings shows latest failure", "Settings displays Last model error after redirect")
+        self.check(
+            "Relay could not reach your model" in settings,
+            "settings names unreachable model",
+            "Last model error explains the reachability problem",
+        )
+        self.snapshot("settings-model-error")
+
+        # Saving the model settings clears an older error.
+        time.sleep(1.2)
+        self.open_model_dialog()
+        self.save_model_dialog()
+        time.sleep(1.5)
+        settings_after_save = self.open_settings()
+        self.check(
+            "Last model error" not in settings_after_save,
+            "saving settings clears stale error",
+            "Settings no longer shows Last model error after Save",
+        )
+
+        # Test button failure messages match the shared refusal reasons.
+        self.open_model_dialog()
+        for control, expected, label in (
+            ({"mode": "reject", "expect_key": "fake-jev-key"}, "The endpoint rejected the key", "bad key"),
+            ({"mode": "redirect", "redirect_to": "http://127.0.0.1:18081/v1/systemone"}, "Relay could not reach that address", "redirect"),
+            ({"mode": "forbidden"}, "The provider refused access (403)", "forbidden"),
+            ({"mode": "not-found"}, "The address or model name is wrong", "wrong address or model"),
+        ):
+            self.set_control(**control)
+            self.press_dialog_test(expected)
+            self.pass_check(f"Test failure message {label}", f"dialog shows the {label} message")
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        self.press_dialog_test("Works. The model answered.")
+        self.snapshot("model-test-sick")
+        self.cancel_model_dialog()
+
+        # The failed redirect capture is still eligible and files once the model answers again.
+        self.set_control(
+            mode="match",
+            expect_key="fake-jev-key",
+            question_modes=[
+                {"contains": "travel refund", "mode": "not-sure"},
+                {"contains": "urgent parcel", "mode": "match"},
+            ],
+        )
+        self.relaunch_inbox()
+        rule, slug, _, _ = self.wait_classification(third_archive)
+        self.require(
+            rule == beta_id and slug == "delivery",
+            "failed capture retries after model is fixed",
+            f"third message filed by Beta into {slug!r} (rule {rule!r})",
+        )
+        self.write_model_ledger()
+        self.pass_check("model-fake complete", "all fake endpoint checks finished")
+
+    def group_model_real(self) -> None:
+        if not self.live_key:
+            raise CheckFailure("OPENROUTER_API_KEY is not set; the real Jev run needs the user's key in the environment")
+        self.resume_session("model-real", local_pkt(2027, 1, 2, 13, 0))
+        self.ensure_rules()
+        self.open_model_dialog()
+        # No snapshot until after Save: the key field is filled in this dialog.
+        self.fill_model(
+            preset="Jev via OpenRouter",
+            protocol="Decision engine",
+            base_url="https://openrouter.ai/api/v1",
+            model="jev-latest",
+            key=self.live_key,
+            key_was_configured=True,
+        )
+        self.press_dialog_test("Works. The model answered.", timeout=45)
+        self.pass_check("real Jev test works", "Test answered through https://openrouter.ai/api/v1")
+        settings = self.save_model_dialog()
+        self.check(
+            "Only new messages are checked. Older ones stay waiting for a model." in settings,
+            "new host resets older-messages choice",
+            "switching to the real endpoint starts a new activeSince boundary",
+        )
+        self.snapshot("real-model-configured")
+
+        # Two synthetic messages: a parcel delivery (match) and a lunch invite (no match).
+        self.set_clock(local_pkt(2027, 1, 2, 13, 5))
+        parcel_archive = self.post_and_record(2101, "Delivery update", LIVE_PARCEL_MESSAGE)
+        self.relaunch_inbox()
+        beta_id = self.rule_id(BETA_RULE)
+        rule, slug, _, _ = self.wait_classification(parcel_archive, timeout=60)
+        self.require(
+            rule == beta_id and slug == "delivery",
+            "real Jev files a matching message",
+            f"parcel message filed by Beta into {slug!r} (rule {rule!r})",
+        )
+        self.set_clock(local_pkt(2027, 1, 2, 13, 8))
+        lunch_archive = self.post_and_record(2102, "Lunch", LIVE_LUNCH_MESSAGE, sender="Team")
+        self.relaunch_inbox()
+
+        # The no-match message has no classification; wait for its two semantic decisions.
+        deadline = time.time() + 60
+        decisions = ""
+        while time.time() < deadline:
+            decisions = self.db(
+                "SELECT sd.decision || '~' || sd.model || '~' || COALESCE(sd.filter_rule_id, '') "
+                "FROM semantic_decisions sd JOIN source_items si "
+                "ON si.tenant_id = sd.tenant_id AND si.id = sd.source_item_id "
+                f"WHERE si.archive_id = '{lunch_archive}' ORDER BY sd.filter_rule_id;"
+            )
+            if len(decisions.splitlines()) >= 2 and "no-match" in decisions:
+                break
+            time.sleep(1.0)
+        self.check(
+            decisions.count("no-match") >= 2,
+            "real Jev rejects a non-matching message",
+            f"semantic decisions: {decisions.replace(chr(10), '; ')[:200]!r}",
+        )
+        for archive_id, label in ((parcel_archive, "parcel"), (lunch_archive, "lunch")):
+            rows = self.disclosures_for_source(archive_id)
+            openrouter_rows = [row for row in rows if row["host"] == "openrouter.ai" and row["model"] == "jev-latest"]
+            self.check(
+                len(openrouter_rows) >= 2
+                and all(row["failure"] == "" and row["disclosed"] == "1" for row in openrouter_rows),
+                f"real Jev disclosures recorded for {label}",
+                f"hosts/models: {[(r['host'], r['model'], r['decision'], r['failure']) for r in rows]}",
+            )
+            for row in openrouter_rows:
+                fields = json.loads(row["fields"])
+                self.check(
+                    {"sender", "subject", "body"}.issubset(set(fields)),
+                    f"real Jev sent full fields for {label}",
+                    f"fields: {fields}",
+                )
+        self.snapshot("real-model-filed")
+        self.open_activity()
+        real_activity = self.collect_activity()
+        self.check("Beta Parcel Rule · model call" in real_activity, "activity shows real model call", "Beta Parcel Rule model call is listed")
+        self.check("Matched" in real_activity and "No match" in real_activity, "activity shows match and no match", "real Jev decisions appear in Activity")
+        self.snapshot("real-model-activity")
+        self.back_from_activity()
+
+        # Point back at the local fake endpoint so rollback launches never call the paid provider.
+        self.open_model_dialog()
+        self.fill_model(
+            protocol="Decision engine",
+            base_url="http://127.0.0.1:18080/v1",
+            model="jev-latest",
+            key="fake-jev-key",
+            key_was_configured=True,
+        )
+        self.save_model_dialog()
+        self.set_control(mode="match", expect_key="fake-jev-key", question_modes=[
+            {"contains": "travel refund", "mode": "not-sure"},
+            {"contains": "urgent parcel", "mode": "match"},
+        ])
+        self.write_model_ledger()
+        self.pass_check("model-real complete", "real Jev run finished and model restored to the fake endpoint")
+
+    def group_model_rollback(self) -> None:
+        self.current_group = "model-rollback"
+        self.log("=== group model-rollback ===")
+        ledger_path = self.out / "model-ledger.json"
+        if not ledger_path.exists():
+            raise CheckFailure("model-ledger.json missing; roll back from the model run output directory")
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 2, 14, 0))
+        self.wake_screen()
+        before_version = self.db("PRAGMA user_version;")
+        before_archive = self.app_sql("databases/relay-capture.db", "SELECT COUNT(*) FROM capture_archive;").strip()
+        before_source = self.db("SELECT COUNT(*) FROM source_items;")
+        before_rules = len(
+            [line for line in self.db(f"SELECT id FROM filter_rules WHERE tenant_id = '{TENANT}';").splitlines() if line]
+        )
+        before_disclosures = self.db(f"SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = '{TENANT}';")
+        before_crashes = self.relay_crash_count()
+        self.log(
+            f"ROLLBACK before launch: schema v{before_version}, {before_archive} archive rows, "
+            f"{before_source} source rows, {before_rules} rule revisions, {before_disclosures} disclosures"
+        )
+        for attempt in (1, 2):
+            self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+            self.launch_direct() if self.bundled else self.launch_dev_url()
+            self._finish_launch_to_inbox()
+            inbox = self.wait_until(
+                lambda x: x if "Search the inbox" in x and "All" in x else None,
+                20,
+                overlay=False,
+            )
+            self.require(inbox is not None, f"rollback opens saved Inbox attempt {attempt}", "previous build opens to Inbox")
+            if attempt == 1:
+                chunks = [inbox]
+                for _ in range(18):
+                    current = self.dump_xml()
+                    chunks.append(current)
+                    self.swipe("up")
+                    after = self.dump_xml()
+                    if "No older messages" in after and after == current:
+                        break
+                collected = "\n".join(chunks)
+                missing = [text for text in ledger.get("message_texts", []) if text not in collected]
+                self.require(
+                    not missing,
+                    "rollback keeps every model-run message visible",
+                    f"Inbox shows {len(ledger.get('message_texts', [])) - len(missing)}/"
+                    f"{len(ledger.get('message_texts', []))} messages"
+                    + (f"; missing: {missing[:4]!r}" if missing else ""),
+                )
+                ids = ledger.get("archive_ids", [])
+                if ids:
+                    quoted = ",".join(f"'{row_id}'" for row_id in ids)
+                    archive_ids = self.app_sql(
+                        "databases/relay-capture.db",
+                        f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});",
+                    ).strip()
+                    source_ids = self.db(
+                        f"SELECT COUNT(*) FROM source_items WHERE tenant_id = '{TENANT}' AND archive_id IN ({quoted});"
+                    )
+                    self.require(
+                        archive_ids == str(len(ids)) and source_ids == str(len(ids)),
+                        "rollback keeps model-run capture rows",
+                        f"archive {archive_ids}/{len(ids)}, source_items {source_ids}/{len(ids)}",
+                    )
+        after_version = self.db("PRAGMA user_version;")
+        after_archive = self.app_sql("databases/relay-capture.db", "SELECT COUNT(*) FROM capture_archive;").strip()
+        after_source = self.db("SELECT COUNT(*) FROM source_items;")
+        after_rules = len(
+            [line for line in self.db(f"SELECT id FROM filter_rules WHERE tenant_id = '{TENANT}';").splitlines() if line]
+        )
+        current_rule_rows = set(
+            line.strip()
+            for line in self.db(
+                "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                f"WHERE tenant_id = '{TENANT}';"
+            ).splitlines()
+            if line.strip()
+        )
+        missing_rules = [row for row in ledger.get("rule_rows", []) if row not in current_rule_rows]
+        self.require(
+            after_version == before_version,
+            "rollback keeps schema after reading",
+            f"schema stayed v{after_version} (was v{before_version})",
+        )
+        self.require(
+            after_archive == before_archive and after_source == before_source,
+            "rollback keeps capture rows",
+            f"archive {after_archive}/{before_archive}, source_items {after_source}/{before_source}",
+        )
+        self.require(
+            after_rules == before_rules and not missing_rules,
+            "rollback keeps rules",
+            f"{after_rules}/{before_rules} rule revisions remain"
+            + (f"; missing: {missing_rules[:2]!r}" if missing_rules else ""),
+        )
+        self.check(
+            self.relay_crash_count() <= before_crashes,
+            "rollback no new crash",
+            "no Relay crash appeared while opening the previous build",
+        )
+        self.snapshot("model-rollback-inbox")
+        self.pass_check("model-rollback complete", "previous build opened all saved model-run data")
+
+    def run_groups(self, groups: list[str]) -> int:
+        mapping = {
+            "model-fake": self.group_model_fake,
+            "model-real": self.group_model_real,
+            "model-rollback": self.group_model_rollback,
+        }
+        for name in groups:
+            if name not in mapping:
+                raise SystemExit(f"unknown group: {name}")
+            self.run_group(name, mapping[name])
+        summary = (
+            f"summary: {len(self.lines) - len(self.failures)} log lines, "
+            f"{len(self.failures)} failure(s), {len(self.crashes)} crash(es)"
+        )
+        result = "pass" if not self.failures else "fail"
+        self.log(summary)
+        for failure in self.failures:
+            self.log(f"FAILED {failure}")
+        (self.out / "RESULT").write_text(
+            f"RESULT {result}\n" + ("\n".join(self.failures) + "\n" if self.failures else ""),
+            encoding="utf-8",
+        )
+        return 0 if not self.failures else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--device-sh", required=True)
+    parser.add_argument("--groups", default="model-fake,model-real")
+    parser.add_argument("--bundled", action="store_true")
+    args = parser.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    checks = out / "checks.log"
+    if checks.exists():
+        checks.unlink()
+    runner = ModelRunner(out, Path(args.device_sh), bundled=args.bundled)
+    groups = [part.strip() for part in args.groups.split(",") if part.strip()]
+    status = runner.run_groups(groups)
+    # Never leave the live key in evidence if a UI tree accidentally captured it.
+    if runner.live_key:
+        for path in out.rglob("*"):
+            if path.is_file() and path.suffix in {".log", ".txt", ".xml", ".json", ".jsonl"}:
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (UnicodeDecodeError, OSError):
+                    continue
+                if runner.live_key in text:
+                    path.write_text(text.replace(runner.live_key, "[redacted-key]"), encoding="utf-8")
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

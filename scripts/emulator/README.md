@@ -145,3 +145,16 @@ rm -rf "${RELAY_EMULATOR_HOME:-$HOME/.bloks/relay-emulator}"
 That removes the SDK overlay, system image, AVD, Maestro, APKs, Gradle module cache, and run
 artifacts (about 9 GB; first rebuild re-downloads the NDK and Gradle task caches). Repo dependencies
 in `node_modules` are separate.
+
+# Run the device model-rule gate: fresh install, fake decision-engine endpoint with an unsure
+# first rule and matching second rule, redirect refusal (sink server gets zero requests), older
+# messages agreement, Activity and disclosure history, one real Jev request through OpenRouter
+# (reads OPENROUTER_API_KEY from the environment, never logs or screenshots it), then rollback to
+# the previous local-only APK. Saves evidence under --out.
+scripts/emulator/model-gate.sh --apk path/to/new.apk --out /path/to/new-run [--stop]
+
+# Fake endpoint alone (used by model-gate.sh, both listeners on the host via adb reverse):
+#   mode: match | nomatch | not-sure | reject | forbidden | no-credit | rate-limit | not-found |
+#         invalid | timeout | redirect (redirect_to)
+#   question_modes: [{contains, mode}] answers each rule wording differently
+python3 scripts/emulator/fake-jev-server.py --port 18080 --log requests.jsonl --control control.json

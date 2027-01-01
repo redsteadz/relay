@@ -17,10 +17,23 @@ Control file:
   {"mode": "invalid"}           200 with a body that is not a decision
   {"mode": "rate-limit"}        429
   {"mode": "not-found"}         404, wrong address or model name
+  {"mode": "redirect", "redirect_to": "http://127.0.0.1:18081/v1/systemone"}
+                                307 pointing at another http address; Relay must refuse it and the
+                                second server must receive nothing
+
+`question_modes` overrides the mode per rule wording, matched as a substring of the question Relay
+sends (the system-one `instructions` or the chat user question), so one server can answer an unsure
+first rule and a matching second rule:
+
+  {"mode": "match",
+   "question_modes": [
+     {"contains": "travel refund", "mode": "not-sure"},
+     {"contains": "urgent parcel", "mode": "match"}
+   ]}
 
 Every request is appended to a JSONL log: time, path, authorization presence and a short key hash,
-mode used, status, and the parsed request body. That log is the evidence for what the app sent, in
-what order, and to which host.
+mode used, effective question, status, and the parsed request body. That log is the evidence for
+what the app sent, in what order, and to which host.
 
 Synthetic only: it is bound to loopback and reached from the emulator through `adb reverse`.
 """
@@ -64,6 +77,57 @@ def protocol_for(path: str) -> str:
     if path.rstrip("/").endswith("/systemone"):
         return "system-one"
     return "unknown"
+
+
+def extract_question(parsed_body: Any, protocol: str) -> str | None:
+    """The rule question in either wire shape, for per-rule answers and log evidence."""
+    if not isinstance(parsed_body, dict):
+        return None
+    if protocol == "chat":
+        messages = parsed_body.get("messages")
+        if not isinstance(messages, list):
+            return None
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if not isinstance(content, str):
+                return None
+            try:
+                user = json.loads(content)
+            except Exception:
+                return None
+            question = user.get("question") if isinstance(user, dict) else None
+            return question if isinstance(question, str) else None
+        return None
+    questions = parsed_body.get("questions")
+    if isinstance(questions, dict):
+        entry = questions.get(QUESTION_KEY)
+        if isinstance(entry, dict) and isinstance(entry.get("instructions"), str):
+            return entry["instructions"]
+    return None
+
+
+def resolve_mode(
+    base_mode: str, control: dict[str, Any], question: str | None
+) -> tuple[str, dict[str, Any]]:
+    """Apply a per-question override when the request wording names one."""
+    entries = control.get("question_modes")
+    if question is None or not isinstance(entries, list):
+        return base_mode, control
+    lowered = question.casefold()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        needle = entry.get("contains")
+        if not isinstance(needle, str) or not needle or needle.casefold() not in lowered:
+            continue
+        merged = dict(control)
+        for key in ("mode", "noul", "confidence", "decision", "delay_ms"):
+            if key in entry:
+                merged[key] = entry[key]
+        return str(merged.get("mode", base_mode)), merged
+    return base_mode, control
 
 
 def system_one_reply(mode: str, control: dict[str, Any]) -> dict[str, Any]:
@@ -173,8 +237,10 @@ class Handler(BaseHTTPRequestHandler):
             parsed_body = None
 
         control = load_control(self.control_path)
-        mode = str(control.get("mode", "match"))
+        base_mode = str(control.get("mode", "match"))
         protocol = protocol_for(self.path)
+        question = extract_question(parsed_body, protocol)
+        mode, control = resolve_mode(base_mode, control, question)
         delay_ms = int(control.get("delay_ms", 0) or 0)
         authorization = self.headers.get("Authorization") or ""
         bearer = authorization[7:] if authorization.lower().startswith("bearer ") else ""
@@ -201,9 +267,25 @@ class Handler(BaseHTTPRequestHandler):
             "key_fingerprint": key_fingerprint(bearer) if bearer else None,
             "key_matches": key_ok if expected_key else None,
             "mode": mode,
+            "base_mode": base_mode,
+            "question": question,
             "body_shape": body_shape,
             "body": parsed_body,
         }
+
+        if mode == "redirect":
+            target = control.get("redirect_to")
+            if not isinstance(target, str) or not target:
+                target = "http://127.0.0.1:18081/v1/systemone"
+            self._record({**base, "status": 307, "redirect_to": target})
+            try:
+                self.send_response(307)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
 
         if mode == "timeout":
             # Hold the request open well past the app's 8 s timeout, then close without a decision.
