@@ -2184,10 +2184,12 @@ VALUES
                             current_buffer = self.crash_buffer()
                             if self.relay_crash_count(current_buffer) > before_count:
                                 outcome = "crash"
+                                # The crash buffer is cumulative, so the newest crash is the
+                                # last matching line, not the first one from an earlier trial.
                                 detail = next(
                                     (
                                         line.strip()
-                                        for line in current_buffer.splitlines()
+                                        for line in reversed(current_buffer.splitlines())
                                         if "FATAL EXCEPTION" in line
                                         or "Unable to find viewState" in line
                                     ),
