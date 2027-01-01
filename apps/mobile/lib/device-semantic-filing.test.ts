@@ -251,4 +251,90 @@ describe("resolving what the deterministic pass could not decide", () => {
       close();
     }
   });
+
+  it("does not ask a later rule once an earlier rule matched the same capture", async () => {
+    const { close, store: database } = store();
+    const first = "70300000-0000-4000-8000-0000000000a1";
+    const second = "70300000-0000-4000-8000-0000000000b2";
+    try {
+      const fetcher = vi.fn(() => Promise.resolve(reply("match", 0.95)));
+      const result = await resolveAwaitingModel(
+        [awaiting(ITEM, first), awaiting(ITEM, second)],
+        [semanticRule(first), semanticRule(second)],
+        { config: CONFIG, database, fetcher, tenantId: TENANT },
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(result.evaluated).toBe(1);
+      expect(result.decisions.get(ITEM)?.get(first)).toBe("match");
+      expect(result.decisions.get(ITEM)?.has(second)).toBe(false);
+    } finally {
+      close();
+    }
+  });
+
+  it("asks a later rule when an earlier rule did not match", async () => {
+    const { close, store: database } = store();
+    const first = "70300000-0000-4000-8000-0000000000a1";
+    const second = "70300000-0000-4000-8000-0000000000b2";
+    try {
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(reply("no-match", 0.95))
+        .mockResolvedValueOnce(reply("match", 0.95));
+      const result = await resolveAwaitingModel(
+        [awaiting(ITEM, first), awaiting(ITEM, second)],
+        [semanticRule(first), semanticRule(second)],
+        { config: CONFIG, database, fetcher, tenantId: TENANT },
+      );
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(result.evaluated).toBe(2);
+      expect(result.decisions.get(ITEM)?.get(first)).toBe("no-match");
+      expect(result.decisions.get(ITEM)?.get(second)).toBe("match");
+    } finally {
+      close();
+    }
+  });
+
+  it("asks a retried earlier rule before a later rule and skips the later one on match", async () => {
+    const { close, store: database } = store();
+    const first = "70300000-0000-4000-8000-0000000000a1";
+    const second = "70300000-0000-4000-8000-0000000000b2";
+    try {
+      const fetcher = vi.fn(() => Promise.resolve(reply("match", 0.95)));
+      const result = await resolveAwaitingModel(
+        [awaiting(ITEM, second), awaiting(ITEM, first)],
+        [semanticRule(first), semanticRule(second)],
+        { config: CONFIG, database, fetcher, tenantId: TENANT },
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(result.evaluated).toBe(1);
+      expect(result.decisions.get(ITEM)?.get(first)).toBe("match");
+      expect(result.decisions.get(ITEM)?.has(second)).toBe(false);
+    } finally {
+      close();
+    }
+  });
+
+  it("does not let skipped rules use a slot of the per-pass limit", async () => {
+    const { close, store: database } = store();
+    const first = "70300000-0000-4000-8000-0000000000a1";
+    const second = "70300000-0000-4000-8000-0000000000b2";
+    const third = "70300000-0000-4000-8000-0000000000c3";
+    const otherItem = "70100000-0000-4000-8000-000000000002";
+    try {
+      const fetcher = vi.fn(() => Promise.resolve(reply("match", 0.95)));
+      const result = await resolveAwaitingModel(
+        [awaiting(ITEM, first), awaiting(ITEM, second), awaiting(otherItem, third)],
+        [semanticRule(first), semanticRule(second), semanticRule(third)],
+        { config: CONFIG, database, fetcher, limit: 2, tenantId: TENANT },
+      );
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(result.evaluated).toBe(2);
+      expect(result.decisions.get(ITEM)?.get(first)).toBe("match");
+      expect(result.decisions.get(ITEM)?.has(second)).toBe(false);
+      expect(result.decisions.get(otherItem)?.get(third)).toBe("match");
+    } finally {
+      close();
+    }
+  });
 });

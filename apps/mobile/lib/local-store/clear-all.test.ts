@@ -45,6 +45,12 @@ async function seedProfileCategories(
      VALUES (?, 'capture-2', 'rule-1', 'rules-key', ?, ?)`,
     [profileId, "2027-01-01T10:00:00.000Z", profileId],
   );
+  await store.runAsync(
+    `INSERT INTO filing_waiting
+       (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+     VALUES (?, 'capture-2', 'rule-2', 'rules-key', ?, ?)`,
+    [profileId, "2027-01-01T10:00:00.000Z", profileId],
+  );
 }
 
 describe.skipIf(sqlite === undefined)("clearAllLocalStore", () => {
@@ -70,6 +76,7 @@ describe.skipIf(sqlite === undefined)("clearAllLocalStore", () => {
           "classifications",
           "filing_marks",
           "filing_pending",
+          "filing_waiting",
           "semantic_decisions",
         ]) {
           const row = await store.getFirstAsync<{ count: number }>(

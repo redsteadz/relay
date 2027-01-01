@@ -12,9 +12,9 @@
  *
  * The pass is advisory: it reports what it changed and never throws into the capture path, because
  * a capture that stays unfiled is filed on the next pass. Bounded by the rules the reader has; the
- * archive read only decrypts envelopes when a local rule actually references the body, and each
- * capture is read once per rule set because its filing mark records which rules it was checked
- * against. A capture waiting on a model carries a pending row instead, so later passes open only
+ * archive read decrypts envelopes when a local rule references the body or has a semantic clause,
+ * since model requests always send the body, and each capture is read once per rule set because
+ * its filing mark records which rules it was checked against. A capture waiting on a model carries a pending row instead, so later passes open only
  * the handful of captures they are about to ask about and open none when no endpoint is configured.
  * A capture whose envelope could not be read stays unmarked and is retried on the next pass.
  */
@@ -78,6 +78,7 @@ type CaptureRow = {
   archive_id: string;
   captured_at: string;
   class_category_id: string | null;
+  class_confidence: number | null;
   class_method: string | null;
   class_origin: string | null;
   class_rule_id: string | null;
@@ -101,6 +102,7 @@ const CAPTURE_COLUMNS = `si.id,
        c.origin AS class_origin,
        c.filter_rule_id AS class_rule_id,
        c.category_id AS class_category_id,
+       c.confidence AS class_confidence,
        c.method AS class_method`;
 
 const CAPTURE_JOIN = `FROM source_items si
@@ -178,7 +180,11 @@ async function envelopeContent(
 }
 
 function rulesNeedBody(rules: readonly ClassifiableRule[]): boolean {
-  return rules.some((rule) => referencedFilterFields(rule.plan).has("body"));
+  // Model requests always carry sender, subject and body (ADR-0019), whatever fields the stored
+  // plan names, so any rule with a semantic clause needs the archived body.
+  return rules.some(
+    (rule) => rule.plan.semantic !== undefined || referencedFilterFields(rule.plan).has("body"),
+  );
 }
 
 /**
@@ -199,10 +205,19 @@ function filingRulesKey(rules: readonly ClassifiableRule[]): string {
   return `${first.toString(16).padStart(8, "0")}${second.toString(16).padStart(8, "0")}`;
 }
 
+type RawClassification = {
+  categoryId: string | null;
+  confidence: number | null;
+  filterRuleId: string | null;
+  method: string | null;
+  origin: string | null;
+};
+
 type ProfileCaptures = {
   archiveBySource: Map<string, string>;
   captures: ClassifiableCapture[];
   needsBody: boolean;
+  rawClassifications: Map<string, RawClassification>;
   readArchiveIds: Set<string>;
 };
 
@@ -245,7 +260,7 @@ async function capturesForProfile(
              AND fm.rules_key = ?
         )
         AND NOT EXISTS (
-          SELECT 1 FROM filing_pending fp
+          SELECT 1 FROM filing_waiting fp
            WHERE fp.tenant_id = si.tenant_id
              AND fp.source_item_id = si.id
              AND fp.rules_key = ?
@@ -285,6 +300,7 @@ async function capturesForProfile(
       archiveBySource: new Map(),
       captures: [],
       needsBody,
+      rawClassifications: new Map(),
       readArchiveIds: new Set(),
     };
   }
@@ -300,9 +316,17 @@ async function capturesForProfile(
     : { content: new Map(), readArchiveIds: new Set() };
   const factsBySource = factValueMap(facts);
   const archiveBySource = new Map<string, string>();
+  const rawClassifications = new Map<string, RawClassification>();
 
   const captures = rows.map((row) => {
     archiveBySource.set(row.id, row.archive_id);
+    rawClassifications.set(row.id, {
+      categoryId: row.class_category_id,
+      confidence: row.class_confidence,
+      filterRuleId: row.class_rule_id,
+      method: row.class_method,
+      origin: row.class_origin,
+    });
     // An Unfiled row from an archived target still carries its deciding rule id. Blank that id
     // only when the rule now has a live target, so Restore rewrites the row; while the target is
     // archived the same rule id skips a rewrite, no-category rules skip identical rewrites, and a
@@ -339,7 +363,13 @@ async function capturesForProfile(
     };
   });
 
-  return { archiveBySource, captures, needsBody, readArchiveIds: envelope.readArchiveIds };
+  return {
+    archiveBySource,
+    captures,
+    needsBody,
+    rawClassifications,
+    readArchiveIds: envelope.readArchiveIds,
+  };
 }
 
 function semanticKey(sourceItemId: string, filterRuleId: string): string {
@@ -526,9 +556,16 @@ async function fileProfile(
   let filed = first.filed;
   let notSureEntries = first.notSure;
 
-  const eligiblePending = pending.filter((entry) =>
-    modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility),
-  );
+  const eligiblePending = pending.filter((entry) => {
+    // Never ask about a capture whose text could not be read this pass: without its body the model
+    // can return a wrong no-match that is then stored as settled. It stays waiting for a later pass.
+    const archiveId =
+      profile.archiveBySource.get(entry.capture.sourceItemId) ?? entry.capture.sourceItemId;
+    return (
+      profile.readArchiveIds.has(archiveId) &&
+      modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility)
+    );
+  });
   if (eligiblePending.length > 0 && config !== undefined) {
     semanticModel = config.model;
     try {
@@ -595,6 +632,18 @@ async function fileProfile(
     const key = semanticKey(sourceItemId, entry.filterRuleId);
     const confidence = notSureConfidence.get(key);
     if (confidence === undefined) continue;
+    const current = profile.rawClassifications.get(sourceItemId);
+    if (
+      current !== undefined &&
+      current.origin === "device" &&
+      current.method === "semantic" &&
+      current.categoryId === null &&
+      current.filterRuleId === entry.filterRuleId &&
+      current.confidence === confidence
+    ) {
+      notSureWritten.add(sourceItemId);
+      continue;
+    }
     notSureWritten.add(sourceItemId);
     const model = semanticModel ?? semanticModels.get(key);
     notSureWrites.push({

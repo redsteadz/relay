@@ -491,16 +491,18 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
     /*
      * Every skipped model rule is tracked, not only the first.
      *
-     * `filing_pending` now has one row per waiting rule for a capture. A first rule that is unsure,
+     * `filing_waiting` holds one row per waiting rule for a capture. A first rule that is unsure,
      * failing or held back cannot hide the next eligible one, and a rule that returned a
      * low-confidence answer is settled separately instead of being asked again while another waits.
+     * `filing_pending` keeps its original single-row shape so a phone still on the previous version
+     * can roll back and keep writing its own waiting rows.
      *
      * `semantic_decisions` gains `not_sure` and `confidence` so a settled below-threshold answer is
      * distinguishable from a failed attempt: an `undecided` row with `not_sure = 1` is a result and
      * is not retried until the rule set changes, while `not_sure = 0` is a failure that remains
      * eligible for a retry.
      */
-    `CREATE TABLE filing_pending_next (
+    `CREATE TABLE filing_waiting (
       tenant_id TEXT NOT NULL,
       source_item_id TEXT NOT NULL,
       filter_rule_id TEXT NOT NULL,
@@ -509,14 +511,12 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
       profile_id TEXT,
       PRIMARY KEY (tenant_id, source_item_id, filter_rule_id)
     )`,
-    `INSERT INTO filing_pending_next (
+    `INSERT INTO filing_waiting (
        tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id
      )
      SELECT tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id
        FROM filing_pending`,
-    `DROP TABLE filing_pending`,
-    `ALTER TABLE filing_pending_next RENAME TO filing_pending`,
-    `CREATE INDEX filing_pending_rules ON filing_pending (tenant_id, rules_key)`,
+    `CREATE INDEX filing_waiting_rules ON filing_waiting (tenant_id, rules_key)`,
     `ALTER TABLE semantic_decisions ADD COLUMN not_sure INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE semantic_decisions ADD COLUMN confidence REAL`,
   ],
@@ -549,4 +549,5 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "semantic_decisions",
   "filing_marks",
   "filing_pending",
+  "filing_waiting",
 ];

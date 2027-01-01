@@ -215,7 +215,7 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
     }
   });
 
-  it("upgrades version 8 waiting rules to one row per capture and rule", async () => {
+  it("upgrades version 8 waiting rules into one row per capture and rule", async () => {
     const { close, store } = localStoreDouble({ migrated: false });
     const tenant = "tenant-version-eight";
     try {
@@ -252,21 +252,47 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
       );
       expect(decision).toEqual({ confidence: null, decision: "no-match", not_sure: 0 });
 
-      // The rebuilt table now accepts a second waiting rule for the same capture.
+      // The old single-row table keeps its copy and the new table takes a second waiting rule.
       await store.runAsync(
-        `INSERT INTO filing_pending
+        `INSERT INTO filing_waiting
            (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
          VALUES (?, 'capture-1', 'rule-c', 'rules-key', ?, ?)`,
         [tenant, NOW_ISO, tenant],
       );
       const pending = await store.getAllAsync<{ filter_rule_id: string }>(
         `SELECT filter_rule_id
-           FROM filing_pending
+           FROM filing_waiting
           WHERE tenant_id = ? AND source_item_id = 'capture-1'
           ORDER BY filter_rule_id ASC`,
         [tenant],
       );
       expect(pending).toEqual([{ filter_rule_id: "rule-b" }, { filter_rule_id: "rule-c" }]);
+    } finally {
+      close();
+    }
+  });
+
+  it("leaves the previous version's filing_pending upsert working after version 9", async () => {
+    const { close, store } = localStoreDouble();
+    const tenant = "tenant-version-nine";
+    try {
+      const upsert = `INSERT INTO filing_pending
+         (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+       VALUES (?, 'capture-1', ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, source_item_id) DO UPDATE SET
+         filter_rule_id = excluded.filter_rule_id,
+         rules_key = excluded.rules_key,
+         pending_at = excluded.pending_at,
+         profile_id = excluded.profile_id`;
+      await store.runAsync(upsert, [tenant, "rule-a", "rules-key", NOW_ISO, tenant]);
+      await store.runAsync(upsert, [tenant, "rule-b", "rules-key-2", NOW_ISO, tenant]);
+      const row = await store.getFirstAsync<{ filter_rule_id: string; rules_key: string }>(
+        `SELECT filter_rule_id, rules_key
+           FROM filing_pending
+          WHERE tenant_id = ? AND source_item_id = 'capture-1'`,
+        [tenant],
+      );
+      expect(row).toEqual({ filter_rule_id: "rule-b", rules_key: "rules-key-2" });
     } finally {
       close();
     }

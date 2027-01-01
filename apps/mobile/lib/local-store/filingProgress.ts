@@ -75,7 +75,7 @@ export async function listPendingFilingCaptures(
     }>(
       `SELECT fp.source_item_id AS source_item_id,
               fp.filter_rule_id AS filter_rule_id
-         FROM filing_pending fp
+         FROM filing_waiting fp
          JOIN source_items si
            ON si.tenant_id = fp.tenant_id
           AND si.id = fp.source_item_id
@@ -173,19 +173,19 @@ export async function recordFilingProgress(
           [tenantId, sourceItemId, rulesKey, recordedAt, tenantId],
         );
         await transaction.runAsync(
-          "DELETE FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          "DELETE FROM filing_waiting WHERE tenant_id = ? AND source_item_id = ?",
           [tenantId, sourceItemId],
         );
       }
       for (const [sourceItemId, entries] of pendingBySource) {
         // Replace the capture's waiting rules with exactly the rules still unresolved this pass.
         await transaction.runAsync(
-          "DELETE FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          "DELETE FROM filing_waiting WHERE tenant_id = ? AND source_item_id = ?",
           [tenantId, sourceItemId],
         );
         for (const entry of entries) {
           await transaction.runAsync(
-            `INSERT INTO filing_pending
+            `INSERT INTO filing_waiting
                (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
              VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (tenant_id, source_item_id, filter_rule_id) DO UPDATE SET
@@ -197,7 +197,7 @@ export async function recordFilingProgress(
         }
       }
       await transaction.runAsync(
-        "DELETE FROM filing_pending WHERE tenant_id = ? AND rules_key <> ?",
+        "DELETE FROM filing_waiting WHERE tenant_id = ? AND rules_key <> ?",
         [tenantId, rulesKey],
       );
     });
