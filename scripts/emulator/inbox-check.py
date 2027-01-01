@@ -120,6 +120,10 @@ class InboxRunner:
     def crash_buffer(self) -> str:
         return self.adb_quiet("logcat", "-d", "-b", "crash", "-v", "threadtime", timeout=60)
 
+    def relay_crash_count(self, crash_buffer: str | None = None) -> int:
+        text = self.crash_buffer() if crash_buffer is None else crash_buffer
+        return text.count("Process: com.redsteadz.relay")
+
     def activity_exit_info(self) -> str:
         return self.adb_quiet("shell", f"dumpsys activity exit-info {PACKAGE}", timeout=60)
 
@@ -2058,6 +2062,105 @@ VALUES
 """,
         )
 
+    def group_tab_probe(self) -> None:
+        """Repeat the two-row immediate Settings tap probe and count crashes."""
+        trials = int(os.environ.get("RELAY_TAB_PROBE_TRIALS", "10"))
+        self.set_timezone()
+        self.wake_screen()
+        results: list[tuple[int, str, str]] = []
+        for trial in range(1, trials + 1):
+            self.current_group = f"tab-probe-{trial}"
+            self.set_clock(local_pkt(2027, 1, 1, 11, trial))
+            before_buffer = self.crash_buffer()
+            before_count = self.relay_crash_count(before_buffer)
+            outcome = "pass"
+            detail = ""
+            try:
+                self.launch_to_inbox(fresh=True)
+                self.post(ident=2100, conversation="Probe One", sender="Probe One", title="Probe One", text="Probe row one.")
+                self.post(ident=2101, conversation="Probe Two", sender="Probe Two", title="Probe Two", text="Probe row two.")
+                self.relaunch_inbox()
+                rows = self.wait_until(
+                    lambda candidate: candidate
+                    if "Probe One" in candidate and "Probe Two" in candidate
+                    else None,
+                    15,
+                    overlay=False,
+                )
+                if rows is None:
+                    outcome = "miss"
+                    detail = "rows did not appear within 15s"
+                else:
+                    settings_node = None
+                    for node in self.nodes(rows):
+                        label = node.attrib.get("text", "") or node.attrib.get("content-desc", "")
+                        bounds = parse_bounds(node)
+                        if label == "Settings" and bounds is not None and bounds[1] >= 1900 and bounds[3] > bounds[1]:
+                            settings_node = node
+                            break
+                    if settings_node is None:
+                        settings_node = self.find_node(rows, desc="Settings", bottom_only=True)
+                    if settings_node is None:
+                        outcome = "miss"
+                        detail = "Settings tab not found in the rows XML"
+                    else:
+                        self.tap_node(settings_node)
+                        deadline = time.time() + 11
+                        while time.time() < deadline:
+                            current_buffer = self.crash_buffer()
+                            if self.relay_crash_count(current_buffer) > before_count:
+                                outcome = "crash"
+                                detail = next(
+                                    (
+                                        line.strip()
+                                        for line in current_buffer.splitlines()
+                                        if "FATAL EXCEPTION" in line
+                                        or "Unable to find viewState" in line
+                                    ),
+                                    "Relay crash buffer entry",
+                                )
+                                evidence = self.out / "evidence" / self.current_group / "logs"
+                                evidence.mkdir(parents=True, exist_ok=True)
+                                (evidence / "crash-buffer.log").write_text(
+                                    current_buffer, encoding="utf-8"
+                                )
+                                (evidence / "activity-exit-info.txt").write_text(
+                                    self.activity_exit_info(), encoding="utf-8"
+                                )
+                                break
+                            time.sleep(1.0)
+                        if outcome == "pass":
+                            xml = self.dump_xml()
+                            activity = self.adb_quiet("shell", "dumpsys activity activities | grep -m1 ResumedActivity")
+                            alive = self.adb_quiet("shell", "pidof com.redsteadz.relay").strip()
+                            if bool(alive) and "com.redsteadz.relay" in activity and "Settings" in xml:
+                                outcome = "pass"
+                                detail = "Settings opened without a crash"
+                            else:
+                                outcome = "miss"
+                                detail = f"Relay alive={bool(alive)} activity={activity.strip()!r}"
+            except Exception as error:  # noqa: BLE001 - one trial's harness issue must not stop the probe
+                outcome = "error"
+                detail = repr(error)
+                self.snapshot(f"trial-{trial}-error", include_full_logcat=True)
+            self.log(f"TABPROBE {trial}/{trials}: {outcome}: {detail}")
+            results.append((trial, outcome, detail))
+        self.current_group = "tab-probe"
+        crashes = sum(1 for _, outcome, _ in results if outcome == "crash")
+        passes = sum(1 for _, outcome, _ in results if outcome == "pass")
+        summary = (
+            f"TABPROBE SUMMARY: trials={trials} crashes={crashes} passes={passes}\n"
+            + "\n".join(f"{trial}\t{outcome}\t{detail}" for trial, outcome, detail in results)
+            + "\n"
+        )
+        (self.out / "probe-summary.txt").write_text(summary, encoding="utf-8")
+        self.log(f"TABPROBE SUMMARY: trials={trials} crashes={crashes} passes={passes}")
+        self.require(
+            crashes == 0 and passes == trials,
+            "tab probe",
+            f"{crashes} crash(es), {passes}/{trials} clean Settings opens",
+        )
+
     def group_settings_dark(self) -> None:
         """Dark palette on Inbox, the message screen, Settings and the tab bar."""
         self.shell("cmd uimode night yes")
@@ -2193,11 +2296,6 @@ VALUES
         self.snapshot("delete-settings-light-inbox")
         self.light_palette_checks("delete-settings-light-inbox", "inbox")
 
-        # Let the launch-time derivation/refresh settle before switching tabs. Tab switches while
-        # that work is in flight hit an intermittent Fabric view-state crash
-        # (RetryableMountingLayerException: Unable to find viewState for tag 162), reported
-        # separately; waiting keeps this functional Delete all data check independent of it.
-        time.sleep(20)
         settings = self.open_settings()
         self.require(
             "Sign in" not in settings and "Sign out" not in settings and "Account" not in settings,
@@ -2894,6 +2992,7 @@ VALUES
             "message-screen": self.group_message_screen,
             "settings-dark": self.group_settings_dark,
             "delete-all": self.group_delete_all,
+            "tab-probe": self.group_tab_probe,
         }
         for name in groups:
             self.run_group(name, mapping[name])

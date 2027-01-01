@@ -322,7 +322,7 @@ on the same day: `Linus` at 14:00 and `Grace Hopper` at 14:01, so Grace's copy i
 
 ## Running On The Emulator
 
-`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown,message-screen,settings-dark,delete-all] [--bundled] [--out DIR] [--stop]`
+`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown,message-screen,settings-dark,delete-all,tab-probe] [--bundled] [--out DIR] [--stop]`
 starts the emulator and Metro when needed (pass `--bundled` for a release-style APK with its JS
 bundled and no Metro or development-client URL), installs the APK and the notification fixture,
 clears Relay between groups, and drives `scripts/emulator/inbox-check.py` with the device clock and
@@ -377,6 +377,13 @@ stores the allowlist but leaves capture paused until the Paused switch is turned
 checkbox confirmed; a notification stays unsaved while paused, and capture saves and shows in the
 Inbox once consent is confirmed. Light Inbox and Settings screenshots are also checked against the
 unchanged light palette.
+
+The `tab-probe` group runs 10 fresh-launch trials (override with `RELAY_TAB_PROBE_TRIALS`): save
+two notifications, relaunch, and tap Settings as soon as both rows appear, then check the crash
+buffer for a new Relay crash. It writes `probe-summary.txt` with the per-trial pass/crash count and
+saves the crash buffer and exit info for each crashed trial. It is expected to fail on builds with
+the Fabric `RetryableMountingLayerException: Unable to find viewState for tag 162` tab-switch crash
+and pass 10/10 once that is fixed.
 
 Not exercised on the emulator by this script: custom date ranges (the UI exposes Today, This week
 and This month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows
