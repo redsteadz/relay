@@ -153,6 +153,7 @@ beforeEach(() => {
   native.getStorageStatus.mockResolvedValue({
     freeBytes: 800_000_000,
     lowSpace: false,
+    relayBytes: 0,
     writeReserveBytes: 64 * 1024 * 1024,
   });
   native.recordDerivedOnlyArchiveEntries.mockImplementation(
@@ -696,6 +697,7 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     native.getStorageStatus.mockResolvedValue({
       freeBytes: 300_000_000,
       lowSpace: true,
+      relayBytes: 0,
       writeReserveBytes: 64 * 1024 * 1024,
     });
     const { close } = localStore();

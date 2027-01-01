@@ -3,7 +3,12 @@ import { describe, expect, it } from "vitest";
 import { demoArchiveInboxPage, demoArchiveItems } from "./archive";
 
 const NOW = new Date(2026, 11, 29, 13, 0, 0);
-const STORAGE = { freeBytes: 1_000_000_000, lowSpace: false, writeReserveBytes: 64 * 1024 * 1024 };
+const STORAGE = {
+  freeBytes: 1_000_000_000,
+  lowSpace: false,
+  relayBytes: 0,
+  writeReserveBytes: 64 * 1024 * 1024,
+};
 
 describe("demo archive", () => {
   it("holds the approved demo world with recorded quiet flags, not everything outside Needs you", () => {

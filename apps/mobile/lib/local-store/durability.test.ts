@@ -7,10 +7,11 @@ vi.mock("@/lib/observability", () => ({ logMobileError: vi.fn() }));
 vi.mock("./driver", () => ({ openSqliteDatabase: () => Promise.reject(new Error("unused")) }));
 vi.mock("expo-crypto", () => ({ randomUUID: () => "00000000-0000-4000-8000-000000000001" }));
 
-const { migrateLocalStore, pruneLocalStore } = await import("./database");
+const { clearAllLocalStoreTenants, migrateLocalStore, pruneLocalStore } =
+  await import("./database");
 import { storedCaptureCounts } from "./captures";
 import { loadNodeSqlite, nodeSqliteLocalStore } from "./node-sqlite";
-import { LOCAL_STORE_MIGRATIONS, LOCAL_STORE_SCHEMA_VERSION } from "./schema";
+import { LOCAL_STORE_MIGRATIONS, LOCAL_STORE_SCHEMA_VERSION, LOCAL_STORE_TABLES } from "./schema";
 
 /**
  * Checks 1 and 4 from `docs/operations/testing.md`: what the device captured stays readable, and
@@ -209,6 +210,51 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
         [tenant, "fact-capture-v2"],
       );
       expect(fact).toEqual({ archive_id: "capture-v2", profile_id: tenant });
+    } finally {
+      close();
+    }
+  });
+
+  it("clears every profile in every table and reports the profiles it cleared", async () => {
+    const { close, store } = localStoreDouble();
+    const profileA = "profile-a";
+    const profileB = "profile-b";
+    try {
+      await seedCapture(store, profileA, "a-capture", new Date(NOW - DAY).toISOString());
+      await seedCapture(store, profileB, "b-capture", new Date(NOW - DAY).toISOString());
+      await store.runAsync(
+        `INSERT INTO categories
+           (tenant_id, id, slug, name, is_system, quiet_by_default)
+         VALUES (?, 'category-a', 'synthetic-a', 'Synthetic A', 0, 0)`,
+        [profileA],
+      );
+      await store.runAsync(
+        `INSERT INTO categories
+           (tenant_id, id, slug, name, is_system, quiet_by_default)
+         VALUES (?, 'category-b', 'synthetic-b', 'Synthetic B', 0, 0)`,
+        [profileB],
+      );
+      await store.runAsync(
+        `INSERT INTO filter_rules
+           (tenant_id, id, series_id, version, name, intent, plan, created_at)
+         VALUES (?, 'rule-b', 'series-b', 1, 'Synthetic rule', 'synthetic intent', '{}', ?)`,
+        [profileB, NOW_ISO],
+      );
+      await store.runAsync(
+        "INSERT INTO hidden_archive_items (tenant_id, archive_id, hidden_at) VALUES (?, ?, ?)",
+        [profileA, "a-capture", NOW_ISO],
+      );
+
+      const cleared = await clearAllLocalStoreTenants(store);
+
+      expect(cleared).toEqual([profileA, profileB]);
+      for (const table of LOCAL_STORE_TABLES) {
+        const row = await store.getFirstAsync<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM ${table}`,
+          [],
+        );
+        expect(row?.count, `${table} was not cleared for every profile`).toBe(0);
+      }
     } finally {
       close();
     }

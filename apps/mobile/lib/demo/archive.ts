@@ -336,6 +336,7 @@ function rowFromSeed(seed: RowSeed, index: number): ArchiveInboxItem {
 }
 
 const hiddenKeys = new Set<string>();
+let archiveCleared = false;
 
 function archiveKey(profileId: string, id: string): string {
   return `${profileId}:${id}`;
@@ -348,7 +349,18 @@ export function demoSetArchiveHidden(profileId: string, id: string, hidden: bool
   else hiddenKeys.delete(key);
 }
 
+/** Empties the synthetic demo archive for this page session, matching Delete all data. */
+export function demoClearArchive(): void {
+  hiddenKeys.clear();
+  archiveCleared = true;
+}
+
+export function demoArchiveIsCleared(): boolean {
+  return archiveCleared;
+}
+
 export function demoArchiveItems(now: Date = new Date()): ArchiveInboxItem[] {
+  if (archiveCleared) return [];
   return seeds(now)
     .map((seed, index) => {
       const row = rowFromSeed(seed, index);

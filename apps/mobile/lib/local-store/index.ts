@@ -26,6 +26,8 @@ export {
   type StoredDeviceDisclosure,
 } from "./disclosures";
 export {
+  clearAllLocalStore,
+  clearAllLocalStoreTenants,
   clearLocalStoreForTenant,
   clearLocalStoreTenant,
   localStoreSupported,
