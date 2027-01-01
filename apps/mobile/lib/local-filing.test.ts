@@ -2335,7 +2335,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       }
     });
 
-    async function twoModelRules() {
+    async function twoModelRules(ruleAAt = NOW) {
       const { close, store } = localStoreDouble();
       shared.store = store;
       await insertCapture(store);
@@ -2347,7 +2347,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         store,
         TENANT,
         { name: "Alpha", intent: "Does this message contain a receipt?", categoryId: categoryA.id },
-        () => NOW,
+        () => ruleAAt,
       );
       const ruleB = await saveLocalFilterRule(
         store,
@@ -2478,6 +2478,34 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         await runLocalFilingPass();
         expect(calls[1]).toEqual(["A"]);
         expect(await currentCategory(store)).toBe(categoryA.id);
+      } finally {
+        close();
+      }
+    });
+
+    it("asks the older model rule when a newer one is held back", async () => {
+      const { categoryB, close, ruleB, store } = await twoModelRules(LATER);
+      try {
+        const asked: string[] = [];
+        shared.resolveAwaitingModel.mockImplementation(
+          (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+            for (const entry of pending) {
+              asked.push(entry.filterRuleId === ruleB ? "B" : "A");
+            }
+            return Promise.resolve({
+              decisions: new Map(
+                pending.map((entry) => [
+                  entry.capture.sourceItemId,
+                  new Map([[entry.filterRuleId, "match" as const]]),
+                ]),
+              ),
+              evaluated: pending.length,
+            });
+          },
+        );
+        await runLocalFilingPass();
+        expect(asked).toEqual(["B"]);
+        expect(await currentCategory(store)).toBe(categoryB.id);
       } finally {
         close();
       }
