@@ -1315,7 +1315,7 @@ class ModelRunner(InboxRunner):
                 time.sleep(2)
                 self.wait_external_ready("openrouter.ai", timeout=30)
             if model_form is None:
-                self.snapshot("real-models-miss", include_full_logcat=True)
+                # Do not snapshot: the API key field is still on screen.
                 raise CheckFailure("OpenRouter model list did not load")
             self.check(
                 "jev" in model_form.lower() and "Model:" in model_form,
