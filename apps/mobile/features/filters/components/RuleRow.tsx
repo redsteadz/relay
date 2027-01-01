@@ -1,31 +1,26 @@
 import type { FilterRuleVersion } from "@relay/contracts";
 import { Pressable, StyleSheet, View } from "react-native";
-import { Switch } from "react-native-paper";
+import { Icon, Switch } from "react-native-paper";
 
-import { AppText, RelayIcon } from "@/components/ui";
-import { useRelayTheme } from "@/theme";
+import { AppText } from "@/components/ui";
+import { BentoTag } from "@/features/inbox/components/bento/BentoTag";
+import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
+import { categoryTone, type BentoRowTag } from "@/features/inbox/models/archiveInboxPresentation";
+import { fontFamilies, useRelayTheme } from "@/theme";
 
 import { filterRuleSentence } from "../models/filterPresentation";
 
 /**
- * One rule, as a sentence you can switch off.
+ * One rule in Lagoon: its compiled sentence, where it files, and its pause switch.
  *
- * The card used to describe a rule by its construction -- a name, the author's intent, then "2
- * deterministic checks · semantic fallback at 80% confidence" -- and put the pause switch in a
- * separate band beneath, with a paragraph of its own explaining what pausing means. Three of those
- * filled a phone, and none of them said what the rule did.
- *
- * It now states the rule as the conditional it is, in Relay's own compiled words rather than the
- * author's, so what is read is what will run. The switch sits on the title line because on and off
- * is the only state worth scanning a list of rules for, and the explanation it used to carry now
- * appears in the confirmation that actually changes something.
- *
- * Everything else still opens the rule, because changing one means adding a version and that
- * deserves a screen.
+ * The sentence is built from the compiled plan rather than the author's intent, so what is read is
+ * what runs. Pausing and the last model error sit on the card because both are answers to "why has
+ * this rule not filed anything?" and neither should require opening the editor.
  */
 export function RuleRow({
   busy,
   categoryName,
+  categorySlug,
   history,
   modelError,
   onOpen,
@@ -35,6 +30,7 @@ export function RuleRow({
   busy: boolean;
   /** Where a matching capture is filed, when the screen could resolve the name. */
   categoryName?: string | undefined;
+  categorySlug?: string | undefined;
   history: readonly FilterRuleVersion[];
   /** The last failed model attempt for this rule, when there has been one. */
   modelError?: string | undefined;
@@ -43,21 +39,41 @@ export function RuleRow({
   revision: FilterRuleVersion;
 }) {
   const theme = useRelayTheme();
-  const { borders, colors, interaction, radii, sizes, spacing } = theme.relay;
+  const { bento, borders, interaction, radii, sizes, spacing } = theme.relay;
+  const scale = useBentoScale();
   const prior = history.filter((entry) => entry.version !== revision.version);
   const sentence = filterRuleSentence(revision.plan);
-  const outcome = categoryName === undefined ? "file it" : `file it as ${categoryName}`;
+  const outcome =
+    categoryName === undefined ? "file it without a category" : `file it as ${categoryName}`;
+
+  const tags: BentoRowTag[] = [
+    categoryName === undefined
+      ? { icon: "folder-outline", key: "category", label: "No category", tone: "neutral" }
+      : {
+          icon: "folder-outline",
+          key: "category",
+          label: categoryName,
+          tone: categoryTone({ name: categoryName, slug: categorySlug ?? "" }),
+        },
+  ];
+  if (!revision.enabled) {
+    tags.push({
+      icon: "pause-circle-outline",
+      key: "paused",
+      label: "Paused",
+      tone: "neutral",
+    });
+  }
 
   return (
     <View
       style={[
-        styles.row,
+        styles.card,
         {
-          backgroundColor: colors.surface,
-          borderColor: colors.borderSubtle,
-          borderRadius: radii.lg,
+          backgroundColor: bento.surface,
+          borderColor: bento.line,
+          borderRadius: radii.xl,
           borderWidth: borders.hairline,
-          opacity: revision.enabled ? 1 : interaction.pressedOpacity,
         },
       ]}
     >
@@ -69,29 +85,33 @@ export function RuleRow({
         accessibilityRole="button"
         onPress={onOpen}
         style={({ pressed }) => [
-          styles.head,
+          styles.body,
           {
             gap: spacing.sm,
             opacity: pressed ? interaction.pressedOpacity : 1,
-            padding: spacing.lg,
+            padding: spacing.md,
           },
         ]}
       >
-        <View style={[styles.title, { gap: spacing.sm }]}>
-          <AppText numberOfLines={1} style={styles.name} variant="title">
-            {revision.name}
-          </AppText>
-          <AppText tone="muted" variant="monoMeta">
-            {`v${String(revision.version)}`}
-          </AppText>
+        <View style={[styles.titleRow, { gap: spacing.sm }]}>
+          <View style={{ flex: 1, gap: spacing.xxs, minWidth: 0 }}>
+            <AppText style={{ color: bento.ink }} variant="title">
+              {revision.name}
+            </AppText>
+            <View style={[styles.tagRow, { gap: spacing.xs }]}>
+              {tags.map((tag) => (
+                <BentoTag key={tag.key} tag={tag} />
+              ))}
+            </View>
+          </View>
           <View
-            // The switch owns its own gesture inside a pressable card, so the card's label must not
-            // swallow it: it is announced separately and toggles without opening the rule.
+            // The switch owns its own gesture inside a pressable card, so it is announced and
+            // toggled separately without opening the rule.
             style={[styles.switch, { minHeight: sizes.compactTouchTarget }]}
           >
             <Switch
               accessibilityLabel={revision.enabled ? "Enabled" : "Paused"}
-              color={colors.accent}
+              color={bento.blue}
               disabled={busy}
               onValueChange={onToggleEnabled}
               value={revision.enabled}
@@ -99,46 +119,55 @@ export function RuleRow({
           </View>
         </View>
 
-        {/*
-         * The rule, as a conditional. Set in body type rather than mono: this is Relay describing a
-         * rule in words, not quoting a value it read, and the mono face is reserved for the latter.
-         */}
-        <AppText numberOfLines={4} variant="body">
-          <AppText tone="muted" variant="body">
+        <AppText style={{ color: bento.ink }} variant="body">
+          <AppText style={{ color: bento.muted }} variant="body">
             If{" "}
           </AppText>
           {sentence.condition}
-          <AppText tone="muted" variant="body">
+          <AppText style={{ color: bento.muted }} variant="body">
             , then{" "}
           </AppText>
           {outcome}.
         </AppText>
 
         {sentence.semantic === undefined ? null : (
-          <AppText numberOfLines={2} tone="muted" variant="caption">
+          <AppText numberOfLines={2} style={{ color: bento.muted }} variant="caption">
             {sentence.semantic}
           </AppText>
         )}
 
         {modelError === undefined ? null : (
-          <AppText
+          <View
             accessibilityLiveRegion="polite"
-            style={{ color: colors.danger }}
-            variant="caption"
+            style={{
+              backgroundColor: bento.coral,
+              borderRadius: radii.md,
+              gap: spacing.xxs,
+              paddingHorizontal: spacing.sm,
+              paddingVertical: spacing.xs,
+            }}
           >
-            {`Model error: ${modelError}`}
-          </AppText>
+            <AppText
+              style={{ color: bento.coralInk, fontFamily: fontFamilies.bodyStrong }}
+              variant="caption"
+            >
+              Model error
+            </AppText>
+            <AppText style={{ color: bento.coralInk }} variant="caption">
+              {modelError}
+            </AppText>
+          </View>
         )}
 
         <View style={[styles.footer, { gap: spacing.sm }]}>
-          {prior.length === 0 ? (
-            <View />
-          ) : (
-            <AppText tone="muted" variant="monoMeta">
-              {`${String(prior.length)} earlier ${prior.length === 1 ? "version" : "versions"} kept`}
-            </AppText>
-          )}
-          <RelayIcon color={colors.textMuted} name="chevron" size={sizes.icon.sm} />
+          <AppText style={{ color: bento.muted, flexShrink: 1 }} variant="caption">
+            {prior.length === 0
+              ? `v${String(revision.version)}`
+              : `v${String(revision.version)} · ${String(prior.length)} earlier ${
+                  prior.length === 1 ? "version" : "versions"
+                } kept`}
+          </AppText>
+          <Icon color={bento.muted} size={scale(sizes.icon.md)} source="chevron-right" />
         </View>
       </Pressable>
     </View>
@@ -146,15 +175,15 @@ export function RuleRow({
 }
 
 const styles = StyleSheet.create({
+  body: { width: "100%" },
+  card: { overflow: "hidden", width: "100%" },
   footer: {
     alignItems: "center",
     flexDirection: "row",
     justifyContent: "space-between",
     width: "100%",
   },
-  head: { width: "100%" },
-  name: { flexShrink: 1, flexGrow: 1 },
-  row: { overflow: "hidden", width: "100%" },
   switch: { justifyContent: "center" },
-  title: { alignItems: "center", flexDirection: "row", width: "100%" },
+  tagRow: { alignItems: "center", flexDirection: "row", flexWrap: "wrap" },
+  titleRow: { alignItems: "flex-start", flexDirection: "row", width: "100%" },
 });
