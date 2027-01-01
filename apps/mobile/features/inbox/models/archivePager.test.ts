@@ -3,7 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { ArchiveInboxItem, ArchiveInboxPage } from "../api/archiveInbox";
 import { walkArchivePages } from "./archivePager";
 
-const STORAGE = { freeBytes: 1_000_000_000, lowSpace: false, writeReserveBytes: 64 * 1024 * 1024 };
+const STORAGE = {
+  freeBytes: 1_000_000_000,
+  lowSpace: false,
+  relayBytes: 0,
+  writeReserveBytes: 64 * 1024 * 1024,
+};
 
 function row(id: string): ArchiveInboxItem {
   return {

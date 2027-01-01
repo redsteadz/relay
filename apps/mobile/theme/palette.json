@@ -145,13 +145,13 @@
       "scrim": "rgba(5,28,33,0.42)"
     },
     "dark": {
-      "canvas": "#10333B",
-      "surface": "#18444D",
-      "surfaceSoft": "#245A64",
+      "canvas": "#05131C",
+      "surface": "#0C222E",
+      "surfaceSoft": "#163543",
       "ink": "#F0FBF9",
-      "muted": "#C2E4E2",
+      "muted": "#A9C9D1",
       "line": "rgba(240,251,249,0.16)",
-      "onInk": "#0E2F36",
+      "onInk": "#05131C",
       "butter": "#FFDD6E",
       "butterInk": "#231A00",
       "coral": "#FF9178",

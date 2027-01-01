@@ -74,4 +74,9 @@ internal class NotificationSilenceSettings(context: Context) {
         .commit()
     ) { "silence_settings_clear_failed" }
   }
+
+  /** Forgets authorization and the stop regardless of which profile wrote them last. */
+  fun clearAll() {
+    check(preferences.edit().clear().commit()) { "silence_settings_clear_failed" }
+  }
 }

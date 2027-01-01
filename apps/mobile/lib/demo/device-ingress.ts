@@ -40,6 +40,7 @@ import type {
 } from "../../modules/relay-device-ingress/src/RelayDeviceIngressModule";
 import { CAPTURE_QUEUE_MAX_AGE_MS, type QueuedCapture } from "../capture-queue";
 import { normalizeNotificationAppChoices } from "../notification-capture";
+import { demoArchiveIsCleared } from "./archive";
 import { demoAppIcons } from "./archiveIcons";
 import { demoUuid } from "./ids";
 import { demoDatabase } from "./store";
@@ -626,6 +627,34 @@ export async function demoClearCaptureQueue(tenantId: string): Promise<void> {
   demoDatabase.touch();
 }
 
+/** Drops every profile's queued captures, retained text and quiet ledger, and resets capture settings. */
+export async function demoClearAllCaptureData(): Promise<string[]> {
+  await demoDatabase.ready();
+  const tenants = new Set<string>();
+  const current = settings();
+  if (typeof current.tenant_id === "string" && current.tenant_id.length > 0) {
+    tenants.add(current.tenant_id);
+  }
+  for (const table of ["capture_queue", "retained_content", "silence_outcome"]) {
+    for (const row of demoDatabase.rows(table)) {
+      const profileId = table === "retained_content" ? row.user_id : row.tenant_id;
+      if (typeof profileId === "string" && profileId.length > 0) tenants.add(profileId);
+    }
+  }
+  demoDatabase.replace("capture_queue", []);
+  demoDatabase.replace("retained_content", []);
+  demoDatabase.replace("silence_outcome", []);
+  delete current.tenant_id;
+  current.notification_allowed_packages = [];
+  current.notification_capture_paused = true;
+  current.notification_silence_snapshot = null;
+  current.notification_silence_kill_switch = false;
+  current.sms_allowed_senders = [];
+  current.sms_capture_paused = true;
+  demoDatabase.touch();
+  return [...tenants].sort();
+}
+
 /**
  * The device capture module, as this stand-in answers it.
  *
@@ -637,6 +666,7 @@ export async function demoClearCaptureQueue(tenantId: string): Promise<void> {
 export type DemoDeviceIngress = {
   acknowledgeCapture(tenantId: string, envelopeId: string): Promise<void>;
   clearCaptureQueue(tenantId: string): Promise<void>;
+  clearAllCaptureData(): Promise<string[]>;
   configureNotificationCapture(
     tenantId: string,
     allowedPackages: string[],
@@ -706,6 +736,7 @@ function demoResolveSourceApp(target: SourceAppTarget): SourceAppResolution {
 export const demoDeviceIngress: DemoDeviceIngress = {
   acknowledgeCapture: demoAcknowledgeCapture,
   clearCaptureQueue: demoClearCaptureQueue,
+  clearAllCaptureData: demoClearAllCaptureData,
   configureNotificationCapture: (tenantId, allowedPackages, paused) =>
     demoConfigureNotificationCapture(allowedPackages, paused, tenantId),
   // SMS settings are not tenant-scoped here: the demo has one account.
@@ -733,6 +764,7 @@ export const demoDeviceIngress: DemoDeviceIngress = {
     Promise.resolve({
       freeBytes: 8 * 1024 * 1024 * 1024,
       lowSpace: false,
+      relayBytes: demoArchiveIsCleared() ? 0 : 420 * 1024 * 1024,
       writeReserveBytes: 64 * 1024 * 1024,
     }),
   configureNotificationSilence: demoConfigureNotificationSilence,

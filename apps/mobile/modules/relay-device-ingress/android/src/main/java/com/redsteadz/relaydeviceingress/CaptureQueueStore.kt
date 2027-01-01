@@ -1650,6 +1650,46 @@ internal class CaptureQueueStore(context: Context) :
     )
   }
 
+  private val captureTables = listOf(
+    "capture_archive",
+    "capture_queue",
+    "capture_content",
+    "silence_outcome",
+    "silence_outcome_history"
+  )
+
+  /**
+   * Explicit destructive wipe across every profile on this phone.
+   *
+   * Delete all data must remove every profile the archive holds, not only the signed-in one, so it
+   * gathers tenant ids from every capture table and any caller-supplied ids before deleting keys.
+   * Each Keystore key goes first: a crash between operations leaves ciphertext permanently
+   * undecryptable rather than a readable message whose key outlived it. Returns the profiles wiped
+   * so the caller can clear their per-profile settings too.
+   */
+  fun clearAll(extraTenantIds: Set<String> = emptySet()): List<String> {
+    // Open the database first so a pending migration copies legacy rows before their keys go.
+    writableDatabase
+    val tenants = extraTenantIds.toMutableSet()
+    for (table in captureTables) {
+      readableDatabase.rawQuery("SELECT DISTINCT tenant_id FROM $table", null).use { cursor ->
+        while (cursor.moveToNext()) {
+          val tenantId = cursor.getString(0)
+          if (!tenantId.isNullOrBlank()) tenants.add(tenantId)
+        }
+      }
+    }
+    for (tenantId in tenants) crypto.deleteKey(tenantId)
+    writableDatabase.beginTransaction()
+    try {
+      for (table in captureTables) writableDatabase.delete(table, null, null)
+      writableDatabase.setTransactionSuccessful()
+    } finally {
+      writableDatabase.endTransaction()
+    }
+    return tenants.sorted()
+  }
+
   /**
    * Explicit destructive wipe for one tenant.
    *
