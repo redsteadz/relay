@@ -150,9 +150,8 @@ describe("classifyCapture", () => {
    * A runtime that can resolve a clause comes back with the answer.
    *
    * The device can now call its own endpoint (ADR-0019), so `awaiting-model` stops being terminal
-   * for it. What must not change is the walk's shape: an unresolved clause still blocks, because a
-   * rule this runtime merely could not decide is not evidence that a later rule should claim the
-   * capture.
+   * for it. An unresolved or unsure clause no longer blocks later rules: it is skipped and stays
+   * pending so a model answer can still take over when one arrives.
    */
   describe("with semantic answers supplied", () => {
     const semanticRule = rule({
@@ -189,15 +188,33 @@ describe("classifyCapture", () => {
       ).toMatchObject({ filterRuleId: "rule-next", kind: "filed" });
     });
 
-    // An `undecided` answer is not an answer. A model that was unreachable or unsure leaves the
-    // obstacle exactly where it was; letting a later rule claim the capture would make the result
-    // depend on whether the endpoint happened to reply.
-    it("still blocks when the answer is undecided", () => {
+    // An `undecided` answer is not a decision. The walk skips to the next rule, and the skipped
+    // rule stays pending so a later model match can take over the plain filing.
+    it("skips an undecided answer to a later rule and keeps it pending", () => {
       const fallback = rule({ id: "rule-next" });
       const answers = new Map([["rule-semantic", "undecided" as const]]);
       expect(
         classifyCapture([semanticRule, fallback], bankItem, ALL_FIELDS, answers),
-      ).toMatchObject({ filterRuleId: "rule-semantic", kind: "awaiting-model" });
+      ).toMatchObject({
+        filterRuleId: "rule-next",
+        kind: "filed",
+        pendingFilterRuleId: "rule-semantic",
+      });
+    });
+
+    // Without an answer at all the same rule is skipped for deterministic filing, and the capture
+    // waits on the model rather than reporting unfiled.
+    it("skips an unresolved clause to a later rule and keeps it pending", () => {
+      const fallback = rule({ id: "rule-next" });
+      expect(classifyCapture([semanticRule, fallback], bankItem, ALL_FIELDS)).toMatchObject({
+        filterRuleId: "rule-next",
+        kind: "filed",
+        pendingFilterRuleId: "rule-semantic",
+      });
+      expect(classifyCapture([semanticRule], bankItem, ALL_FIELDS)).toEqual({
+        filterRuleId: "rule-semantic",
+        kind: "awaiting-model",
+      });
     });
 
     // An answer for a different rule is not an answer for this one.

@@ -1821,4 +1821,199 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       close();
     }
   });
+
+  describe("rule order with a model", () => {
+    const LATER = "2027-01-02T10:00:00.000Z";
+    const MODEL_CONFIG = {
+      activeSince: NOW,
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "synthetic-model",
+      protocol: "openai" as const,
+    };
+
+    async function currentCategory(store: LocalStore): Promise<string | null | undefined> {
+      return (
+        await store.getFirstAsync<{ category_id: string | null }>(
+          `SELECT category_id
+             FROM classifications
+            WHERE tenant_id = ? AND source_item_id = ? AND superseded_at IS NULL`,
+          [TENANT, CAPTURE],
+        )
+      )?.category_id;
+    }
+
+    function modelAnswer(
+      decision: "match" | "no-match" | "undecided",
+      extra: { notSure?: boolean; evaluated?: number } = {},
+    ) {
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) =>
+          Promise.resolve({
+            decisions: new Map(
+              pending.map((entry) => [
+                entry.capture.sourceItemId,
+                new Map([[entry.filterRuleId, decision]]),
+              ]),
+            ),
+            evaluated: extra.evaluated ?? pending.length,
+            ...(extra.notSure === true
+              ? {
+                  notSure: new Map(
+                    pending.map((entry) => [
+                      entry.capture.sourceItemId,
+                      new Map([[entry.filterRuleId, { confidence: 0.6 }]]),
+                    ]),
+                  ),
+                }
+              : {}),
+          }),
+      );
+    }
+
+    async function setupRules(options: { plainFirst?: boolean; ruleAt?: string } = {}) {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      await insertCapture(store);
+      shared.getArchiveEnvelopes.mockResolvedValue([envelopeItem(CAPTURE)]);
+      shared.readConfig.mockResolvedValue(MODEL_CONFIG);
+      const bank = await createLocalCategory(store, TENANT, { slug: "bank", name: "Bank" });
+      const ai = await createLocalCategory(store, TENANT, { slug: "ai", name: "Ai" });
+      const ruleAt = options.ruleAt ?? NOW;
+      const plain = () =>
+        saveLocalFilterRule(
+          store,
+          TENANT,
+          { name: "Zeta", intent: "sender contains bank", categoryId: bank.id },
+          () => ruleAt,
+        );
+      const model = () =>
+        saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Alpha",
+            intent: "Does this message contain a receipt?",
+            categoryId: ai.id,
+          },
+          () => ruleAt,
+        );
+      if (options.plainFirst === true) {
+        await plain();
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect(await currentCategory(store)).toBe(bank.id);
+        await model();
+      } else {
+        await model();
+        await plain();
+      }
+      return { ai, bank, close, store };
+    }
+
+    it("keeps a plain filing when an earlier model rule is not sure", async () => {
+      const { bank, close, store } = await setupRules({ plainFirst: true });
+      try {
+        modelAnswer("undecided", { notSure: true });
+        await runLocalFilingPass();
+        expect(await currentCategory(store)).toBe(bank.id);
+        const rows = await classificationRows(store);
+        expect(rows.filter((row) => row.superseded_at === null)).toHaveLength(1);
+        expect(rows.some((row) => row.rationale === "Not sure")).toBe(false);
+      } finally {
+        close();
+      }
+    });
+
+    it("skips a not-sure model rule to a plain rule after it and shows Not sure only alone", async () => {
+      const withPlain = await setupRules();
+      try {
+        modelAnswer("undecided", { notSure: true });
+        await runLocalFilingPass();
+        await runLocalFilingPass();
+        expect(await currentCategory(withPlain.store)).toBe(withPlain.bank.id);
+        expect(
+          (await classificationRows(withPlain.store)).some((row) => row.rationale === "Not sure"),
+        ).toBe(false);
+        expect(
+          await withPlain.store.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+            [TENANT, CAPTURE],
+          ),
+        ).toEqual({ count: 0 });
+      } finally {
+        withPlain.close();
+      }
+
+      const alone = localStoreDouble();
+      shared.store = alone.store;
+      try {
+        await insertCapture(alone.store);
+        shared.getArchiveEnvelopes.mockResolvedValue([envelopeItem(CAPTURE)]);
+        shared.readConfig.mockResolvedValue(MODEL_CONFIG);
+        const ai = await createLocalCategory(alone.store, TENANT, { slug: "ai", name: "Ai" });
+        await saveLocalFilterRule(
+          alone.store,
+          TENANT,
+          { name: "Alpha", intent: "Does this message contain a receipt?", categoryId: ai.id },
+          () => NOW,
+        );
+        modelAnswer("undecided", { notSure: true });
+        await runLocalFilingPass();
+        const current = (await classificationRows(alone.store)).filter(
+          (row) => row.superseded_at === null,
+        );
+        expect(current).toMatchObject([
+          {
+            category_id: null,
+            confidence: 0.6,
+            rationale: "Not sure",
+            method: "semantic",
+          },
+        ]);
+      } finally {
+        alone.close();
+      }
+    });
+
+    it("files a plain rule for an old message held back from the model", async () => {
+      const { bank, close, store } = await setupRules({ ruleAt: LATER });
+      try {
+        await runLocalFilingPass();
+        await runLocalFilingPass();
+        expect(shared.resolveAwaitingModel).not.toHaveBeenCalled();
+        expect(await currentCategory(store)).toBe(bank.id);
+      } finally {
+        close();
+      }
+    });
+
+    it("lets a later plain rule file when the model fails, then lets a later match take over", async () => {
+      const { ai, bank, close, store } = await setupRules();
+      try {
+        modelAnswer("undecided");
+        await runLocalFilingPass();
+        expect(await currentCategory(store)).toBe(bank.id);
+        expect(
+          await store.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+            [TENANT, CAPTURE],
+          ),
+        ).toEqual({ count: 1 });
+
+        await runLocalFilingPass();
+        expect(await currentCategory(store)).toBe(bank.id);
+
+        modelAnswer("match");
+        await runLocalFilingPass();
+        expect(await currentCategory(store)).toBe(ai.id);
+        expect(
+          await store.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+            [TENANT, CAPTURE],
+          ),
+        ).toEqual({ count: 0 });
+      } finally {
+        close();
+      }
+    });
+  });
 });

@@ -86,6 +86,8 @@ export type CaptureClassification =
       filterRuleId: string;
       kind: "filed";
       matchedPredicates: readonly MatchedPredicate[];
+      /** An earlier semantic rule still waiting on a model, kept so a later match can take over. */
+      pendingFilterRuleId?: string;
     }
   /** A rule that could have matched carries a semantic clause this runtime cannot resolve. */
   | { filterRuleId: string; kind: "awaiting-model" }
@@ -150,16 +152,18 @@ function unavailableFields(plan: FilterPlan, available: ReadonlySet<FilterField>
  * Rules are tried in the order given, and the caller owns that order so it can be shown to a person
  * and stays the same between runs. First match wins.
  *
- * A rule that cannot be decided stops the walk rather than being skipped. Skipping it would file the
- * capture under a later rule while an earlier one might have claimed it, which would make the result
- * depend on what this particular runtime happened to be able to read. Reporting the obstacle instead
- * keeps the answer honest and lets a runtime that *can* read the field decide it later.
- *
- * `semanticDecisions` is how such a runtime comes back with the answer. A caller that resolved a
- * clause supplies it by rule id and the walk continues as if the clause had been deterministic; a
- * caller that cannot omits it and gets `awaiting-model` exactly as before. This stays pure: the
- * resolving is the caller's, and only the already-obtained answer crosses into here. See
+ * A rule reading a field this runtime cannot supply still stops the walk, because its absence would
+ * be mistaken for a failed predicate and would make the result depend on what this runtime happened
+ * to be able to read. A semantic rule that is unresolved, unsure or failed does not stop the walk:
+ * it is skipped so a later rule can still file the capture, while its rule id is carried as
+ * `pendingFilterRuleId` so a model that answers later can take over. When nothing else files, the
+ * unresolved rule is reported as `awaiting-model`. See
  * [ADR-0019](../../../docs/decisions/0019-device-semantic-evaluation.md).
+ *
+ * `semanticDecisions` is how a runtime comes back with the answer. A caller that resolved a clause
+ * supplies it by rule id and the walk continues as if the clause had been deterministic; an answer
+ * of `undecided` is treated like no answer for rule order, skipping to the next rule. This stays
+ * pure: the resolving is the caller's, and only the already-obtained answer crosses into here.
  */
 export function classifyCapture(
   rules: readonly ClassifiableRule[],
@@ -167,6 +171,8 @@ export function classifyCapture(
   availableFields: ReadonlySet<FilterField>,
   semanticDecisions?: ReadonlyMap<string, FilterDecision>,
 ): CaptureClassification {
+  let pendingFilterRuleId: string | undefined;
+
   for (const rule of rules) {
     const missing = unavailableFields(rule.plan, availableFields);
     if (missing.length > 0) {
@@ -180,29 +186,34 @@ export function classifyCapture(
         filterRuleId: rule.id,
         kind: "filed",
         matchedPredicates: evaluation.matchedPredicates,
+        ...(pendingFilterRuleId === undefined ? {} : { pendingFilterRuleId }),
       };
     }
     if (evaluation.decision === "undecided") {
       const resolved = semanticDecisions?.get(rule.id);
-      // An answer of `undecided` is not an answer: a model that was unreachable or unsure leaves the
-      // obstacle exactly where it was rather than letting a later rule claim the capture.
-      if (resolved === undefined || resolved === "undecided") {
-        return { filterRuleId: rule.id, kind: "awaiting-model" };
-      }
       if (resolved === "match") {
         return {
           categoryId: rule.categoryId,
           filterRuleId: rule.id,
           kind: "filed",
           matchedPredicates: evaluation.matchedPredicates,
+          ...(pendingFilterRuleId === undefined ? {} : { pendingFilterRuleId }),
         };
       }
-      // A resolved `no-match` is a decision, so the walk continues to the next rule.
+      if (resolved === "no-match") {
+        // A resolved `no-match` is a decision, so the walk continues to the next rule.
+        continue;
+      }
+      // No answer, an unsure answer or a failed attempt skips this rule so a later rule can still
+      // file the capture. The first such rule stays pending so a later model match can take over.
+      pendingFilterRuleId ??= rule.id;
       continue;
     }
   }
 
-  return { kind: "unfiled" };
+  return pendingFilterRuleId === undefined
+    ? { kind: "unfiled" }
+    : { filterRuleId: pendingFilterRuleId, kind: "awaiting-model" };
 }
 
 /**

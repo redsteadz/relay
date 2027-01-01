@@ -182,6 +182,24 @@ re-derives capture identity across `activeNotifications` with the same function 
 which also means an edited notification is correctly not found — the rule was judged against what it
 said at the time.
 
+### Rule order when a model is unsure or unavailable
+
+Rules are tried in their displayed order and a deterministic match still wins over a later rule. A
+semantic clause that has not answered, answered below `minimumConfidence`, or whose request failed
+is skipped rather than stopping the walk: a later rule can still file the capture. A plain rule's
+filing is never overwritten by "Not sure"; that result is written as an Unfiled semantic
+classification with the model's confidence only when no rule files the message.
+
+A failed or held-back model request stays pending while a later plain rule files, so a retry that
+later matches the earlier model rule takes over in rule order. A low-confidence answer is a
+settled result: it clears pending for that clause and is not asked again until the rule set
+changes. A rule reading a field the device cannot supply still stops the walk, because the walk
+would otherwise depend on what this runtime happened to be able to read.
+
+The request deadline covers the whole reply, not only the response headers, and the same rule
+applies to the model test call. An endpoint that starts replying in time but never finishes is
+reported as timed out.
+
 ## Consequences
 
 - A semantic rule files captures on the device, so `awaiting-model` stops being a terminal state for
@@ -196,9 +214,9 @@ said at the time.
   history reads both. This does not fix #205 for the pipeline, and must not be mistaken for having
   done so.
 - A model that is slow or unreachable must not block anything. A device semantic evaluation that
-  fails leaves the capture awaiting a model, exactly as before, and leaves a notification alone. No
-  answer is never handed over as an answer of no: the candidate keeps its row and a later pass tries
-  again.
+  fails leaves its own clause pending for a later pass, lets any later matching rule file the
+  capture, and leaves a notification alone. No answer is never handed over as an answer of no: the
+  candidate keeps its pending row and a later pass tries again.
 - A semantic quiet rule acts late, by a pass rather than on arrival, and the quiet review shows
   `awaiting-model` and `no-longer-posted` as ordinary outcomes. A reader who needs a notification
   removed the instant it posts needs a deterministic rule.

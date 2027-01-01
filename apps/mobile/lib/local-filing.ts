@@ -455,6 +455,7 @@ async function fileProfile(
   let writes = first.writes;
   let withdrawals = first.withdrawals;
   let pending = first.pending;
+  let filed = first.filed;
   let notSure = new Map<string, Map<string, { confidence: number }>>();
 
   const eligiblePending = pending.filter((entry) =>
@@ -492,6 +493,7 @@ async function fileProfile(
         writes = full.writes;
         withdrawals = full.withdrawals;
         pending = full.pending;
+        filed = full.filed;
       }
     } catch (error: unknown) {
       logMobileError("background.local_filing_semantic_failed", error, {
@@ -502,9 +504,11 @@ async function fileProfile(
     }
   }
 
-  // A low-confidence model answer is a result, not a request to keep waiting: write it as an
-  // Unfiled semantic row with the model's confidence and the fixed "Not sure" rationale, and settle
-  // the capture so the same rule set does not ask the model again. A rule change reopens it.
+  // A low-confidence model answer is a result, not a request to keep waiting: settle that question
+  // so the same rule set does not ask it again, and write an Unfiled semantic row with the model's
+  // confidence and the fixed "Not sure" rationale only when no other rule files the capture. A rule
+  // change reopens it. A failed request has no notSure entry, so its question stays pending for the
+  // next pass and a later model match can still take over.
   const notSureWrites: LocalClassificationWrite[] = [];
   if (notSure.size > 0) {
     const remainingPending: AwaitingModel[] = [];
@@ -514,6 +518,7 @@ async function fileProfile(
         remainingPending.push(entry);
         continue;
       }
+      if (filed.has(entry.capture.sourceItemId)) continue;
       const key = semanticKey(entry.capture.sourceItemId, entry.filterRuleId);
       const model = semanticModel ?? semanticModels.get(key);
       notSureWrites.push({

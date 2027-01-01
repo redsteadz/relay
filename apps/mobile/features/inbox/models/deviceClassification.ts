@@ -178,6 +178,8 @@ export function classificationPass(
   /** Answers a caller already obtained, keyed by capture and then rule. */
   semanticDecisions?: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
 ): {
+  /** Rule that currently files each capture, including unchanged filings, keyed by capture id. */
+  filed: Map<string, string>;
   pending: AwaitingModel[];
   withdrawals: ClassificationWithdrawal[];
   writes: ClassificationWrite[];
@@ -185,6 +187,7 @@ export function classificationPass(
   const writes: ClassificationWrite[] = [];
   const withdrawals: ClassificationWithdrawal[] = [];
   const pending: AwaitingModel[] = [];
+  const filed = new Map<string, string>();
   const seen = new Set<string>();
 
   for (const capture of captures) {
@@ -206,6 +209,12 @@ export function classificationPass(
           );
 
     if (outcome.kind === "filed") {
+      filed.set(capture.sourceItemId, outcome.filterRuleId);
+      // An earlier semantic rule that was skipped stays pending even when a later rule files, so a
+      // model match that arrives later can take over in rule order.
+      if (outcome.pendingFilterRuleId !== undefined) {
+        pending.push({ capture, filterRuleId: outcome.pendingFilterRuleId });
+      }
       // Already filed here by this device. Rewriting would supersede a row with an identical one
       // and fill the history that explains a re-filing with entries that explain nothing.
       if (existing !== undefined && existing.filterRuleId === outcome.filterRuleId) continue;
@@ -232,7 +241,7 @@ export function classificationPass(
     }
   }
 
-  return { pending, withdrawals, writes };
+  return { filed, pending, withdrawals, writes };
 }
 
 /** Why a capture is not filed, for a card to state plainly instead of leaving a gap. */
