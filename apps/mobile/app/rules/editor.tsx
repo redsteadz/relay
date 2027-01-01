@@ -62,7 +62,8 @@ import { useDeviceModel } from "@/features/privacy/hooks/useDeviceModel";
 import { useRuleModelErrors } from "@/features/privacy/hooks/useDeviceModelErrors";
 import { modelHostLabel } from "@/features/privacy/models/providerModels";
 import { useAuth } from "@/lib/auth-context";
-import { reportUnexpectedUiError } from "@/lib/observability";
+import { openLocalStore, recordDeviceDisclosure } from "@/lib/local-store";
+import { logMobileError, reportUnexpectedUiError } from "@/lib/observability";
 import { fontFamilies, useRelayTheme } from "@/theme";
 
 type TryState =
@@ -437,7 +438,37 @@ export default function RuleEditorScreen() {
     const nextRun = runCounter.current;
     setTryState({ status: "running" });
     try {
-      const result = await tryRuleOnMessages(plan, messagesState.messages, deviceModel.config);
+      const tenantId = mode.tenantId;
+      let database: Awaited<ReturnType<typeof openLocalStore>> | undefined;
+      if (tenantId !== undefined && plan.semantic !== undefined) {
+        try {
+          database = await openLocalStore();
+        } catch (error: unknown) {
+          logMobileError("ui.rule_try_disclosure_store_unavailable", error, {
+            code: "RULE_TRY_DISCLOSURE_STORE_UNAVAILABLE",
+            integration: "expo-sqlite",
+            operation: "openLocalStore",
+          });
+        }
+      }
+      const ruleId = existing?.id;
+      const result = await tryRuleOnMessages(
+        plan,
+        messagesState.messages,
+        deviceModel.config,
+        undefined,
+        {
+          onEvaluated: async (message, evaluated) => {
+            if (database === undefined || tenantId === undefined) return;
+            await recordDeviceDisclosure(database, tenantId, {
+              filterRuleId: ruleId,
+              id: randomUUID(),
+              result: evaluated,
+              sourceItemId: message.archiveId,
+            });
+          },
+        },
+      );
       if (runCounter.current !== nextRun) return;
       setTryState({
         error: result.failures.length === 0 ? undefined : result.failures.join(" "),

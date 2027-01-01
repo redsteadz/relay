@@ -1,6 +1,10 @@
 import { compileFilterPlan, filterItem } from "@relay/domain";
 import { describe, expect, it } from "vitest";
 
+import type { DeviceSemanticResult } from "@/lib/device-semantic";
+import { deviceDisclosures, recordDeviceDisclosure } from "@/lib/local-store/disclosures";
+import { loadNodeSqlite, nodeSqliteLocalStore } from "@/lib/local-store/node-sqlite";
+
 import type { RulePreviewMessage } from "../api/ruleMessages";
 import { tryRuleOnMessages } from "./ruleTry";
 
@@ -71,6 +75,82 @@ describe("trying a rule on recent messages", () => {
     );
     expect(result.matchedIds.size).toBe(0);
     expect(result.failures).toStrictEqual([]);
+  });
+
+  it("records every model request, including failed ones, with its outcome", async () => {
+    const sqlite = await loadNodeSqlite();
+    expect(sqlite).toBeDefined();
+    if (sqlite === undefined) return;
+    const { close, store } = nodeSqliteLocalStore(sqlite);
+    try {
+      const messages = [
+        message("a", "A school trip is on Friday."),
+        message("b", "Sports day moved."),
+        message("c", "Lunch menu changed."),
+      ];
+      const seen: string[] = [];
+      const result = await tryRuleOnMessages(
+        PLAN,
+        messages,
+        CONFIG,
+        (_clause, item): Promise<DeviceSemanticResult> => {
+          const body = (item as { body?: string }).body ?? "";
+          const disclosure: NonNullable<DeviceSemanticResult["disclosure"]> = {
+            disclosure: {
+              disclosedFields: ["sender", "subject", "body"],
+              fields: [],
+              redactions: [],
+            },
+            host: "openrouter.ai",
+            model: "jev-latest",
+          };
+          if (body.includes("trip")) {
+            return Promise.resolve({ decision: "match", disclosure });
+          }
+          if (body.includes("Sports")) {
+            return Promise.resolve({
+              decision: "undecided",
+              disclosure,
+              refusal: "timed-out",
+            });
+          }
+          return Promise.resolve({ decision: "no-match", disclosure });
+        },
+        {
+          onEvaluated: async (evaluated, outcome) => {
+            seen.push(evaluated.id);
+            await recordDeviceDisclosure(store, "tenant-1", {
+              filterRuleId: "rule-1",
+              id: `disclosure-${evaluated.id}`,
+              result: outcome,
+              sourceItemId: evaluated.archiveId,
+            });
+          },
+        },
+      );
+
+      expect([...result.matchedIds]).toStrictEqual(["a"]);
+      expect(seen).toStrictEqual(["a", "b", "c"]);
+      const rows = await deviceDisclosures(store, "tenant-1");
+      expect(rows).toHaveLength(3);
+      expect(rows.find((row) => row.id === "disclosure-a")).toMatchObject({
+        decision: "match",
+        disclosed: 1,
+        failure_reason: null,
+      });
+      expect(rows.find((row) => row.id === "disclosure-b")).toMatchObject({
+        decision: "undecided",
+        disclosed: 1,
+        failure_reason: "timed-out",
+      });
+      expect(rows.find((row) => row.id === "disclosure-c")).toMatchObject({
+        decision: "no-match",
+        disclosed: 1,
+        failure_reason: null,
+      });
+    } finally {
+      close();
+    }
   });
 
   it("refuses a semantic rule without a model instead of dropping the message", async () => {

@@ -785,6 +785,162 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
     }
   });
 
+  it("still withdraws a filed message when its rule is paused", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const work = await createLocalCategory(store, TENANT, { slug: "work", name: "Work" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Bank", intent: "sender contains bank", categoryId: work.id },
+        () => NOW,
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Bank",
+          intent: "sender contains bank",
+          categoryId: work.id,
+          enabled: false,
+          expectedVersion: 1,
+          seriesId: saved.rule.seriesId,
+        },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const current = await store.getAllAsync<{ category_id: string | null }>(
+        `SELECT category_id FROM classifications
+          WHERE tenant_id = ? AND source_item_id = ? AND superseded_at IS NULL`,
+        [TENANT, CAPTURE],
+      );
+      expect(current).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps a filed message after its rule is deleted until a live rule matches", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const work = await createLocalCategory(store, TENANT, { slug: "work", name: "Work" });
+      const bills = await createLocalCategory(store, TENANT, { slug: "bills", name: "Bills" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Bank", intent: "sender contains bank", categoryId: work.id },
+        () => NOW,
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+
+      await deleteLocalFilterRule(store, TENANT, saved.rule.seriesId, () => NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+      const kept = await allClassificationRowsFor(store, CAPTURE);
+      expect(kept).toHaveLength(1);
+      expect(kept[0]).toMatchObject({
+        category_id: work.id,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+      expect(await allClassificationRowsFor(store, CAPTURE)).toHaveLength(1);
+
+      const live = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Bills", intent: "sender contains bank", categoryId: bills.id },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.superseded_at).not.toBeNull();
+      expect(rows[1]).toMatchObject({
+        category_id: bills.id,
+        filter_rule_id: live.rule.id,
+        superseded_at: null,
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps a message filed by a model rule after that rule is deleted", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const receipts = await createLocalCategory(store, TENANT, {
+        slug: "receipts",
+        name: "Receipts",
+      });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Receipts",
+          intent: 'app in com.example.syntheticbank and "Does this message contain a receipt?"',
+          categoryId: receipts.id,
+        },
+        () => NOW,
+      );
+      expect(saved.rule.plan.semantic).toBeDefined();
+      shared.readConfig.mockResolvedValue({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      shared.getArchiveEnvelopes.mockResolvedValue([
+        {
+          capturedAt: Date.parse(NOW),
+          envelopeJson: JSON.stringify({
+            attributes: {},
+            body: "Your receipt for 14.20 USD is attached",
+            capturedAt: NOW,
+            id: CAPTURE,
+            occurredAt: NOW,
+            sender: "Example Bank",
+            source: {
+              applicationId: "com.example.syntheticbank",
+              externalId: "synthetic-1",
+              kind: "notification",
+            },
+            subject: "Synthetic purchase",
+            schemaVersion: 1,
+          }),
+          id: CAPTURE,
+          profileId: TENANT,
+          sourceKind: "notification",
+          status: "complete",
+        },
+      ]);
+      shared.resolveAwaitingModel.mockResolvedValue({
+        decisions: new Map([[CAPTURE, new Map([[saved.rule.id, "match"]])]]),
+        evaluated: 1,
+      });
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+
+      await deleteLocalFilterRule(store, TENANT, saved.rule.seriesId, () => NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+      const rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: receipts.id,
+        filter_rule_id: saved.rule.id,
+        method: "semantic",
+        superseded_at: null,
+      });
+    } finally {
+      close();
+    }
+  });
+
   it("files a message under the new rule revision after restoring its archived category", async () => {
     const { close, store } = localStoreDouble();
     shared.store = store;

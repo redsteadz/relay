@@ -33,7 +33,13 @@ its text unchanged.
 
 Before a person taps Try, the builder reads recent archived messages from the chosen apps through
 the local archive, with no model call. Evaluating the sentence against those messages happens after
-Try and only discloses what the semantic clause already allows.
+Try and only discloses what the semantic clause already allows. Every Try request is recorded in the
+device disclosure history, including a failed or refused one, so Activity shows it.
+
+Deleting a rule removes every revision, saved model answers and waiting row in one transaction while
+keeping filed messages, classifications and model disclosure records. On later filing passes a
+message filed by the deleted rule stays in its category unless a live rule matches it; pausing a rule
+still withdraws its filing.
 
 ## Deterministic Evaluation
 
