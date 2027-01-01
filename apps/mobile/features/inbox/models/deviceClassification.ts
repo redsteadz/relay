@@ -66,10 +66,18 @@ export function classificationItemFor(capture: ClassifiableCapture): Record<stri
   // normalized copy of the same thing. Either answers the field.
   const subject = capture.content?.subject ?? capture.source.subject;
 
+  // Notifications leave `source_items.sender` empty and carry the sender in `attributes.sender`,
+  // which the pipeline records as a certain `sender` fact. Fall back to that fact so a sender rule
+  // matches a notification the same way it matches an SMS or an email.
+  const sender =
+    capture.source.sender === undefined || capture.source.sender === ""
+      ? capture.factValues.sender
+      : capture.source.sender;
+
   return filterItem({
     attributes,
     ...(capture.content?.body === undefined ? {} : { body: capture.content.body }),
-    ...(capture.source.sender === undefined ? {} : { sender: capture.source.sender }),
+    ...(sender === undefined ? {} : { sender }),
     source: {
       ...(capture.source.applicationId === undefined
         ? {}

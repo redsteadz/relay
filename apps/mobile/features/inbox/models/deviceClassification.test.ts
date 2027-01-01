@@ -10,6 +10,7 @@ import {
   unfiledReason,
   type ClassifiableCapture,
 } from "./deviceClassification";
+import { inboxItemForEvent } from "./inboxPresentation";
 
 const CATEGORY = "11111111-1111-4111-8111-111111111111";
 const RULE = "22222222-2222-4222-8222-222222222222";
@@ -102,7 +103,89 @@ describe("classificationItemFor", () => {
       classificationItemFor(capture({ content: { body: "Invoice", subject: undefined } })),
     ).toMatchObject({ body: "Invoice" });
   });
+
+  // Notifications leave the sender column empty and keep the sender in `attributes.sender`, which
+  // the pipeline records as a `sender` fact.
+  it("falls back to the saved sender fact when the sender column is empty", () => {
+    for (const sender of [undefined, ""]) {
+      const item = classificationItemFor(
+        capture({
+          factValues: { sender: "Probe Sender" },
+          source: { ...capture().source, sender, subject: undefined },
+        }),
+      );
+
+      expect(item.sender).toBe("Probe Sender");
+    }
+  });
+
+  it("keeps the sender column ahead of a saved sender fact", () => {
+    const item = classificationItemFor(capture({ factValues: { sender: "Probe Sender" } }));
+
+    expect(item.sender).toBe("statements@examplebank.test");
+  });
 });
+
+function notificationCapture(
+  senderFact: { certainty: string; value: unknown } = {
+    certainty: "certain",
+    value: "Probe Sender",
+  },
+): ClassifiableCapture {
+  return inboxItemForEvent(
+    {
+      confidence: null,
+      createdAt: "2026-12-31T10:00:00.000Z",
+      dateAmbiguity: null,
+      dueAt: null,
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      kind: "fact",
+      requiresReview: false,
+      sourceItemId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      startsAt: null,
+      summary: "Sender available.",
+      temporalStatus: "none",
+      title: "Source fact",
+    },
+    {
+      category: undefined,
+      content: undefined,
+      processing: "processed",
+      retention: { rawExpired: false, rawExpiresAt: undefined },
+      source: {
+        applicationId: "com.google.android.apps.messaging",
+        kind: "notification",
+        occurredAt: "2026-12-31T10:00:00.000Z",
+        sender: undefined,
+        subject: undefined,
+        threadId: undefined,
+      },
+    },
+    [
+      {
+        certainty: senderFact.certainty,
+        createdAt: "2026-12-31T10:00:00.000Z",
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        kind: "sender",
+        sourceItemId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        uncertaintyReason: senderFact.certainty === "certain" ? null : "invalid",
+        value: senderFact.value,
+      },
+    ],
+  );
+}
+
+function senderEqualsRules(): ReturnType<typeof classifiableRules> {
+  return classifiableRules([
+    revision({
+      intent: "from Probe Sender",
+      name: "Probe",
+      plan: plan({
+        deterministic: { field: "sender", operator: "equals", value: "Probe Sender" },
+      }),
+    }),
+  ]);
+}
 
 describe("availableFieldsFor", () => {
   it("reports body as unreadable for a capture this device did not keep", () => {
@@ -340,6 +423,23 @@ describe("classificationPass", () => {
     expect(classificationPass([capture()], unnamed).writes).toMatchObject([
       { categoryId: undefined },
     ]);
+  });
+
+  it("files a notification whose sender is only in a certain saved fact", () => {
+    expect(classificationPass([notificationCapture()], senderEqualsRules()).writes).toEqual([
+      {
+        categoryId: CATEGORY,
+        filterRuleId: RULE,
+        rationale: "Matched sender equals",
+        sourceItemId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      },
+    ]);
+  });
+
+  it("does not file a notification whose only sender fact is uncertain", () => {
+    const uncertain = notificationCapture({ certainty: "uncertain", value: "Probe Sender" });
+
+    expect(classificationPass([uncertain], senderEqualsRules()).writes).toEqual([]);
   });
 });
 
