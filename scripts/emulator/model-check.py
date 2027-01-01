@@ -28,6 +28,12 @@ Groups:
   android-fixes   Android checks for the fixed screens: Save while the rename field is focused and
                   open keeps the new name, replacing the API key keeps the model and older-messages
                   setting, and a Try request shows up in Activity
+  release-upgrade upgraded install from the seeded 819784a release: schema, messages, filing,
+                  categories and rule stay, and a model connects through the new sheet
+  keyboard-category  keyboard in the category editor: focused field and Save category stay above
+                  it, and the form returns to its closed position with no gap after it closes
+  keyboard-settings  keyboard in the Settings delete-all dialog: focused field and both buttons
+                  stay above it, and the dialog returns to its closed position after it closes
 
 Synthetic only: message text and fake keys are made up. The real key never appears in a log line,
 screenshot or UI tree because no snapshot is taken while it is typed or before the dialog closes.
@@ -2129,6 +2135,542 @@ class ModelRunner(InboxRunner):
         self.back_from_activity()
         self.pass_check("Android checks complete", "rename, key replace and Try Activity checks finished")
 
+    def group_release_upgrade(self) -> None:
+        state_path = self.out / "seed-state.json"
+        if not state_path.exists():
+            raise CheckFailure("seed-state.json missing; run category-seed on 819784a first")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.resume_session("release-upgrade", local_pkt(2027, 1, 1, 11, 30))
+
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        self.require(
+            version == "10",
+            "upgrade schema v10",
+            f"local store schema version after upgrade is {version}",
+        )
+        tables = set(
+            self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT name FROM sqlite_master WHERE type='table';\n",
+            ).splitlines()
+        )
+        expected_tables = {
+            "filing_marks",
+            "filing_pending",
+            "semantic_decisions",
+            "local_imports",
+            "deleted_filter_series",
+        }
+        self.require(
+            expected_tables.issubset(tables),
+            "upgrade new tables present",
+            f"expected tables present: {sorted(expected_tables & tables)}",
+        )
+        old_ids = state["archive_ids"]
+        quoted = ",".join(f"'{row_id}'" for row_id in old_ids)
+        archive_present = self.app_sql(
+            "databases/relay-capture.db",
+            f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+        ).strip()
+        source_present = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+        ).strip()
+        self.require(
+            archive_present == str(len(old_ids)) and source_present == str(len(old_ids)),
+            "upgrade keeps all seeded rows",
+            f"after upgrade {archive_present}/{len(old_ids)} archive rows and "
+            f"{source_present}/{len(old_ids)} local source rows remain",
+        )
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "upgrade keeps saved app choice",
+            "saved notification app and active capture survive the upgrade",
+        )
+        filed_id = state["filed_archive_id"]
+        classification = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+            "COALESCE(c.origin, '') FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{filed_id}' AND c.superseded_at IS NULL;\n",
+        ).strip()
+        self.require(
+            classification == state["filed_classification"]
+            and classification.endswith("|delivery|device"),
+            "upgrade keeps seeded filing",
+            f"filed classification after upgrade: {classification!r}",
+        )
+        rule_id = state["rule_id"]
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT fr.id || '|' || fr.enabled || '|' || fr.name || '|' || COALESCE(cat.slug, '') || "
+            "'|' || fr.version FROM filter_rules fr LEFT JOIN categories cat ON cat.tenant_id = fr.tenant_id "
+            "AND cat.id = fr.category_id WHERE fr.tenant_id = '" + TENANT + "' AND fr.id = '"
+            + rule_id + "' ORDER BY fr.version DESC LIMIT 1;\n",
+        ).strip()
+        self.require(
+            rule_row
+            == f"{rule_id}|1|{state['rule_name']}|delivery|{state['rule_version']}",
+            "upgrade keeps seeded rule",
+            f"rule row after upgrade: {rule_row!r}",
+        )
+        category_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || slug || '|' || name || '|' || is_system || '|' || "
+                "COALESCE(sort_order, 'NULL') || '|' || COALESCE(description, '') || '|' || "
+                "COALESCE(archived_at, 'NULL') FROM categories WHERE tenant_id = '" + TENANT + "';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            category_rows == state.get("category_rows", []),
+            "upgrade keeps categories unchanged",
+            f"all {len(category_rows)} category rows remain byte-identical",
+        )
+        rule_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                "WHERE tenant_id = '" + TENANT + "';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            rule_rows == state.get("rule_rows", []),
+            "upgrade keeps rule revisions byte-identical",
+            f"all {len(rule_rows)} rule revision row(s) are byte-identical",
+        )
+
+        self.open_today()
+        counts = state.get("today_counts", [6, 1, 5])
+        today = self.wait_today_counts(
+            "upgrade Today counts", int(counts[0]), int(counts[1]), int(counts[2])
+        )
+        self.require(
+            state.get("source_card", f"{FIXTURE_APP_LABEL}, 6 today, needs you") in today,
+            "upgrade Today source card",
+            "Today source card keeps the seeded count after the upgrade",
+        )
+        self.snapshot("upgrade-today")
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found after upgrade")
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "3 copies" in candidate
+            and "Old message saved before the update." in candidate
+            and "Rule filed parcel update." in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if inbox is None:
+            self.snapshot("upgrade-inbox-miss", include_full_logcat=True)
+        self.require(
+            inbox is not None,
+            "upgrade keeps old inbox messages visible",
+            "Inbox shows the seeded repeat group, saved message and rule-filed message",
+        )
+        filed_row = next(
+            (desc for desc in self.row_descs(inbox or "") if "Rule filed parcel update." in desc),
+            "",
+        )
+        self.require(
+            "Deliveries" in filed_row,
+            "upgrade keeps filed row in Deliveries",
+            f"filed inbox row after upgrade: {filed_row[:300]!r}",
+        )
+        self.snapshot("upgrade-inbox")
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found after upgrade")
+        rules = self.wait_until(
+            lambda candidate: candidate if "ProbeRule" in candidate and "New rule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        self.require(rules is not None, "upgrade keeps rule in Rules list", "Rules list shows ProbeRule")
+        self.snapshot("upgrade-rules")
+
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        before = len(self.log_entries())
+        panel = self.open_model_panel()
+        if self.model_ui != "new":
+            self.snapshot("upgrade-old-model-ui", include_full_logcat=True)
+            raise CheckFailure("new Lagoon model sheet expected after upgrade")
+        self.sheet_open_other_form(panel)
+        self.sheet_fill_other(
+            base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key"
+        )
+        connected = self.sheet_press_connect(timeout=20)
+        entries = self.wait_request_count(before + 1, timeout=15)
+        self.check(
+            len(entries) >= before + 1,
+            "model connect sends a test request",
+            f"fake endpoint saw {len(entries) - before} new request(s)",
+        )
+        latest = entries[-1] if entries else {}
+        self.check(
+            latest.get("key_matches") is True,
+            "model connect uses the entered key",
+            f"latest request key_matches={latest.get('key_matches')!r}",
+        )
+        self.require(
+            "Connected" in connected and "Remove model" in connected,
+            "model connects after upgrade",
+            "new model sheet shows Connected after Connect",
+        )
+        self.check(
+            "Model: jev-latest" in connected,
+            "connected model shown",
+            "connected sheet reads Model: jev-latest",
+        )
+        self.snapshot("upgrade-model-connected")
+        settings = self.close_model_panel()
+        self.check(
+            "Model on this phone, jev-latest" in settings,
+            "model saved in Settings after upgrade",
+            "Settings card reads Model on this phone, jev-latest",
+        )
+        self.snapshot("upgrade-settings-model")
+        self.pass_check("release upgrade complete", "seeded data kept and a model connected after upgrade")
+
+    def release_form_scroll_bounds(self, xml: str) -> tuple[int, int, int, int] | None:
+        for node in self.nodes(xml):
+            if not node.attrib.get("class", "").endswith("ScrollView"):
+                continue
+            bounds = self.bounds(node)
+            if bounds[3] - bounds[1] > 500 and bounds[1] > 0:
+                return bounds
+        return None
+
+    def group_keyboard_category(self) -> None:
+        self.resume_session("keyboard-category", local_pkt(2027, 1, 2, 16, 10))
+        if not self.tap_inbox_list("Categories"):
+            raise CheckFailure("Inbox Categories list control not found")
+        xml = self.wait_until(
+            lambda candidate: candidate if "Manage categories" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if xml is None:
+            raise CheckFailure("Inbox Categories list did not show Manage categories")
+        if not self.tap_label("Manage categories", xml):
+            raise CheckFailure("Manage categories button not found")
+        xml = self.wait_until(
+            lambda candidate: candidate if "Saved on this phone. No account needed." in candidate else None,
+            12,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot("category-keyboard-manage-miss", include_full_logcat=True)
+            raise CheckFailure("Manage categories screen did not open")
+        if not self.tap_desc("New category", xml) and not self.tap_text("New category", xml):
+            self.snapshot("category-keyboard-new-miss", include_full_logcat=True)
+            raise CheckFailure("New category button not found")
+        form = self.wait_until(
+            lambda candidate: candidate
+            if "New category" in candidate
+            and "Save category" in candidate
+            and "Note (optional)" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if form is None:
+            self.snapshot("category-keyboard-form-miss", include_full_logcat=True)
+            raise CheckFailure("New category editor did not open")
+
+        scroll_before = self.release_form_scroll_bounds(form)
+        save_before_node = self.find_node(form, desc="Save category") or self.find_node(
+            form, text="Save category"
+        )
+        self.require(
+            scroll_before is not None and save_before_node is not None,
+            "category editor closed layout found",
+            f"scroll bounds {scroll_before}, Save category present",
+        )
+        save_before = self.bounds(save_before_node)
+        self.log(f"category closed: scroll={scroll_before} save={save_before}")
+
+        name_node = self.find_node(form, desc="Name")
+        if name_node is None:
+            self.snapshot("category-keyboard-name-miss", include_full_logcat=True)
+            raise CheckFailure("Name field not found in category editor")
+        self.tap_node(name_node)
+        self.shell("input text Home%sprojects")
+        self.require(
+            self.wait_keyboard(True, timeout=6),
+            "category keyboard shown",
+            "soft keyboard opened for the Name field",
+        )
+        time.sleep(0.8)
+        open_xml = self.dump_xml()
+        top, source = self.keyboard_top(open_xml)
+        self.require(top is not None, "category keyboard geometry", f"keyboard top from {source}: {top}")
+        focus = self.focused_field_node(open_xml)
+        focus_label = focus.attrib.get("content-desc", "") if focus is not None else ""
+        self.require(
+            focus_label == "Name",
+            "category focused field is Name",
+            f"focused node label is {focus_label!r}",
+        )
+        _, _, _, focus_bottom = self.bounds(focus)  # type: ignore[arg-type]
+        self.check(
+            focus_bottom <= top,  # type: ignore[operator]
+            "category Name field above keyboard",
+            f"Name bottom={focus_bottom} keyboard top={top} (from {source})",
+        )
+        save_open_node = self.find_node(open_xml, desc="Save category") or self.find_node(
+            open_xml, text="Save category"
+        )
+        self.require(save_open_node is not None, "category Save visible in tree", "Save category node present")
+        save_open = self.bounds(save_open_node)
+        self.check(
+            save_open[3] <= top,  # type: ignore[operator]
+            "category Save button above keyboard",
+            f"Save category bottom={save_open[3]} keyboard top={top} (from {source})",
+        )
+        scroll_open = self.release_form_scroll_bounds(open_xml)
+        self.require(scroll_open is not None, "category open scroll bounds", f"scroll bounds {scroll_open}")
+        self.check(
+            scroll_open[3] <= top + 70,  # type: ignore[operator]
+            "category form ends above keyboard",
+            f"ScrollView bottom={scroll_open[3]} keyboard top={top} (allowing the 63px navigation inset)",
+        )
+        self.snapshot("category-keyboard-name-open")
+
+        note_node = self.find_node(open_xml, desc="Note (optional)")
+        if note_node is None:
+            self.snapshot("category-keyboard-note-miss", include_full_logcat=True)
+            raise CheckFailure("Note field not found in category editor")
+        self.tap_node(note_node)
+        time.sleep(0.5)
+        note_xml = self.dump_xml()
+        note_focus = self.focused_field_node(note_xml)
+        note_label = note_focus.attrib.get("content-desc", "") if note_focus is not None else ""
+        self.require(
+            note_label == "Note (optional)",
+            "category focused field is Note",
+            f"focused node label is {note_label!r}",
+        )
+        _, _, _, note_bottom = self.bounds(note_focus)  # type: ignore[arg-type]
+        self.check(
+            note_bottom <= top,  # type: ignore[operator]
+            "category Note field above keyboard",
+            f"Note bottom={note_bottom} keyboard top={top} (from {source})",
+        )
+        note_save_node = self.find_node(note_xml, desc="Save category") or self.find_node(
+            note_xml, text="Save category"
+        )
+        self.require(note_save_node is not None, "category Save visible with Note focused", "Save category node present")
+        note_save = self.bounds(note_save_node)
+        self.check(
+            note_save[3] <= top,  # type: ignore[operator]
+            "category Save stays above keyboard with Note focused",
+            f"Save category bottom={note_save[3]} keyboard top={top}",
+        )
+        self.snapshot("category-keyboard-note-open")
+
+        self.dismiss_keyboard()
+        self.require(
+            self.wait_keyboard(False, timeout=6),
+            "category keyboard closes",
+            "soft keyboard hidden after Back",
+        )
+        time.sleep(0.5)
+        closed_xml = self.dump_xml()
+        scroll_after = self.release_form_scroll_bounds(closed_xml)
+        save_after_node = self.find_node(closed_xml, desc="Save category") or self.find_node(
+            closed_xml, text="Save category"
+        )
+        self.require(
+            scroll_after is not None and save_after_node is not None,
+            "category editor closed layout after keyboard",
+            f"scroll bounds {scroll_after}, Save category present",
+        )
+        save_after = self.bounds(save_after_node)
+        self.log(f"category reopened: scroll={scroll_after} save={save_after}")
+        self.check(
+            abs(scroll_after[3] - scroll_before[3]) <= 6,
+            "category no gap after keyboard closes",
+            f"ScrollView bottom before={scroll_before[3]} after={scroll_after[3]}",
+        )
+        self.check(
+            max(abs(save_after[i] - save_before[i]) for i in range(4)) <= 6,
+            "category Save returns to closed position",
+            f"Save category before={save_before} after={save_after}",
+        )
+        self.check(
+            scroll_after[3] >= 2200,
+            "category content reaches screen bottom after keyboard closes",
+            f"ScrollView bottom={scroll_after[3]}",
+        )
+        self.snapshot("category-keyboard-closed")
+        if not self.tap_desc("Go back", closed_xml):
+            self.shell("input keyevent 4")
+        self.wait_until(
+            lambda candidate: candidate
+            if "Saved on this phone. No account needed." in candidate and "New category" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        self.pass_check("category keyboard complete", "category editor field and Save stay above keyboard with no gap after close")
+
+    def group_keyboard_settings(self) -> None:
+        self.resume_session("keyboard-settings", local_pkt(2027, 1, 2, 16, 20))
+        self.open_settings()
+        xml, row = self.scroll_detail_to(desc="Delete all data on this phone", max_swipes=8)
+        if row is None:
+            self.snapshot("settings-dialog-row-miss", include_full_logcat=True)
+            raise CheckFailure("Delete all data on this phone row not found in Settings")
+        self.tap_node(row)
+        dialog = self.wait_until(
+            lambda candidate: candidate
+            if "Delete all data on this phone?" in candidate
+            and "Cancel" in candidate
+            and "Delete everything" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("settings-dialog-miss", include_full_logcat=True)
+            raise CheckFailure("Delete all data Settings dialog did not open")
+
+        def dialog_nodes(candidate: str):
+            title = self.find_node(candidate, text="Delete all data on this phone?")
+            field = self.find_node(candidate, desc="Type DELETE to confirm")
+            cancel = self.find_node(candidate, desc="Cancel") or self.find_node(candidate, text="Cancel")
+            delete = self.find_node(candidate, desc="Delete everything") or self.find_node(
+                candidate, text="Delete everything"
+            )
+            return title, field, cancel, delete
+
+        title_before, field_before, cancel_before, delete_before = dialog_nodes(dialog)
+        self.require(
+            all(node is not None for node in (title_before, field_before, cancel_before, delete_before)),
+            "settings dialog nodes present",
+            "title, fields and both buttons are in the UI tree",
+        )
+        title_b = self.bounds(title_before)  # type: ignore[arg-type]
+        field_b = self.bounds(field_before)  # type: ignore[arg-type]
+        cancel_b = self.bounds(cancel_before)  # type: ignore[arg-type]
+        delete_b = self.bounds(delete_before)  # type: ignore[arg-type]
+        self.log(f"settings closed: title={title_b} field={field_b} cancel={cancel_b} delete={delete_b}")
+
+        self.tap_node(field_before)  # type: ignore[arg-type]
+        self.require(
+            self.wait_keyboard(True, timeout=6),
+            "settings dialog keyboard shown",
+            "soft keyboard opened for the Delete confirmation field",
+        )
+        time.sleep(0.8)
+        open_xml = self.dump_xml()
+        top, source = self.keyboard_top(open_xml)
+        self.require(top is not None, "settings keyboard geometry", f"keyboard top from {source}: {top}")
+        title_open, field_open, cancel_open, delete_open = dialog_nodes(open_xml)
+        self.require(
+            all(node is not None for node in (title_open, field_open, cancel_open, delete_open)),
+            "settings dialog visible with keyboard",
+            "dialog title, field and buttons remain in the UI tree",
+        )
+        focus = self.focused_field_node(open_xml)
+        focus_label = focus.attrib.get("content-desc", "") if focus is not None else ""
+        self.require(
+            focus_label == "Type DELETE to confirm",
+            "settings focused field",
+            f"focused node label is {focus_label!r}",
+        )
+        _, _, _, focus_bottom = self.bounds(focus)  # type: ignore[arg-type]
+        self.check(
+            focus_bottom <= top,  # type: ignore[operator]
+            "settings dialog field above keyboard",
+            f"field bottom={focus_bottom} keyboard top={top} (from {source})",
+        )
+        cancel_open_b = self.bounds(cancel_open)  # type: ignore[arg-type]
+        delete_open_b = self.bounds(delete_open)  # type: ignore[arg-type]
+        title_open_b = self.bounds(title_open)  # type: ignore[arg-type]
+        self.check(
+            cancel_open_b[3] <= top,  # type: ignore[operator]
+            "settings Cancel above keyboard",
+            f"Cancel bottom={cancel_open_b[3]} keyboard top={top} (from {source})",
+        )
+        self.check(
+            delete_open_b[3] <= top,  # type: ignore[operator]
+            "settings Delete everything above keyboard",
+            f"Delete everything bottom={delete_open_b[3]} keyboard top={top} (from {source})",
+        )
+        self.check(
+            title_open_b[3] <= top,  # type: ignore[operator]
+            "settings dialog title above keyboard",
+            f"title bottom={title_open_b[3]} keyboard top={top} (from {source})",
+        )
+        self.snapshot("settings-dialog-keyboard-open")
+
+        self.dismiss_keyboard()
+        self.require(
+            self.wait_keyboard(False, timeout=6),
+            "settings dialog keyboard closes",
+            "soft keyboard hidden after Back",
+        )
+        time.sleep(0.5)
+        closed_xml = self.dump_xml()
+        self.require(
+            "Delete all data on this phone?" in closed_xml and "Cancel" in closed_xml,
+            "settings dialog stays open after keyboard closes",
+            "dialog still shown with its buttons",
+        )
+        title_after, field_after, cancel_after, delete_after = dialog_nodes(closed_xml)
+        self.require(
+            all(node is not None for node in (title_after, field_after, cancel_after, delete_after)),
+            "settings dialog nodes after close",
+            "title, field and buttons present after keyboard closes",
+        )
+        title_a = self.bounds(title_after)  # type: ignore[arg-type]
+        field_a = self.bounds(field_after)  # type: ignore[arg-type]
+        cancel_a = self.bounds(cancel_after)  # type: ignore[arg-type]
+        delete_a = self.bounds(delete_after)  # type: ignore[arg-type]
+        self.log(f"settings after: title={title_a} field={field_a} cancel={cancel_a} delete={delete_a}")
+        self.check(
+            max(abs(title_a[i] - title_b[i]) for i in range(4)) <= 8,
+            "settings dialog returns to closed position",
+            f"title before={title_b} after={title_a}",
+        )
+        self.check(
+            max(abs(field_a[i] - field_b[i]) for i in range(4)) <= 8,
+            "settings dialog field returns to closed position",
+            f"field before={field_b} after={field_a}",
+        )
+        self.check(
+            max(abs(cancel_a[i] - cancel_b[i]) for i in range(4)) <= 8
+            and max(abs(delete_a[i] - delete_b[i]) for i in range(4)) <= 8,
+            "settings dialog buttons return to closed position",
+            f"Cancel before={cancel_b} after={cancel_a}; Delete before={delete_b} after={delete_a}",
+        )
+        self.snapshot("settings-dialog-keyboard-closed")
+        if not self.tap_desc("Cancel", closed_xml):
+            raise CheckFailure("Cancel button not found on Settings dialog")
+        gone = self.wait_until(
+            lambda candidate: candidate
+            if "Delete all data on this phone?" not in candidate
+            and "Delete everything" not in candidate
+            and "Appearance" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if gone is None:
+            self.snapshot("settings-dialog-cancel-stuck", include_full_logcat=True)
+            raise CheckFailure("Settings dialog did not close after Cancel")
+        self.pass_check("settings dialog keyboard complete", "field and both buttons stay above keyboard with no gap after close")
+
     def open_rules_new(self) -> str:
         if not self.tap_tab("Rules"):
             raise CheckFailure("Rules tab not found")
@@ -2675,10 +3217,13 @@ class ModelRunner(InboxRunner):
     def run_groups(self, groups: list[str]) -> int:
         mapping = {
             "android-fixes": self.group_android_fixes,
+            "keyboard-category": self.group_keyboard_category,
             "keyboard-check": self.group_keyboard_check,
+            "keyboard-settings": self.group_keyboard_settings,
             "model-fake": self.group_model_fake,
             "model-real": self.group_model_real,
             "model-rollback": self.group_model_rollback,
+            "release-upgrade": self.group_release_upgrade,
             "rule-screens": self.group_rule_screens,
         }
         for name in groups:
