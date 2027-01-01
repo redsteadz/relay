@@ -73,10 +73,34 @@ export async function resolveAwaitingModel(
   if (options.config === undefined) return { decisions, notSure, evaluated: 0 };
 
   const byId = new Map(rules.map((rule) => [rule.id, rule]));
-  const bounded = pending.slice(0, options.limit ?? DEVICE_SEMANTIC_PASS_LIMIT);
+  const ruleOrder = new Map(rules.map((rule, index) => [rule.id, index]));
+  const limit = options.limit ?? DEVICE_SEMANTIC_PASS_LIMIT;
+  // Ask a capture's rules in rule order even when the pending list put a retried earlier rule
+  // after a later one; the first match settles the capture, so later rules are not asked.
+  const sourceOrder: string[] = [];
+  const bySource = new Map<string, AwaitingModel[]>();
+  for (const entry of pending) {
+    const entries = bySource.get(entry.capture.sourceItemId);
+    if (entries === undefined) {
+      sourceOrder.push(entry.capture.sourceItemId);
+      bySource.set(entry.capture.sourceItemId, [entry]);
+    } else {
+      entries.push(entry);
+    }
+  }
+  const ordered = sourceOrder.flatMap((sourceItemId) =>
+    [...(bySource.get(sourceItemId) ?? [])].sort((left, right) => {
+      const leftOrder = ruleOrder.get(left.filterRuleId) ?? Number.MAX_SAFE_INTEGER;
+      const rightOrder = ruleOrder.get(right.filterRuleId) ?? Number.MAX_SAFE_INTEGER;
+      return leftOrder - rightOrder;
+    }),
+  );
+  const matchedSources = new Set<string>();
   let evaluated = 0;
 
-  for (const entry of bounded) {
+  for (const entry of ordered) {
+    if (evaluated >= limit) break;
+    if (matchedSources.has(entry.capture.sourceItemId)) continue;
     const clause = byId.get(entry.filterRuleId)?.plan.semantic;
     // A capture can be blocked by something other than a clause this phase can resolve, and a rule
     // can have gone away since the pass ran. Neither is an error; there is simply nothing to ask.
@@ -102,6 +126,7 @@ export async function resolveAwaitingModel(
     }
 
     evaluated += 1;
+    if (result.decision === "match") matchedSources.add(entry.capture.sourceItemId);
     const forCapture =
       decisions.get(entry.capture.sourceItemId) ?? new Map<string, FilterDecision>();
     forCapture.set(entry.filterRuleId, result.decision);
