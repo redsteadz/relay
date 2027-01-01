@@ -45,7 +45,10 @@ export const DEVICE_READABLE_FIELDS: readonly FilterField[] = [
 export type ClassifiableCapture = Pick<
   InboxItem,
   "category" | "content" | "factValues" | "source" | "sourceItemId"
->;
+> & {
+  /** When the phone saved this capture, used to keep old messages from a model without agreement. */
+  capturedAt?: string;
+};
 
 /**
  * The record the evaluator reads, shaped like the envelope a rule was written against.

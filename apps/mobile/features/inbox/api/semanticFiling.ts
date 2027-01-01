@@ -24,7 +24,16 @@ export async function resolveAwaitingModelForTenant(
   const config = await readDeviceSemanticConfig(tenantId);
   if (config === undefined || !localStoreSupported()) return undefined;
 
+  const eligible =
+    config.allowExisting === true
+      ? pending
+      : pending.filter((entry) => {
+          const capturedAt = entry.capture.capturedAt ?? entry.capture.source.occurredAt;
+          return config.activeSince === undefined || capturedAt >= config.activeSince;
+        });
+  if (eligible.length === 0) return undefined;
+
   const database = await openLocalStore();
-  const resolved = await resolveAwaitingModel(pending, rules, { config, database, tenantId });
+  const resolved = await resolveAwaitingModel(eligible, rules, { config, database, tenantId });
   return resolved.evaluated === 0 ? undefined : resolved.decisions;
 }

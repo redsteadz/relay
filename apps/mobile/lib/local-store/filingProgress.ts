@@ -61,7 +61,11 @@ export async function listPendingFilingCaptures(
   tenantId: string,
   rulesKey: string,
   limit: number,
-  options: { modelConfigured: boolean },
+  options: {
+    modelConfigured: boolean;
+    allowExisting?: boolean;
+    activeSince?: string | undefined;
+  },
 ): Promise<PendingFiling[]> {
   try {
     const rows = await database.getAllAsync<{
@@ -74,6 +78,9 @@ export async function listPendingFilingCaptures(
          JOIN source_items si
            ON si.tenant_id = fp.tenant_id
           AND si.id = fp.source_item_id
+         JOIN filter_rules fr
+           ON fr.tenant_id = fp.tenant_id
+          AND fr.id = fp.filter_rule_id
          LEFT JOIN semantic_decisions sd
            ON sd.tenant_id = fp.tenant_id
           AND sd.source_item_id = fp.source_item_id
@@ -82,6 +89,13 @@ export async function listPendingFilingCaptures(
           AND fp.rules_key = ?
           AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
           AND (? = 1 OR sd.decision IN ('match', 'no-match'))
+          AND (
+            ? = 1
+            OR (
+              si.captured_at >= fr.created_at
+              AND (? IS NULL OR si.captured_at >= ?)
+            )
+          )
         ORDER BY
           CASE
             WHEN sd.decision IN ('match', 'no-match') THEN 0
@@ -89,10 +103,18 @@ export async function listPendingFilingCaptures(
             ELSE 2
           END ASC,
           CASE WHEN sd.decision = 'undecided' THEN sd.updated_at ELSE '' END ASC,
-          si.created_at ASC,
-          si.id ASC
+          si.created_at DESC,
+          si.id DESC
         LIMIT ?`,
-      [tenantId, rulesKey, options.modelConfigured ? 1 : 0, limit],
+      [
+        tenantId,
+        rulesKey,
+        options.modelConfigured ? 1 : 0,
+        options.allowExisting === true ? 1 : 0,
+        options.activeSince ?? null,
+        options.activeSince ?? null,
+        limit,
+      ],
     );
     return rows.map((row) => ({
       filterRuleId: row.filter_rule_id,

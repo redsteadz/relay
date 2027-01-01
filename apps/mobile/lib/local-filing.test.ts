@@ -929,6 +929,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         );
       }
       shared.readConfig.mockResolvedValue({
+        allowExisting: true,
         baseUrl: "http://127.0.0.1:11434/v1",
         model: "synthetic-model",
         protocol: "openai",
@@ -962,8 +963,8 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       await runLocalFilingPass();
 
       expect(asked).toEqual([
-        Array.from({ length: 8 }, (_entry, index) => captureId(index + 2)),
-        [captureId(10)],
+        Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
+        [captureId(2)],
       ]);
       expect(requestedIds()).not.toContain(CAPTURE);
       expect(await allClassificationRowsFor(store, CAPTURE)).toEqual(archivedRows);
@@ -1268,6 +1269,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         Promise.resolve(rows.map((row) => envelopeItem(row.id))),
       );
       shared.readConfig.mockResolvedValue({
+        allowExisting: true,
         baseUrl: "http://127.0.0.1:11434/v1",
         model: "synthetic-model",
         protocol: "openai",
@@ -1294,8 +1296,8 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       await runLocalFilingPass();
 
       expect(asked).toEqual([
-        Array.from({ length: 8 }, (_entry, index) => captureId(index + 1)),
-        [captureId(9), captureId(10)],
+        Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
+        [captureId(2), captureId(1)],
       ]);
       expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(2);
       const savedAnswers = await store.getAllAsync<{ decision: string; filter_rule_id: string }>(
@@ -1320,7 +1322,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       );
       await runLocalFilingPass();
       expect(asked.at(-1)).toEqual(
-        Array.from({ length: 8 }, (_entry, index) => captureId(index + 1)),
+        Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
       );
       const newAnswers = await store.getFirstAsync<{ count: number }>(
         "SELECT COUNT(*) AS count FROM semantic_decisions WHERE tenant_id = ? AND filter_rule_id = ?",
@@ -1382,8 +1384,8 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       await runLocalFilingPass();
       await runLocalFilingPass();
 
-      expect(asked[0]).toEqual(Array.from({ length: 8 }, (_entry, index) => captureId(index + 1)));
-      expect(asked[1]).toContain(captureId(9));
+      expect(asked[0]).toEqual(Array.from({ length: 8 }, (_entry, index) => captureId(9 - index)));
+      expect(asked[1]).toContain(captureId(1));
       expect(asked[1]).toHaveLength(8);
       const failed = await store.getFirstAsync<{ count: number }>(
         "SELECT COUNT(*) AS count FROM semantic_decisions WHERE tenant_id = ? AND decision = 'undecided'",
@@ -1618,6 +1620,121 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       shared.getArchiveEnvelopes.mockClear();
       await runLocalFilingPass();
       expect(shared.getArchiveEnvelopes).not.toHaveBeenCalled();
+    } finally {
+      close();
+    }
+  });
+
+  it("checks a new message before older messages already waiting on the model", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => NOW,
+      );
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      for (let index = 1; index <= 3; index += 1) {
+        await insertCapture(
+          store,
+          {},
+          captureId(index),
+          new Date(Date.parse(NOW) + index * 1000).toISOString(),
+        );
+      }
+      await runLocalFilingPass();
+      const fresh = captureId(4);
+      await insertCapture(store, {}, fresh, new Date(Date.parse(NOW) + 60_000).toISOString());
+      shared.readConfig.mockResolvedValue({
+        activeSince: NOW,
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      const asked: string[][] = [];
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          asked.push(pending.map((entry) => entry.capture.sourceItemId));
+          return Promise.resolve({
+            decisions: new Map(
+              pending.map((entry) => [
+                entry.capture.sourceItemId,
+                new Map([[entry.filterRuleId, "no-match" as const]]),
+              ]),
+            ),
+            evaluated: pending.length,
+          });
+        },
+      );
+
+      await runLocalFilingPass();
+      expect(asked).toEqual([[fresh, captureId(3), captureId(2), captureId(1)]]);
+    } finally {
+      close();
+    }
+  });
+
+  it("does not send old messages to the model until the reader agrees", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => "2026-12-31T08:00:00.000Z",
+      );
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      const old = captureId(1);
+      const fresh = captureId(2);
+      await insertCapture(store, {}, old, "2026-12-31T09:00:00.000Z");
+      await insertCapture(store, {}, fresh, "2027-01-01T10:00:05.000Z");
+      let allowExisting = false;
+      shared.readConfig.mockImplementation(() =>
+        Promise.resolve({
+          activeSince: "2027-01-01T10:00:00.000Z",
+          allowExisting,
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "synthetic-model",
+          protocol: "openai",
+        }),
+      );
+      const asked: string[][] = [];
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          asked.push(pending.map((entry) => entry.capture.sourceItemId));
+          return Promise.resolve({
+            decisions: new Map(
+              pending.map((entry) => [
+                entry.capture.sourceItemId,
+                new Map([[entry.filterRuleId, "no-match" as const]]),
+              ]),
+            ),
+            evaluated: pending.length,
+          });
+        },
+      );
+
+      await runLocalFilingPass();
+      expect(asked).toEqual([[fresh]]);
+      expect(
+        await store.getFirstAsync<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          [TENANT, old],
+        ),
+      ).toEqual({ count: 1 });
+
+      allowExisting = true;
+      await runLocalFilingPass();
+      expect(asked.at(-1)).toEqual([old]);
     } finally {
       close();
     }

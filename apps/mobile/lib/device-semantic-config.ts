@@ -37,17 +37,30 @@ async function readRaw(key: string): Promise<string | null> {
   }
 }
 
+async function writeRaw(key: string, serialized: string): Promise<void> {
+  if (Platform.OS === "web") {
+    volatileWebConfigs.set(key, serialized);
+    return;
+  }
+  await SecureStore.setItemAsync(key, serialized);
+}
+
 /**
  * The configuration, or nothing.
  *
  * Parsed through the contract on the way out rather than trusted, because a stored value can predate
  * a change to the shape. An unparseable one is treated as absent, which leaves clauses awaiting a
  * model rather than sending a request built from a guess.
+ *
+ * A configuration saved before the activeSince field existed is stamped now on first read, so an
+ * upgrade cannot send the archive to the model without the reader's agreement.
  */
 export async function readDeviceSemanticConfig(
   tenantId: string,
+  now: () => string = () => new Date().toISOString(),
 ): Promise<DeviceSemanticConfig | undefined> {
-  const stored = await readRaw(deviceSemanticConfigKey(tenantId));
+  const key = deviceSemanticConfigKey(tenantId);
+  const stored = await readRaw(key);
   if (stored === null) return undefined;
 
   let value: unknown;
@@ -57,20 +70,59 @@ export async function readDeviceSemanticConfig(
     return undefined;
   }
   const parsed = deviceSemanticConfigSchema.safeParse(value);
-  return parsed.success ? parsed.data : undefined;
+  if (!parsed.success) return undefined;
+  if (parsed.data.allowExisting === true || parsed.data.activeSince !== undefined) {
+    return parsed.data;
+  }
+  const stamped: DeviceSemanticConfig = { ...parsed.data, activeSince: now() };
+  try {
+    await writeRaw(key, JSON.stringify(stamped));
+  } catch {
+    // The in-memory stamp still keeps this pass from sending old captures; a later read stamps again.
+  }
+  return stamped;
 }
 
-/** Validates before storing, so an endpoint that could never be used is refused at the point of entry. */
+/**
+ * Validates before storing, so an endpoint that could never be used is refused at the point of entry.
+ *
+ * Saving a model starts a new activeSince boundary unless the caller explicitly carries one or has
+ * agreed to existing messages, so changing the endpoint cannot silently send the old archive to it.
+ */
 export async function writeDeviceSemanticConfig(
   tenantId: string,
   config: unknown,
+  now: () => string = () => new Date().toISOString(),
 ): Promise<DeviceSemanticConfig> {
   const parsed = deviceSemanticConfigSchema.parse(config);
-  const key = deviceSemanticConfigKey(tenantId);
-  const serialized = JSON.stringify(parsed);
-  if (Platform.OS === "web") volatileWebConfigs.set(key, serialized);
-  else await SecureStore.setItemAsync(key, serialized);
-  return parsed;
+  const allowExisting = parsed.allowExisting === true;
+  const stored: DeviceSemanticConfig = allowExisting
+    ? { ...parsed, allowExisting: true }
+    : { ...parsed, activeSince: parsed.activeSince ?? now() };
+  if (allowExisting) delete stored.activeSince;
+  await writeRaw(deviceSemanticConfigKey(tenantId), JSON.stringify(stored));
+  return stored;
+}
+
+/**
+ * Records whether the reader agreed to send captures saved before activeSince to this model.
+ *
+ * Returns nothing when no model is configured: there is nothing for the agreement to apply to.
+ */
+export async function setDeviceSemanticExistingAgreement(
+  tenantId: string,
+  allowed: boolean,
+  now: () => string = () => new Date().toISOString(),
+): Promise<DeviceSemanticConfig | undefined> {
+  const current = await readDeviceSemanticConfig(tenantId, now);
+  if (current === undefined) return undefined;
+  const next: DeviceSemanticConfig = allowed
+    ? { ...current, allowExisting: true }
+    : { ...current, activeSince: now() };
+  if (allowed) delete next.activeSince;
+  else delete next.allowExisting;
+  await writeRaw(deviceSemanticConfigKey(tenantId), JSON.stringify(next));
+  return next;
 }
 
 /**

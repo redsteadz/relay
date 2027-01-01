@@ -2123,6 +2123,13 @@ export const deviceSemanticConfigSchema = z
      * enforce — and defaulting to the stricter form would make the default configuration fail.
      */
     responseFormat: semanticResponseFormatSchema.default("json-object"),
+    /**
+     * When this model was saved for this phone. Captures older than this are not sent to the
+     * model unless the reader has explicitly agreed to evaluate messages already on the phone.
+     */
+    activeSince: z.iso.datetime({ offset: true }).optional(),
+    /** The reader agreed that messages saved before activeSince may also be sent to this model. */
+    allowExisting: z.boolean().optional(),
   })
   .strict();
 export type DeviceSemanticConfig = z.infer<typeof deviceSemanticConfigSchema>;

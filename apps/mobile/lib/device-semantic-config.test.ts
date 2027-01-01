@@ -1,0 +1,75 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const store = new Map<string, string>();
+vi.mock("react-native", () => ({ Platform: { OS: "android" } }));
+vi.mock("expo-secure-store", () => ({
+  deleteItemAsync: (key: string) => {
+    store.delete(key);
+    return Promise.resolve();
+  },
+  getItemAsync: (key: string) => Promise.resolve(store.get(key) ?? null),
+  setItemAsync: (key: string, value: string) => {
+    store.set(key, value);
+    return Promise.resolve();
+  },
+}));
+
+const {
+  deviceSemanticConfigKey,
+  readDeviceSemanticConfig,
+  setDeviceSemanticExistingAgreement,
+  writeDeviceSemanticConfig,
+} = await import("./device-semantic-config");
+
+const TENANT = "70000000-0000-4000-8000-000000000001";
+const CONFIG = {
+  baseUrl: "https://openrouter.ai/api/v1",
+  model: "openai/gpt-4o-mini",
+  protocol: "openai" as const,
+  responseFormat: "json-object" as const,
+};
+const SAVED_AT = "2027-01-01T10:00:00.000Z";
+const LATER = "2027-01-02T10:00:00.000Z";
+
+beforeEach(() => {
+  store.clear();
+});
+
+describe("the device model's active boundary", () => {
+  it("stamps a newly saved model with the time it took effect", async () => {
+    const saved = await writeDeviceSemanticConfig(TENANT, CONFIG, () => SAVED_AT);
+    expect(saved.activeSince).toBe(SAVED_AT);
+    expect(await readDeviceSemanticConfig(TENANT)).toMatchObject({ activeSince: SAVED_AT });
+  });
+
+  it("stamps an older stored configuration on first read instead of sending the archive", async () => {
+    store.set(deviceSemanticConfigKey(TENANT), JSON.stringify(CONFIG));
+    const read = await readDeviceSemanticConfig(TENANT, () => SAVED_AT);
+    expect(read?.activeSince).toBe(SAVED_AT);
+    const stored = JSON.parse(store.get(deviceSemanticConfigKey(TENANT)) ?? "{}") as {
+      activeSince?: string;
+    };
+    expect(stored.activeSince).toBe(SAVED_AT);
+  });
+
+  it("keeps an agreement to evaluate saved messages until it is withdrawn", async () => {
+    await writeDeviceSemanticConfig(TENANT, CONFIG, () => SAVED_AT);
+    const allowed = await setDeviceSemanticExistingAgreement(TENANT, true, () => LATER);
+    expect(allowed).toMatchObject({ allowExisting: true });
+    expect(allowed?.activeSince).toBeUndefined();
+
+    const withdrawn = await setDeviceSemanticExistingAgreement(TENANT, false, () => LATER);
+    expect(withdrawn?.allowExisting).toBeUndefined();
+    expect(withdrawn?.activeSince).toBe(LATER);
+  });
+
+  it("keeps no boundary when the caller explicitly agrees on save", async () => {
+    const saved = await writeDeviceSemanticConfig(
+      TENANT,
+      { ...CONFIG, allowExisting: true },
+      () => SAVED_AT,
+    );
+    expect(saved.allowExisting).toBe(true);
+    expect(saved.activeSince).toBeUndefined();
+  });
+});

@@ -70,6 +70,7 @@ const MODEL_ASK_BATCH = 8;
 type CaptureRow = {
   application_id: string | null;
   archive_id: string;
+  captured_at: string;
   class_category_id: string | null;
   class_method: string | null;
   class_origin: string | null;
@@ -89,6 +90,7 @@ const CAPTURE_COLUMNS = `si.id,
        si.sender,
        si.subject,
        si.occurred_at,
+       si.captured_at,
        si.created_at,
        c.origin AS class_origin,
        c.filter_rule_id AS class_rule_id,
@@ -198,12 +200,31 @@ type ProfileCaptures = {
   readArchiveIds: Set<string>;
 };
 
+type ModelEligibility = {
+  activeSince: string | undefined;
+  allowExisting: boolean;
+  ruleCreatedAt: ReadonlyMap<string, string>;
+};
+
+function modelEligible(
+  capturedAt: string | undefined,
+  filterRuleId: string,
+  eligibility: ModelEligibility,
+): boolean {
+  if (eligibility.allowExisting) return true;
+  if (capturedAt === undefined) return true;
+  const ruleCreatedAt = eligibility.ruleCreatedAt.get(filterRuleId);
+  if (ruleCreatedAt !== undefined && capturedAt < ruleCreatedAt) return false;
+  return eligibility.activeSince === undefined || capturedAt >= eligibility.activeSince;
+}
+
 async function capturesForProfile(
   database: LocalStore,
   profileId: string,
   rules: readonly ClassifiableRule[],
   rulesKey: string,
   modelConfigured: boolean,
+  eligibility: ModelEligibility,
 ): Promise<ProfileCaptures> {
   const needsBody = rulesNeedBody(rules);
   const baseRows = await database.getAllAsync<CaptureRow>(
@@ -223,12 +244,14 @@ async function capturesForProfile(
              AND fp.source_item_id = si.id
              AND fp.rules_key = ?
         )
-      ORDER BY si.created_at ASC, si.id ASC`,
+      ORDER BY si.created_at DESC, si.id DESC`,
     [profileId, rulesKey, rulesKey],
   );
 
   const pendingRefs = rules.some((rule) => rule.plan.semantic !== undefined)
     ? await listPendingFilingCaptures(database, profileId, rulesKey, MODEL_ASK_BATCH, {
+        activeSince: eligibility.activeSince,
+        allowExisting: eligibility.allowExisting,
         modelConfigured,
       })
     : [];
@@ -241,13 +264,15 @@ async function capturesForProfile(
             WHERE si.tenant_id = ?
               AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
               AND si.id IN (${pendingRefs.map(() => "?").join(",")})
-            ORDER BY si.created_at ASC, si.id ASC`,
+            ORDER BY si.created_at DESC, si.id DESC`,
           [profileId, ...pendingRefs.map((entry) => entry.sourceItemId)],
         );
+  // Newest first so model slots and the visible first pass check new arrivals before older waiting
+  // captures, while deterministic writes settle every row in the pass regardless of order.
   const rows = [...baseRows, ...pendingRows].sort((left, right) =>
     left.created_at === right.created_at
-      ? left.id.localeCompare(right.id)
-      : left.created_at.localeCompare(right.created_at),
+      ? right.id.localeCompare(left.id)
+      : right.created_at.localeCompare(left.created_at),
   );
   if (rows.length === 0) {
     return {
@@ -292,6 +317,7 @@ async function capturesForProfile(
           };
     const content = envelope.content.get(row.archive_id);
     return {
+      capturedAt: row.captured_at,
       category: existing,
       content,
       factValues: factsBySource.get(row.id) ?? {},
@@ -400,12 +426,18 @@ async function fileProfile(
   );
   const hasSemanticRules = rules.some((rule) => rule.plan.semantic !== undefined);
   const config = hasSemanticRules ? await readDeviceSemanticConfig(profileId) : undefined;
+  const eligibility: ModelEligibility = {
+    activeSince: config?.activeSince,
+    allowExisting: config?.allowExisting === true,
+    ruleCreatedAt: new Map(revisions.map((revision) => [revision.id, revision.createdAt])),
+  };
   const profile = await capturesForProfile(
     database,
     profileId,
     rules,
     rulesKey,
     config !== undefined,
+    eligibility,
   );
   if (profile.captures.length === 0) return { changed: 0, failed: 0 };
 
@@ -423,11 +455,14 @@ async function fileProfile(
   let withdrawals = first.withdrawals;
   let pending = first.pending;
 
-  if (pending.length > 0 && config !== undefined) {
+  const eligiblePending = pending.filter((entry) =>
+    modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility),
+  );
+  if (eligiblePending.length > 0 && config !== undefined) {
     semanticModel = config.model;
     try {
       const resolved = await resolveAwaitingModel(
-        orderPendingForModel(pending, remembered.attemptTimes),
+        orderPendingForModel(eligiblePending, remembered.attemptTimes),
         rules,
         {
           config,
