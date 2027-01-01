@@ -1,0 +1,140 @@
+import { AppError } from "@relay/observability";
+
+import { logMobileError } from "../observability";
+
+import type { LocalStore } from "./database";
+
+/** One capture whose filing is still waiting on a model answer for one rule revision. */
+export type PendingFiling = {
+  filterRuleId: string;
+  sourceItemId: string;
+};
+
+function progressStorageFailure(cause: unknown, operation: string): AppError {
+  const normalized = new AppError("Local filing progress store failed", {
+    category: "database",
+    cause,
+    code: "LOCAL_FILING_PROGRESS_FAILED",
+    integration: "expo-sqlite",
+    operation,
+    retryable: true,
+  });
+  logMobileError("database.local_filing_progress_failed", normalized, {
+    code: normalized.code,
+    integration: "expo-sqlite",
+    operation,
+  });
+  return normalized;
+}
+
+/**
+ * The captures a pass should load to resolve model clauses, at most `limit` of them.
+ *
+ * With a model configured this is the never-asked queue first and previously failed attempts after
+ * it, so a few unreachable decisions cannot starve later captures. Without a model only captures
+ * whose answer was already stored but not yet applied are returned: they need no model call, and
+ * opening the rest would decrypt captures that cannot progress.
+ */
+export async function listPendingFilingCaptures(
+  database: LocalStore,
+  tenantId: string,
+  rulesKey: string,
+  limit: number,
+  options: { modelConfigured: boolean },
+): Promise<PendingFiling[]> {
+  try {
+    const rows = await database.getAllAsync<{
+      filter_rule_id: string;
+      source_item_id: string;
+    }>(
+      `SELECT fp.source_item_id AS source_item_id,
+              fp.filter_rule_id AS filter_rule_id
+         FROM filing_pending fp
+         JOIN source_items si
+           ON si.tenant_id = fp.tenant_id
+          AND si.id = fp.source_item_id
+         LEFT JOIN semantic_decisions sd
+           ON sd.tenant_id = fp.tenant_id
+          AND sd.source_item_id = fp.source_item_id
+          AND sd.filter_rule_id = fp.filter_rule_id
+        WHERE fp.tenant_id = ?
+          AND fp.rules_key = ?
+          AND (? = 1 OR sd.decision IN ('match', 'no-match'))
+        ORDER BY
+          CASE
+            WHEN sd.decision IN ('match', 'no-match') THEN 0
+            WHEN sd.decision IS NULL THEN 1
+            ELSE 2
+          END ASC,
+          CASE WHEN sd.decision = 'undecided' THEN sd.updated_at ELSE '' END ASC,
+          si.created_at ASC,
+          si.id ASC
+        LIMIT ?`,
+      [tenantId, rulesKey, options.modelConfigured ? 1 : 0, limit],
+    );
+    return rows.map((row) => ({
+      filterRuleId: row.filter_rule_id,
+      sourceItemId: row.source_item_id,
+    }));
+  } catch (error: unknown) {
+    throw progressStorageFailure(error, "listPendingFilingCaptures");
+  }
+}
+
+/**
+ * Records what one pass settled and what still waits on a model, in one transaction.
+ *
+ * A settled capture gets its filing mark and loses any pending row; a waiting capture keeps one
+ * pending row naming the rule that blocks it. Rows for older rule fingerprints are dropped so a
+ * rule change cannot leave captures skipped under the new rule set.
+ */
+export async function recordFilingProgress(
+  database: LocalStore,
+  tenantId: string,
+  settledSourceItemIds: readonly string[],
+  pending: readonly PendingFiling[],
+  rulesKey: string,
+  now: () => string = () => new Date().toISOString(),
+): Promise<void> {
+  if (settledSourceItemIds.length === 0 && pending.length === 0) return;
+  try {
+    const recordedAt = now();
+    await database.withExclusiveTransactionAsync(async (transaction) => {
+      for (const sourceItemId of settledSourceItemIds) {
+        await transaction.runAsync(
+          `INSERT INTO filing_marks
+             (tenant_id, source_item_id, rules_key, marked_at, profile_id)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id, source_item_id) DO UPDATE SET
+             rules_key = excluded.rules_key,
+             marked_at = excluded.marked_at,
+             profile_id = excluded.profile_id`,
+          [tenantId, sourceItemId, rulesKey, recordedAt, tenantId],
+        );
+        await transaction.runAsync(
+          "DELETE FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          [tenantId, sourceItemId],
+        );
+      }
+      for (const entry of pending) {
+        await transaction.runAsync(
+          `INSERT INTO filing_pending
+             (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id, source_item_id) DO UPDATE SET
+             filter_rule_id = excluded.filter_rule_id,
+             rules_key = excluded.rules_key,
+             pending_at = excluded.pending_at,
+             profile_id = excluded.profile_id`,
+          [tenantId, entry.sourceItemId, entry.filterRuleId, rulesKey, recordedAt, tenantId],
+        );
+      }
+      await transaction.runAsync(
+        "DELETE FROM filing_pending WHERE tenant_id = ? AND rules_key <> ?",
+        [tenantId, rulesKey],
+      );
+    });
+  } catch (error: unknown) {
+    throw progressStorageFailure(error, "recordFilingProgress");
+  }
+}

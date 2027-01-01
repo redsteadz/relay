@@ -24,7 +24,7 @@ const {
   updateLocalCategory,
 } = await import("./categories");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("./node-sqlite");
-const { LOCAL_STORE_MIGRATIONS } = await import("./schema");
+const { LOCAL_STORE_MIGRATIONS, LOCAL_STORE_SCHEMA_VERSION } = await import("./schema");
 
 const sqlite = await loadNodeSqlite();
 
@@ -346,7 +346,7 @@ describe.skipIf(sqlite === undefined)("local category storage", () => {
         [TENANT, TENANT],
       );
 
-      await expect(migrateLocalStore(store)).resolves.toBe(7);
+      await expect(migrateLocalStore(store)).resolves.toBe(LOCAL_STORE_SCHEMA_VERSION);
 
       const migrated = await store.getFirstAsync<{
         archived_at: string | null;

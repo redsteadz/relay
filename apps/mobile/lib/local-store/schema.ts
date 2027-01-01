@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 7;
+export const LOCAL_STORE_SCHEMA_VERSION = 8;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -464,6 +464,28 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
       PRIMARY KEY (tenant_id, source_item_id)
     )`,
   ],
+  [
+    /*
+     * Captures waiting on a model.
+     *
+     * A capture blocked by a semantic clause is not settled, so it cannot carry a filing mark, but
+     * decrypting it again on every pass is wasted work when the model is absent or busy. This table
+     * records the capture and the rule it is waiting on for one rules fingerprint, so the pass
+     * selects only the handful of captures it will actually ask about and opens nothing at all when
+     * no model is configured. A rule change produces a new key and every capture is evaluated once
+     * against the new rules.
+     */
+    `CREATE TABLE filing_pending (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      filter_rule_id TEXT NOT NULL,
+      rules_key TEXT NOT NULL,
+      pending_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id)
+    )`,
+    `CREATE INDEX filing_pending_rules ON filing_pending (tenant_id, rules_key)`,
+  ],
 ];
 
 /**
@@ -492,4 +514,5 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "local_imports",
   "semantic_decisions",
   "filing_marks",
+  "filing_pending",
 ];

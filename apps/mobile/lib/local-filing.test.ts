@@ -631,4 +631,172 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       close();
     }
   });
+
+  it("leaves captures waiting on a model closed once no endpoint is configured", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      for (let index = 1; index <= 3; index += 1) {
+        await insertCapture(
+          store,
+          {},
+          captureId(index),
+          new Date(Date.parse(NOW) + index).toISOString(),
+        );
+      }
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => NOW,
+      );
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      const requestedIds = (): string[] =>
+        shared.getArchiveEnvelopes.mock.calls.flatMap((call: unknown[]) =>
+          ((call[0] as { id: string }[]) ?? []).map((entry) => entry.id),
+        );
+
+      await runLocalFilingPass();
+      expect(requestedIds().sort()).toEqual([captureId(1), captureId(2), captureId(3)].sort());
+      const pending = await store.getFirstAsync<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(pending?.count).toBe(3);
+
+      shared.getArchiveEnvelopes.mockClear();
+      await runLocalFilingPass();
+      await runLocalFilingPass();
+      expect(requestedIds()).toEqual([]);
+      expect(shared.resolveAwaitingModel).not.toHaveBeenCalled();
+      const marks = await store.getFirstAsync<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM filing_marks WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(marks?.count).toBe(0);
+    } finally {
+      close();
+    }
+  });
+
+  it("opens only the captures about to be asked about on later model passes", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      for (let index = 1; index <= 10; index += 1) {
+        await insertCapture(
+          store,
+          {},
+          captureId(index),
+          new Date(Date.parse(NOW) + index).toISOString(),
+        );
+      }
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => NOW,
+      );
+      shared.readConfig.mockResolvedValue({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      let requested = 0;
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) => {
+        requested += rows.length;
+        return Promise.resolve(rows.map((row) => envelopeItem(row.id)));
+      });
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          const batch = pending.slice(0, 8);
+          return Promise.resolve({
+            decisions: new Map(
+              batch.map((entry) => [
+                entry.capture.sourceItemId,
+                new Map([[entry.filterRuleId, "no-match" as const]]),
+              ]),
+            ),
+            evaluated: batch.length,
+          });
+        },
+      );
+      const perPass: number[] = [];
+
+      await runLocalFilingPass();
+      perPass.push(requested);
+      requested = 0;
+      await runLocalFilingPass();
+      perPass.push(requested);
+      requested = 0;
+      await runLocalFilingPass();
+      perPass.push(requested);
+
+      expect(perPass).toEqual([10, 2, 0]);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps an unreadable capture unmarked until its envelope can be read", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const work = await createLocalCategory(store, TENANT, { slug: "parcels", name: "Parcels" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Parcels", intent: "body contains parcel", categoryId: work.id },
+        () => NOW,
+      );
+      shared.getArchiveEnvelopes.mockImplementationOnce(
+        (rows: { id: string; profileId: string }[]) =>
+          Promise.resolve(
+            rows.map((row) => ({
+              capturedAt: Date.parse(NOW),
+              id: row.id,
+              profileId: row.profileId,
+              sourceKind: "notification",
+              status: "unreadable",
+            })),
+          ),
+      );
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id, "your parcel is ready"))),
+      );
+
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+      expect(await classificationRows(store)).toHaveLength(0);
+      const firstMarks = await store.getFirstAsync<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM filing_marks WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(firstMarks?.count).toBe(0);
+
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const rows = await classificationRows(store);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: work.id,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+      const retryMarks = await store.getFirstAsync<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM filing_marks WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(retryMarks?.count).toBe(1);
+
+      shared.getArchiveEnvelopes.mockClear();
+      await runLocalFilingPass();
+      expect(shared.getArchiveEnvelopes).not.toHaveBeenCalled();
+    } finally {
+      close();
+    }
+  });
 });
