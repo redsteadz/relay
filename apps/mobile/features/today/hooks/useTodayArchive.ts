@@ -1,3 +1,4 @@
+import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 
@@ -22,9 +23,14 @@ export type TodayArchiveHook = TodayArchiveState & {
 /**
  * Reads today's messages and every message still marked Needs you from the on-phone archive.
  *
- * The first load shows the loading state; a foreground return or an archive change refreshes in
- * place so the loaded day stays visible. A background refresh that fails keeps the last good
- * numbers instead of replacing them with an error; only a failed first load offers a retry.
+ * The screen only reads while it is on screen: focus starts a read, returning to the foreground or
+ * an archive change refreshes while focused, and leaving the tab stops listening and cancels the
+ * walk between pages. Today stays mounted behind Inbox, so without focus gating it would reread on
+ * every capture while nobody is looking at it.
+ *
+ * The first load shows the loading state; a focused refresh keeps the loaded day visible while it
+ * runs. A background refresh that fails keeps the last good numbers instead of replacing them with
+ * an error; only a failed first load offers a retry.
  */
 export function useTodayArchive(): TodayArchiveHook {
   const [state, setState] = useState<TodayArchiveState>({
@@ -36,25 +42,46 @@ export function useTodayArchive(): TodayArchiveHook {
   stateRef.current = state;
   const [stillCounting, setStillCounting] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
+  const focusedRef = useRef(false);
   const reload = useCallback(() => {
     setReloadToken((token) => token + 1);
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      focusedRef.current = true;
+      reload();
+      const subscription = AppState.addEventListener("change", (next) => {
+        if (next === "active" && focusedRef.current) reload();
+      });
+      const unsubscribe = subscribeArchiveChanges(() => {
+        if (focusedRef.current) reload();
+      });
+      return () => {
+        focusedRef.current = false;
+        subscription.remove();
+        unsubscribe();
+        setStillCounting(false);
+      };
+    }, [reload]),
+  );
+
   useEffect(() => {
+    if (reloadToken === 0) return;
     let active = true;
     const hasData = stateRef.current.data !== undefined;
     if (!hasData) setState({ data: undefined, error: false, loading: true });
     setStillCounting(false);
     const timer = setTimeout(() => {
-      if (active) setStillCounting(true);
+      if (active && focusedRef.current) setStillCounting(true);
     }, TODAY_STILL_COUNTING_MS);
-    void readTodayArchive(new Date(), { isCancelled: () => !active })
+    void readTodayArchive(new Date(), { isCancelled: () => !active || !focusedRef.current })
       .then((data) => {
-        if (!active) return;
+        if (!active || !focusedRef.current) return;
         setState({ data, error: false, loading: false });
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || !focusedRef.current) return;
         setState((previous) =>
           previous.data === undefined
             ? { data: undefined, error: true, loading: false }
@@ -70,17 +97,6 @@ export function useTodayArchive(): TodayArchiveHook {
       clearTimeout(timer);
     };
   }, [reloadToken]);
-
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", (next) => {
-      if (next === "active") reload();
-    });
-    const unsubscribe = subscribeArchiveChanges(reload);
-    return () => {
-      subscription.remove();
-      unsubscribe();
-    };
-  }, [reload]);
 
   return { ...state, stillCounting, reload };
 }

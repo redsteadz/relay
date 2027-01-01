@@ -1,15 +1,26 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { listArchiveInbox, type ArchiveInboxItem } from "@/features/inbox/api/archiveInbox";
+import {
+  listArchiveInbox,
+  listArchiveInboxMessageMetadata,
+  listArchiveTotals,
+  type ArchiveInboxItem,
+  type ArchiveInboxMessageMetadata,
+} from "@/features/inbox/api/archiveInbox";
 import type { ArchiveCursor } from "@/modules/relay-device-ingress";
 
 import { readAllArchivePages, readTodayArchive, TODAY_ARCHIVE_PAGE_SIZE } from "./todayArchive";
+import { todayCounts } from "../models/todayPresentation";
 
 vi.mock("@/features/inbox/api/archiveInbox", () => ({
   listArchiveInbox: vi.fn(),
+  listArchiveInboxMessageMetadata: vi.fn(),
+  listArchiveTotals: vi.fn(),
 }));
 
 const mockedListArchiveInbox = vi.mocked(listArchiveInbox);
+const mockedListArchiveInboxMessageMetadata = vi.mocked(listArchiveInboxMessageMetadata);
+const mockedListArchiveTotals = vi.mocked(listArchiveTotals);
 
 const STORAGE = {
   freeBytes: 1_000_000_000,
@@ -43,6 +54,22 @@ function row(id: string, overrides: Partial<ArchiveInboxItem> = {}): ArchiveInbo
   };
 }
 
+function message(
+  id: string,
+  overrides: Partial<ArchiveInboxMessageMetadata> = {},
+): ArchiveInboxMessageMetadata {
+  return {
+    id,
+    profileId: "p",
+    sourceKind: "notification",
+    capturedAt: new Date(2026, 11, 29, 10, 0).getTime(),
+    status: "complete",
+    quiet: false,
+    needsYou: false,
+    ...overrides,
+  };
+}
+
 function page(
   items: ArchiveInboxItem[],
   overrides: {
@@ -63,6 +90,10 @@ const cursor2 = { beforeCapturedAt: 9, beforeProfileId: "p", beforeId: "b" };
 
 beforeEach(() => {
   mockedListArchiveInbox.mockReset();
+  mockedListArchiveInboxMessageMetadata.mockReset();
+  mockedListArchiveTotals.mockReset();
+  mockedListArchiveInboxMessageMetadata.mockResolvedValue([]);
+  mockedListArchiveTotals.mockResolvedValue({ categories: [], unfiledCount: 0, apps: [] });
 });
 
 describe("readAllArchivePages", () => {
@@ -132,36 +163,38 @@ describe("readAllArchivePages", () => {
 });
 
 describe("readTodayArchive", () => {
-  it("reads every page of today and every page of Needs you in parallel", async () => {
+  it("reads today's metadata, every Needs you page and today's source totals", async () => {
+    mockedListArchiveInboxMessageMetadata.mockResolvedValue([message("today-1")]);
     mockedListArchiveInbox.mockImplementation((query = {}) => {
-      if (query.list === "needs-you") {
-        if (query.cursor === null) {
-          return Promise.resolve(page([row("waiting-1")], { hasMore: true, nextCursor: cursor2 }));
-        }
-        return Promise.resolve(page([row("waiting-2")]));
-      }
       if (query.cursor === null) {
-        return Promise.resolve(page([row("today-1")], { hasMore: true, nextCursor: cursor1 }));
+        return Promise.resolve(page([row("waiting-1")], { hasMore: true, nextCursor: cursor2 }));
       }
-      return Promise.resolve(page([row("today-2")]));
+      return Promise.resolve(page([row("waiting-2")]));
+    });
+    mockedListArchiveTotals.mockResolvedValue({
+      categories: [],
+      unfiledCount: 1,
+      apps: [{ applicationId: "com.example.app", sourceKind: "notification", count: 1 }],
     });
 
     const now = new Date(2026, 11, 29, 9, 0, 0);
-    const data = await readTodayArchive(now);
+    const isCancelled = () => false;
+    const data = await readTodayArchive(now, { isCancelled });
+    const bounds = {
+      fromCapturedAt: new Date(2026, 11, 29).getTime(),
+      toCapturedAt: new Date(2026, 11, 30).getTime(),
+    };
 
-    expect(data.today.map((entry) => entry.id)).toEqual(["today-1", "today-2"]);
+    expect(data.today.map((entry) => entry.id)).toEqual(["today-1"]);
     expect(data.needsYou.map((entry) => entry.id)).toEqual(["waiting-1", "waiting-2"]);
-    expect(mockedListArchiveInbox).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cursor: null,
-        limit: TODAY_ARCHIVE_PAGE_SIZE,
-        list: "all",
-        filter: {
-          fromCapturedAt: new Date(2026, 11, 29).getTime(),
-          toCapturedAt: new Date(2026, 11, 30).getTime(),
-        },
-      }),
-    );
+    expect(data.sources).toEqual([
+      { applicationId: "com.example.app", sourceKind: "notification", count: 1 },
+    ]);
+    expect(mockedListArchiveInboxMessageMetadata).toHaveBeenCalledWith({
+      ...bounds,
+      isCancelled,
+    });
+    expect(mockedListArchiveTotals).toHaveBeenCalledWith(bounds);
     expect(mockedListArchiveInbox).toHaveBeenCalledWith(
       expect.objectContaining({
         cursor: null,
@@ -169,5 +202,32 @@ describe("readTodayArchive", () => {
         list: "needs-you",
       }),
     );
+  });
+
+  it("counts a repeated message and an oversized message individually", async () => {
+    const repeated = Array.from({ length: 13 }, (_, index) =>
+      message(`repeat-${String(index)}`, { repeatKey: "repeat-key", quiet: false }),
+    );
+    mockedListArchiveInboxMessageMetadata.mockResolvedValue([
+      ...repeated,
+      message("oversized", { status: "too-large" }),
+    ]);
+    mockedListArchiveInbox.mockResolvedValue(
+      page([
+        row("waiting-group", {
+          needsYou: true,
+          reason: "has-date",
+          repeatCount: 13,
+          repeatNeedsYouCount: 13,
+        }),
+      ]),
+    );
+
+    const data = await readTodayArchive(new Date(2026, 11, 29, 9, 0, 0));
+    expect(todayCounts(data.today, data.needsYou)).toEqual({
+      captured: 14,
+      needsYou: 13,
+      filed: 13,
+    });
   });
 });

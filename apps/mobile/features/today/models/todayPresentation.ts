@@ -1,4 +1,8 @@
-import type { ArchiveInboxItem } from "@/features/inbox/api/archiveInbox";
+import type {
+  ArchiveAppTotal,
+  ArchiveInboxItem,
+  ArchiveInboxMessageMetadata,
+} from "@/features/inbox/api/archiveInbox";
 import {
   archiveAppIdentity,
   needsYouReason,
@@ -49,17 +53,7 @@ export function todayDateLabel(now: Date): string {
   return `${weekday} ${String(now.getDate())} ${month}`;
 }
 
-/**
- * Rows Relay can account for today.
- *
- * An oversized row is saved intact but cannot be read or processed on the phone, so it stays
- * listed in Inbox without inflating today's captured count or its source totals.
- */
-export function isTodayCountable(item: ArchiveInboxItem): boolean {
-  return item.status !== "too-large";
-}
-
-function isFiled(item: ArchiveInboxItem): boolean {
+function isFiled(item: ArchiveInboxMessageMetadata): boolean {
   return item.status === "complete" && !item.needsYou && !item.quiet;
 }
 
@@ -69,16 +63,24 @@ export type TodayCounts = {
   filed: number;
 };
 
-/** The three tiles: what arrived today, what still needs a person, and what Relay filed today. */
+/**
+ * The three tiles: what arrived today, what still needs a person, and what Relay filed today.
+ *
+ * Captured and filed count each message from metadata, including an oversized one because it was
+ * captured even though it cannot be read. Needs you counts every waiting copy, not one per group.
+ */
 export function todayCounts(
-  todayItems: readonly ArchiveInboxItem[],
+  todayItems: readonly ArchiveInboxMessageMetadata[],
   needsYouItems: readonly ArchiveInboxItem[],
 ): TodayCounts {
-  const countable = todayItems.filter(isTodayCountable);
+  let needsYou = 0;
+  for (const item of needsYouItems) {
+    if (item.needsYou) needsYou += Math.max(1, item.repeatCount ?? 1);
+  }
   return {
-    captured: countable.length,
-    needsYou: needsYouItems.filter((item) => item.needsYou).length,
-    filed: countable.filter(isFiled).length,
+    captured: todayItems.length,
+    needsYou,
+    filed: todayItems.filter(isFiled).length,
   };
 }
 
@@ -146,14 +148,13 @@ export function presentTodayNeedsCard(
   };
 }
 
-/** Five bars across the reader's day, each the count of countable messages in that day part. */
+/** Five bars across the reader's day, each the count of every message captured in that day part. */
 export function todayArrivalBars(
-  todayItems: readonly ArchiveInboxItem[],
+  todayItems: readonly ArchiveInboxMessageMetadata[],
   count: number = TODAY_BAR_COUNT,
 ): number[] {
   const bars = Array.from({ length: Math.max(1, count) }, () => 0);
   for (const item of todayItems) {
-    if (!isTodayCountable(item)) continue;
     const hour = new Date(item.capturedAt).getHours();
     const index =
       hour < 5 ? 0 : hour < 10 ? 1 : hour < 15 ? 2 : hour < 19 ? 3 : Math.max(4, bars.length - 1);
@@ -171,34 +172,70 @@ export type TodaySource = {
   identity: BentoAppIdentity;
 };
 
+/** The key one source card uses: texts always share one card, apps group by package. */
+export function todaySourceKey(
+  sourceKind: string,
+  applicationId: string | undefined | null,
+): string {
+  return sourceKind === "sms" ? "sms" : (applicationId ?? `unknown:${sourceKind}`);
+}
+
+/** Sources with a message captured today that still needs a person. */
+export function todaySourcesNeedingYou(
+  needsYouItems: readonly ArchiveInboxItem[],
+  bounds: { fromCapturedAt: number; toCapturedAt: number },
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const item of needsYouItems) {
+    if (!item.needsYou) continue;
+    if (item.capturedAt < bounds.fromCapturedAt || item.capturedAt >= bounds.toCapturedAt) continue;
+    keys.add(todaySourceKey(item.sourceKind, item.applicationId));
+  }
+  return keys;
+}
+
 /**
- * Today's top sources, counted from the messages that arrived today.
+ * Today's top sources, counted from every message that arrived today (one message at a time).
  *
- * Texts group under one Texts card whatever the sender; every other source groups by its app key.
+ * Texts group under one Texts card whatever the sender; every other source groups by its package.
  * The card carries a bell when any of that source's messages today needs a person.
  */
 export function todaySources(
-  todayItems: readonly ArchiveInboxItem[],
+  appTotals: readonly ArchiveAppTotal[],
+  needsYouKeys: ReadonlySet<string>,
   labels: ReadonlyMap<string, string>,
   smsPackage: string | undefined,
   limit: number = TODAY_TOP_SOURCES,
 ): TodaySource[] {
   const byKey = new Map<string, TodaySource>();
-  for (const item of todayItems) {
-    if (!isTodayCountable(item)) continue;
-    const identity = archiveAppIdentity(item, labels, smsPackage);
-    const existing = byKey.get(identity.key);
+  for (const app of appTotals) {
+    if (app.count <= 0) continue;
+    const key = todaySourceKey(app.sourceKind, app.applicationId);
+    const isSms = app.sourceKind === "sms";
+    const applicationId = app.applicationId ?? undefined;
+    const identity = archiveAppIdentity(
+      {
+        sourceKind: app.sourceKind,
+        applicationId,
+        appLabel: isSms || applicationId === undefined ? "" : (labels.get(applicationId) ?? ""),
+        sender: undefined,
+        category: null,
+      },
+      labels,
+      smsPackage,
+    );
+    const existing = byKey.get(key);
     if (existing === undefined) {
-      byKey.set(identity.key, {
-        key: identity.key,
-        name: identity.isSms ? "Texts" : identity.name,
-        count: 1,
-        needsYou: item.needsYou,
-        identity,
+      byKey.set(key, {
+        key,
+        name: isSms ? "Texts" : identity.name,
+        count: app.count,
+        needsYou: needsYouKeys.has(key),
+        identity: { ...identity, key },
       });
     } else {
-      existing.count += 1;
-      if (item.needsYou) existing.needsYou = true;
+      existing.count += app.count;
+      if (needsYouKeys.has(key)) existing.needsYou = true;
     }
   }
   return [...byKey.values()]

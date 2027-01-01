@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import type { ArchiveInboxItem } from "@/features/inbox/api/archiveInbox";
+import type {
+  ArchiveAppTotal,
+  ArchiveInboxItem,
+  ArchiveInboxMessageMetadata,
+} from "@/features/inbox/api/archiveInbox";
 
 import {
-  isTodayCountable,
   pickTodayNeedsYou,
   presentTodayNeedsCard,
   todayArrivalBars,
@@ -11,7 +14,9 @@ import {
   todayCardAppName,
   todayCounts,
   todayDateLabel,
+  todaySourceKey,
   todaySources,
+  todaySourcesNeedingYou,
 } from "./todayPresentation";
 
 const NOW = new Date(2026, 11, 29, 9, 0, 0); // Tuesday 29 Dec 2026, local time
@@ -46,10 +51,28 @@ function item(overrides: Partial<ArchiveInboxItem> = {}): ArchiveInboxItem {
   return { ...base, ...overrides };
 }
 
+function message(
+  overrides: Partial<ArchiveInboxMessageMetadata> = {},
+): ArchiveInboxMessageMetadata {
+  return {
+    id: "m1",
+    profileId: "profile-a",
+    sourceKind: "notification",
+    capturedAt: at(11, 5),
+    status: "complete",
+    quiet: false,
+    needsYou: false,
+    ...overrides,
+  };
+}
+
 const NO_LABELS = new Map<string, string>();
-const SMS_LABELS = new Map([
+const LABELS = new Map([
   ["com.google.android.apps.messaging", "Messages"],
-  ["com.amazon.mShop.android.shopping", "Amazon"],
+  ["com.amazon.mShop.android.shopping", "Amazon Shopping"],
+  ["com.monzo.android", "Monzo"],
+  ["com.ubercab.eats", "Uber Eats"],
+  ["com.lufthansa.android", "Lufthansa"],
 ]);
 
 describe("Today calendar helpers", () => {
@@ -68,26 +91,35 @@ describe("Today calendar helpers", () => {
 });
 
 describe("Today counts", () => {
-  it("counts captured and filed today while excluding oversized rows", () => {
+  it("counts each repeated message and an oversized message as captured", () => {
+    const repeated = Array.from({ length: 13 }, (_, index) =>
+      message({ id: `repeat-${String(index)}`, repeatKey: "repeat-key" }),
+    );
     const today = [
-      item({ id: "complete-a", status: "complete" }),
-      item({ id: "complete-b", status: "complete", category: null }),
-      item({ id: "quiet", quiet: true, category: null }),
-      item({ id: "needs", needsYou: true, reason: "unsure" }),
-      item({ id: "too-large", status: "too-large", category: null }),
+      ...repeated,
+      message({ id: "oversized", status: "too-large" }),
+      message({ id: "needs", needsYou: true }),
+      message({ id: "quiet", quiet: true }),
     ];
     const needsYou = [
-      item({ id: "needs", needsYou: true, reason: "unsure" }),
-      item({ id: "older", needsYou: true, reason: "has-date" }),
-      item({ id: "filed-not-waiting" }),
+      item({
+        id: "waiting-group",
+        needsYou: true,
+        reason: "has-date",
+        repeatCount: 13,
+        repeatNeedsYouCount: 13,
+      }),
     ];
     expect(todayCounts(today, needsYou)).toEqual({
-      captured: 4,
-      needsYou: 2,
-      filed: 2,
+      captured: 16,
+      needsYou: 13,
+      filed: 13,
     });
-    expect(isTodayCountable(item({ status: "too-large" }))).toBe(false);
-    expect(isTodayCountable(item({ status: "unreadable" }))).toBe(true);
+  });
+
+  it("counts an oversized message as captured even when it is the only message", () => {
+    const today = [message({ id: "oversized", status: "too-large" })];
+    expect(todayCounts(today, [])).toEqual({ captured: 1, needsYou: 0, filed: 0 });
   });
 
   it("shows zeroes for an empty day", () => {
@@ -119,13 +151,11 @@ describe("Today Needs you card", () => {
       scheduledAt: new Date(2026, 11, 29, 20, 0).toISOString(),
       category: { id: "cat-personal", name: "Personal", slug: "personal" },
     });
-    expect(todayCardAppName(text, SMS_LABELS, "com.google.android.apps.messaging")).toBe(
-      "Messages",
-    );
+    expect(todayCardAppName(text, LABELS, "com.google.android.apps.messaging")).toBe("Messages");
     expect(todayCardAppName(text, NO_LABELS, undefined)).toBe("Messages");
 
     const card = presentTodayNeedsCard(text, {
-      labels: SMS_LABELS,
+      labels: LABELS,
       now: NOW,
       smsPackage: "com.google.android.apps.messaging",
     });
@@ -148,9 +178,9 @@ describe("Today Needs you card", () => {
       reason: "unsure",
       preview: "Your parcel arrives soon.",
     });
-    expect(todayCardAppName(notification, SMS_LABELS, undefined)).toBe("Amazon");
+    expect(todayCardAppName(notification, LABELS, undefined)).toBe("Amazon Shopping");
     const card = presentTodayNeedsCard(notification, {
-      labels: SMS_LABELS,
+      labels: LABELS,
       now: NOW,
       smsPackage: undefined,
     });
@@ -159,58 +189,66 @@ describe("Today Needs you card", () => {
 });
 
 describe("Today arrival bars and sources", () => {
-  it("puts each countable message in one of five day-part bars", () => {
+  it("puts every captured message, including repeats and oversized rows, in the bars", () => {
+    const repeated = Array.from({ length: 13 }, (_, index) =>
+      message({ id: `repeat-${String(index)}`, capturedAt: at(12) }),
+    );
     const today = [
-      item({ id: "night", capturedAt: at(1) }),
-      item({ id: "morning", capturedAt: at(7) }),
-      item({ id: "noon", capturedAt: at(12) }),
-      item({ id: "evening", capturedAt: at(17) }),
-      item({ id: "late", capturedAt: at(21) }),
-      item({ id: "late-2", capturedAt: at(22) }),
-      item({ id: "oversized", status: "too-large", capturedAt: at(13) }),
+      message({ id: "night", capturedAt: at(1) }),
+      message({ id: "morning", capturedAt: at(7) }),
+      ...repeated,
+      message({ id: "oversized", status: "too-large", capturedAt: at(13) }),
+      message({ id: "evening", capturedAt: at(17) }),
+      message({ id: "late", capturedAt: at(21) }),
     ];
-    expect(todayArrivalBars(today)).toEqual([1, 1, 1, 1, 2]);
+    expect(todayArrivalBars(today)).toEqual([1, 1, 14, 1, 1]);
     expect(todayArrivalBars([])).toEqual([0, 0, 0, 0, 0]);
   });
 
-  it("groups today's sources, marks waiting ones, sorts and limits to four", () => {
-    const sms = {
-      sourceKind: "sms",
-      applicationId: undefined,
-      appLabel: "Messages",
-      sender: "Sam",
-      category: { id: "cat-personal", name: "Personal", slug: "personal" },
-    } as const;
-    const today = [
+  it("groups today's source totals, marks waiting ones, sorts and limits to four", () => {
+    const apps: ArchiveAppTotal[] = [
+      { applicationId: "com.monzo.android", sourceKind: "notification", count: 1 },
+      { applicationId: "com.amazon.mShop.android.shopping", sourceKind: "notification", count: 13 },
+      { applicationId: null, sourceKind: "sms", count: 2 },
+      { applicationId: "com.ubercab.eats", sourceKind: "notification", count: 1 },
+      { applicationId: "com.lufthansa.android", sourceKind: "notification", count: 0 },
+    ];
+    const needsYou = [
       item({
-        id: "amazon-1",
-        applicationId: "com.amazon.mShop.android.shopping",
-        appLabel: "Amazon",
+        id: "sms-waiting",
+        sourceKind: "sms",
+        applicationId: undefined,
+        capturedAt: at(9),
+        needsYou: true,
+        reason: "has-date",
       }),
       item({
-        id: "amazon-2",
-        applicationId: "com.amazon.mShop.android.shopping",
-        appLabel: "Amazon",
+        id: "monzo-waiting",
+        applicationId: "com.monzo.android",
+        capturedAt: at(10),
+        needsYou: true,
+        reason: "has-date",
       }),
-      item({ id: "sms-1", ...sms, needsYou: true, reason: "has-date" }),
-      item({ id: "sms-2", ...sms }),
-      item({ id: "monzo-1", applicationId: "com.monzo.android", appLabel: "Monzo" }),
-      item({ id: "uber-1", applicationId: "com.ubercab.eats", appLabel: "Uber Eats" }),
-      item({ id: "lufthansa-1", applicationId: "com.lufthansa.android", appLabel: "Lufthansa" }),
       item({
-        id: "oversized",
-        status: "too-large",
-        applicationId: "com.amazon.mShop.android.shopping",
-        appLabel: "Amazon",
+        id: "lufthansa-waiting",
+        applicationId: "com.lufthansa.android",
+        capturedAt: new Date(2026, 11, 28, 10).getTime(),
+        needsYou: true,
+        reason: "unsure",
       }),
     ];
-    const sources = todaySources(today, SMS_LABELS, "com.google.android.apps.messaging");
+    const keys = todaySourcesNeedingYou(needsYou, todayBounds(NOW));
+    expect([...keys].sort()).toEqual(["com.monzo.android", "sms"]);
+    expect(todaySourceKey("sms", undefined)).toBe("sms");
+    expect(todaySourceKey("notification", "com.monzo.android")).toBe("com.monzo.android");
+
+    const sources = todaySources(apps, keys, LABELS, "com.google.android.apps.messaging");
     expect(sources).toHaveLength(4);
     expect(sources.map((source) => [source.name, source.count, source.needsYou])).toEqual([
-      ["Amazon", 2, false],
+      ["Amazon Shopping", 13, false],
       ["Texts", 2, true],
-      ["Lufthansa", 1, false],
-      ["Monzo", 1, false],
+      ["Monzo", 1, true],
+      ["Uber Eats", 1, false],
     ]);
   });
 });

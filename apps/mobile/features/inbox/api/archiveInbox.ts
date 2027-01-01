@@ -2,6 +2,7 @@ import { AppError } from "@relay/observability";
 
 import { notifyArchiveChanged } from "@/lib/archive-change-signal";
 import {
+  demoArchiveInboxMessageMetadata,
   demoArchiveInboxPage,
   demoArchiveItem,
   demoArchiveTotals,
@@ -138,6 +139,11 @@ export type ArchiveInboxPage = {
   nextCursor: ArchiveCursor | null;
   hasMore: boolean;
   storage: DeviceStorageStatus;
+};
+
+/** One visible archive message with its derived waiting state, counted without grouping or decryption. */
+export type ArchiveInboxMessageMetadata = ArchiveInboxMetadataItem & {
+  needsYou: boolean;
 };
 
 /** Exact count of visible archive messages in one local category. */
@@ -1395,6 +1401,77 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
       operation: "listArchiveInbox",
     });
     throw normalized;
+  }
+}
+
+/**
+ * Every visible archive message in a capture window, one row per message and without decrypting.
+ *
+ * Reads native archive metadata in pages, then joins the local derived records only to know which
+ * rows are hidden and which still need the reader. Repeats stay separate messages here, unlike the
+ * grouped inbox list, so callers counting a day or a source count every copy. A page walk stops at
+ * a stalled cursor. A failed page throws so callers can retry instead of showing a partial count.
+ */
+export async function listArchiveInboxMessageMetadata(
+  options: {
+    fromCapturedAt?: number;
+    toCapturedAt?: number;
+    sourceKind?: string;
+    isCancelled?: () => boolean;
+  } = {},
+): Promise<ArchiveInboxMessageMetadata[]> {
+  if (demoModeEnabled()) return demoArchiveInboxMessageMetadata(options);
+  if (!localStoreSupported()) return [];
+  try {
+    const database = await openLocalStore();
+    await ensureDerivedOnlyArchivePlaceholders(database);
+    const rows: ArchiveInboxMessageMetadata[] = [];
+    let cursor: ArchiveCursor | null = null;
+    for (let pageCount = 0; pageCount < 10_000; pageCount += 1) {
+      if (options.isCancelled?.() === true) break;
+      const page = await RelayDeviceIngress.getArchiveInboxMetadataPage(
+        cursor,
+        ARCHIVE_SCAN_BATCH,
+        {
+          ...(options.fromCapturedAt === undefined
+            ? {}
+            : { fromCapturedAt: options.fromCapturedAt }),
+          ...(options.toCapturedAt === undefined ? {} : { toCapturedAt: options.toCapturedAt }),
+          ...(options.sourceKind === undefined ? {} : { sourceKind: options.sourceKind }),
+        },
+      );
+      if (options.isCancelled?.() === true) break;
+      if (page.items.length === 0) break;
+      const metadata = await readMetadata(database, page.items);
+      for (const item of page.items) {
+        const meta = metadata.get(compositeKey(item.profileId, item.id));
+        if (meta?.hidden === true) continue;
+        rows.push({
+          ...item,
+          needsYou: meta !== undefined && derivedReason(meta) !== null,
+        });
+      }
+      if (!page.hasMore || page.nextCursor === null) break;
+      const next = page.nextCursor;
+      if (
+        cursor !== null &&
+        cursor.beforeCapturedAt === next.beforeCapturedAt &&
+        cursor.beforeProfileId === next.beforeProfileId &&
+        cursor.beforeId === next.beforeId
+      ) {
+        break;
+      }
+      cursor = next;
+    }
+    return rows;
+  } catch (error: unknown) {
+    throw archiveReadError(
+      error,
+      "Archive message metadata read failed",
+      "ARCHIVE_MESSAGE_METADATA_READ_FAILED",
+      "listArchiveInboxMessageMetadata",
+      "database.archive_message_metadata_read_failed",
+    );
   }
 }
 

@@ -1,6 +1,10 @@
 import {
   listArchiveInbox,
+  listArchiveInboxMessageMetadata,
+  listArchiveTotals,
+  type ArchiveAppTotal,
   type ArchiveInboxItem,
+  type ArchiveInboxMessageMetadata,
   type ArchiveInboxQuery,
 } from "@/features/inbox/api/archiveInbox";
 import type { ArchiveCursor } from "@/modules/relay-device-ingress";
@@ -30,10 +34,10 @@ type ArchivePageReader = (query: ArchiveInboxQuery) => Promise<{
 /**
  * Reads every page of one archive query.
  *
- * Unlike the inbox pager this does not stop at the first non-empty page: Today counts the whole
- * day and every message still waiting on a person, so an empty page with `hasMore` set must also
- * keep walking. A stalled cursor ends the walk rather than spinning forever. A failed page throws
- * so the screen can retry the whole count instead of showing a partial number as if it were exact.
+ * Unlike the inbox pager this does not stop at the first non-empty page: Today counts every
+ * message still waiting on a person, so an empty page with `hasMore` set must also keep walking. A
+ * stalled cursor ends the walk rather than spinning forever. A failed page throws so the screen
+ * can retry the whole count instead of showing a partial number as if it were exact.
  */
 export async function readAllArchivePages(
   queryFor: (cursor: ArchiveCursor | null) => ArchiveInboxQuery,
@@ -61,27 +65,25 @@ export async function readAllArchivePages(
 }
 
 export type TodayArchiveData = {
-  today: ArchiveInboxItem[];
+  /** Today's messages, one row per message, from archive metadata without decrypting. */
+  today: ArchiveInboxMessageMetadata[];
+  /** Grouped Needs you rows, used for the newest card and the per-copy waiting count. */
   needsYou: ArchiveInboxItem[];
+  /** Today's visible messages counted per app or source, one message at a time. */
+  sources: ArchiveAppTotal[];
 };
 
-/** Everything Today needs: today's messages and every message still waiting on a person. */
+/** Everything Today needs: today's messages, every waiting message and today's source counts. */
 export async function readTodayArchive(
   now: Date = new Date(),
   options: { isCancelled?: () => boolean } = {},
 ): Promise<TodayArchiveData> {
   const bounds = todayBounds(now);
-  const [today, needsYou] = await Promise.all([
-    readAllArchivePages(
-      (cursor) => ({
-        cursor,
-        filter: bounds,
-        limit: TODAY_ARCHIVE_PAGE_SIZE,
-        list: "all",
-      }),
-      listArchiveInbox,
-      options,
-    ),
+  const [today, needsYou, totals] = await Promise.all([
+    listArchiveInboxMessageMetadata({
+      ...bounds,
+      ...(options.isCancelled === undefined ? {} : { isCancelled: options.isCancelled }),
+    }),
     readAllArchivePages(
       (cursor) => ({
         cursor,
@@ -91,6 +93,7 @@ export async function readTodayArchive(
       listArchiveInbox,
       options,
     ),
+    listArchiveTotals(bounds),
   ]);
-  return { today, needsYou };
+  return { today, needsYou, sources: totals.apps };
 }

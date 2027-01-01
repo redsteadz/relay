@@ -21,9 +21,11 @@ import {
   pickTodayNeedsYou,
   presentTodayNeedsCard,
   todayArrivalBars,
+  todayBounds,
   todayCounts,
   todayDateLabel,
   todaySources,
+  todaySourcesNeedingYou,
 } from "@/features/today/models/todayPresentation";
 import { useRelayTheme } from "@/theme";
 
@@ -49,16 +51,22 @@ export default function TodayScreen() {
   const bars = useMemo(() => todayArrivalBars(data?.today ?? []), [data]);
   const applicationIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const item of data?.today ?? []) {
-      if (item.applicationId !== undefined) ids.add(item.applicationId);
+    for (const app of data?.sources ?? []) {
+      if (app.applicationId !== null && app.applicationId !== undefined) {
+        ids.add(app.applicationId);
+      }
     }
     if (needsItem?.applicationId !== undefined) ids.add(needsItem.applicationId);
     return [...ids];
   }, [data, needsItem]);
   const visuals = useArchiveVisuals(applicationIds);
+  const needsYouKeys = useMemo(
+    () => todaySourcesNeedingYou(data?.needsYou ?? [], todayBounds(now)),
+    [data, now],
+  );
   const sources = useMemo(
-    () => todaySources(data?.today ?? [], visuals.labels, visuals.smsPackage),
-    [data, visuals.labels, visuals.smsPackage],
+    () => todaySources(data?.sources ?? [], needsYouKeys, visuals.labels, visuals.smsPackage),
+    [data, needsYouKeys, visuals.labels, visuals.smsPackage],
   );
   const needsCard = useMemo(
     () =>
