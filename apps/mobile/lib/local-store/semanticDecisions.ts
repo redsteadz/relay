@@ -10,9 +10,10 @@ import { withExclusiveTransaction } from "./transaction";
  * What the device model already answered for one capture and one rule revision.
  *
  * A no-match is a decision, not an absence: remembering it keeps the same capture from being sent
- * to the model on every filing pass and lets the queue move on to later captures. A rule revision
- * has its own id, so editing the rule asks the model again. An `undecided` row records a failed
- * attempt only; the capture stays eligible for a retry and is moved behind captures never asked.
+ * to the model on every filing pass and lets the queue move on to later captures. A revision with
+ * the same plan carries settled answers to its new rule id; an edited plan asks the model again.
+ * An `undecided` row records a failed attempt only; the capture stays eligible for a retry and is
+ * moved behind captures never asked.
  */
 export type StoredSemanticDecision = {
   decision: FilterDecision;

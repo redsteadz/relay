@@ -278,28 +278,32 @@ export async function saveLocalFilterRule(
 
     let seriesId: string;
     let version: number;
+    let previous: FilterRuleVersion | undefined;
     if (input.seriesId !== undefined) {
       if (input.expectedVersion === undefined || input.expectedVersion <= 0) {
         throw storeFailure("invalid", operation, {
           apiCode: "invalid_filter_intent",
         });
       }
-      const current = await database.getFirstAsync<{ version: number | null }>(
-        `SELECT MAX(version) AS version
+      const currentRow = await database.getFirstAsync<LocalRuleRow>(
+        `SELECT ${RULE_COLUMNS}
            FROM filter_rules
-          WHERE tenant_id = ? AND series_id = ?`,
+          WHERE tenant_id = ? AND series_id = ?
+          ORDER BY version DESC
+          LIMIT 1`,
         [tenantId, input.seriesId],
       );
-      if (current?.version === null || current?.version === undefined) {
+      if (currentRow === null || currentRow === undefined) {
         throw storeFailure("unavailable", operation);
       }
-      if (current.version !== input.expectedVersion) {
+      if (currentRow.version !== input.expectedVersion) {
         throw storeFailure("conflict", operation, {
           apiCode: "filter_revision_conflict",
         });
       }
+      previous = parseStoredRule(currentRow, tenantId, operation).rule;
       seriesId = input.seriesId;
-      version = current.version + 1;
+      version = currentRow.version + 1;
     } else {
       if (input.expectedVersion !== undefined) {
         throw storeFailure("invalid", operation, {
@@ -314,6 +318,11 @@ export async function saveLocalFilterRule(
     const createdAt = now();
     const supportedPredicates = compilation.supportedPredicates;
     const unsupportedClauses = compilation.unsupportedClauses;
+    // A revision with the same plan asks the model the same question: carry settled answers to
+    // the new rule id so pause, enable and rename do not re-ask or send anything. An edited plan
+    // copies nothing, and an undecided attempt stays an attempt rather than becoming an answer.
+    const copyPreviousDecisions =
+      previous !== undefined && JSON.stringify(previous.plan) === JSON.stringify(compilation.plan);
 
     await withExclusiveTransaction(database, async (transaction) => {
       await transaction.runAsync(
@@ -340,6 +349,19 @@ export async function saveLocalFilterRule(
           input.creationKey ?? null,
         ],
       );
+      if (copyPreviousDecisions && previous !== undefined) {
+        await transaction.runAsync(
+          `INSERT OR IGNORE INTO semantic_decisions (
+             tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id
+           )
+           SELECT tenant_id, source_item_id, ?, decision, model, updated_at, profile_id
+             FROM semantic_decisions
+            WHERE tenant_id = ?
+              AND filter_rule_id = ?
+              AND decision IN ('match', 'no-match')`,
+          [id, tenantId, previous.id],
+        );
+      }
     });
 
     const rule: FilterRuleVersion = {

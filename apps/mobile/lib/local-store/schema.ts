@@ -435,8 +435,9 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
      *
      * `semantic_decisions` keeps each model answer for one capture and one rule revision, so a
      * no-match is not sent to the model again on every pass and the queue advances past the first
-     * eight captures. `undecided` rows record failed attempts only: they never suppress a retry,
-     * they only move that capture behind ones that have never been asked.
+     * eight captures. A revision with an identical plan copies settled answers to its new rule
+     * id; an edited plan starts clean. `undecided` rows record failed attempts only: they never
+     * suppress a retry, they only move that capture behind ones that have never been asked.
      *
      * `filing_marks` records which rule set a capture was last fully evaluated against. A new
      * capture has no mark and is evaluated once; when the rules change, the key changes and every

@@ -127,9 +127,11 @@ issue numbers to be attached.
      archive once more when the rule changes; a semantic clause records method and model after the
      phone's model answers; model no-matches are remembered per capture and rule revision so the
      ninth capture is asked on the next pass, and failed requests move behind captures never asked
-     instead of blocking the queue; captures waiting on a model are not reopened when no endpoint is
-     configured and later model passes open only the captures they ask about; an unreadable envelope
-     leaves the capture unmarked until a later pass can read it.
+     instead of blocking the queue; a revision with an identical plan copies settled answers so
+     pause, enable and rename keep model filings and do not re-ask, while an edited plan copies
+     nothing; captures waiting on a model are not reopened when no endpoint is configured and later
+     model passes open only the captures they ask about; an unreadable envelope leaves the capture
+     unmarked until a later pass can read it.
    - `apps/mobile/lib/local-store/import.test.ts` and `apps/mobile/lib/account-import.test.ts`: the
      one-time signed-in copy keeps existing local categories and maps server ids by id, slug or
      normalized name; rules and current classifications point at the mapped ids; retries are

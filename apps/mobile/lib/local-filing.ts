@@ -427,10 +427,28 @@ async function fileProfile(
   );
   const hasSemanticRules = rules.some((rule) => rule.plan.semantic !== undefined);
   const config = hasSemanticRules ? await readDeviceSemanticConfig(profileId) : undefined;
+  const firstRevisionAt = new Map<string, { createdAt: string; version: number }>();
+  for (const revision of revisions) {
+    const first = firstRevisionAt.get(revision.seriesId);
+    if (first === undefined || revision.version < first.version) {
+      firstRevisionAt.set(revision.seriesId, {
+        createdAt: revision.createdAt,
+        version: revision.version,
+      });
+    }
+  }
   const eligibility: ModelEligibility = {
     activeSince: config?.activeSince,
     allowExisting: config?.allowExisting === true,
-    ruleCreatedAt: new Map(revisions.map((revision) => [revision.id, revision.createdAt])),
+    // Pause, enable and rename each append a revision with a new id and created_at. Eligibility
+    // stays the series' first revision so an older waiting capture is not treated as too old when
+    // the rule becomes a new revision.
+    ruleCreatedAt: new Map(
+      revisions.map((revision) => [
+        revision.id,
+        firstRevisionAt.get(revision.seriesId)?.createdAt ?? revision.createdAt,
+      ]),
+    ),
   };
   const profile = await capturesForProfile(
     database,

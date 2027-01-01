@@ -92,7 +92,17 @@ export async function listPendingFilingCaptures(
           AND (
             ? = 1
             OR (
-              si.captured_at >= fr.created_at
+              si.captured_at >= COALESCE(
+                (
+                  SELECT first_fr.created_at
+                    FROM filter_rules first_fr
+                   WHERE first_fr.tenant_id = fr.tenant_id
+                     AND first_fr.series_id = fr.series_id
+                   ORDER BY first_fr.version ASC
+                   LIMIT 1
+                ),
+                fr.created_at
+              )
               AND (? IS NULL OR si.captured_at >= ?)
             )
           )

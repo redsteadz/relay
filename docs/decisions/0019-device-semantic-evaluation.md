@@ -200,6 +200,16 @@ The request deadline covers the whole reply, not only the response headers, and 
 applies to the model test call. An endpoint that starts replying in time but never finishes is
 reported as timed out.
 
+### A rule revision is still the same series
+
+Pause, enable and rename each append a revision with a new rule id and `created_at`, but they do
+not change the question the model is asked. Eligibility therefore uses the `created_at` of the
+series' first revision, in the filing pass and in the pending-capture query, so an older message
+waiting on the model is not discarded when the rule changes. When a new revision has an identical
+plan, its save copies the previous revision's settled match and no-match answers to the new rule
+id in the same transaction, so pause, enable and rename re-ask nothing and send nothing. A
+failed `undecided` attempt is not copied, and an edited plan copies nothing and asks again.
+
 ## Consequences
 
 - A semantic rule files captures on the device, so `awaiting-model` stops being a terminal state for

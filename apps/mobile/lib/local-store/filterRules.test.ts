@@ -178,6 +178,88 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
     }
   });
 
+  it("copies only settled model decisions to a revision with the same plan", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const first = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?" },
+        () => NOW,
+      );
+      for (const [sourceItemId, decision] of [
+        ["source-1", "match"],
+        ["source-2", "no-match"],
+        ["source-3", "undecided"],
+      ] as const) {
+        await store.runAsync(
+          `INSERT INTO semantic_decisions
+             (tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [TENANT, sourceItemId, first.rule.id, decision, "synthetic-model", NOW, TENANT],
+        );
+      }
+
+      const renamed = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Receipts renamed",
+          intent: "Does this message contain a receipt?",
+          expectedVersion: 1,
+          seriesId: first.rule.seriesId,
+        },
+        () => "2027-01-01T11:00:00.000Z",
+      );
+      const copied = await store.getAllAsync<{
+        decision: string;
+        model: string | null;
+        source_item_id: string;
+        updated_at: string;
+      }>(
+        `SELECT source_item_id, decision, model, updated_at
+           FROM semantic_decisions
+          WHERE tenant_id = ? AND filter_rule_id = ?
+          ORDER BY source_item_id ASC`,
+        [TENANT, renamed.rule.id],
+      );
+      expect(copied).toEqual([
+        {
+          decision: "match",
+          model: "synthetic-model",
+          source_item_id: "source-1",
+          updated_at: NOW,
+        },
+        {
+          decision: "no-match",
+          model: "synthetic-model",
+          source_item_id: "source-2",
+          updated_at: NOW,
+        },
+      ]);
+
+      const edited = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Receipts renamed",
+          intent: "Does this message mention an invoice?",
+          expectedVersion: 2,
+          seriesId: first.rule.seriesId,
+        },
+        () => "2027-01-01T11:01:00.000Z",
+      );
+      expect(
+        await store.getFirstAsync<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM semantic_decisions WHERE tenant_id = ? AND filter_rule_id = ?",
+          [TENANT, edited.rule.id],
+        ),
+      ).toEqual({ count: 0 });
+    } finally {
+      close();
+    }
+  });
+
   it("refuses to file a new rule into an archived category", async () => {
     const { close, store } = localStoreDouble();
     try {

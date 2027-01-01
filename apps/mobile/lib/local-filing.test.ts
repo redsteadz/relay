@@ -1327,7 +1327,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
     }
   });
 
-  it("remembers model no-matches per capture and rule revision so later captures are asked", async () => {
+  it("remembers model no-matches per capture and asks again when the plan is edited", async () => {
     const { close, store } = localStoreDouble();
     shared.store = store;
     try {
@@ -1395,13 +1395,19 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         TENANT,
         {
           name: "Receipts",
-          intent: "Does this message contain a receipt?",
+          intent: "Does this message mention an invoice?",
           categoryId: work.id,
           expectedVersion: 1,
           seriesId: saved.rule.seriesId,
         },
         () => "2027-01-02T00:00:00.000Z",
       );
+      expect(
+        await store.getFirstAsync<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM semantic_decisions WHERE tenant_id = ? AND filter_rule_id = ?",
+          [TENANT, revised.rule.id],
+        ),
+      ).toEqual({ count: 0 });
       await runLocalFilingPass();
       expect(asked.at(-1)).toEqual(
         Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
@@ -1414,6 +1420,319 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
     } finally {
       close();
     }
+  });
+
+  describe("model rule revisions", () => {
+    const MODEL_CONFIG = {
+      activeSince: "2026-12-31T00:00:00.000Z",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "synthetic-model",
+      protocol: "openai" as const,
+    };
+
+    function answerModel(
+      asked: string[][],
+      decision: () => "match" | "no-match" | "undecided",
+    ): void {
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          asked.push(pending.map((entry) => entry.capture.sourceItemId));
+          const answer = decision();
+          return Promise.resolve({
+            decisions: new Map(
+              pending.map((entry) => [
+                entry.capture.sourceItemId,
+                new Map([[entry.filterRuleId, answer]]),
+              ]),
+            ),
+            evaluated: pending.length,
+          });
+        },
+      );
+    }
+
+    async function currentRows(store: LocalStore) {
+      return (await classificationRows(store)).filter((row) => row.superseded_at === null);
+    }
+
+    async function savedDecisions(store: LocalStore, ruleId: string) {
+      return store.getAllAsync<{ decision: string; filter_rule_id: string }>(
+        `SELECT decision, filter_rule_id
+           FROM semantic_decisions
+          WHERE tenant_id = ? AND filter_rule_id = ?
+          ORDER BY source_item_id ASC`,
+        [TENANT, ruleId],
+      );
+    }
+
+    async function setupModelRule(store: LocalStore, asked: string[][]) {
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      const first = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => "2027-01-01T09:00:00.000Z",
+      );
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      shared.readConfig.mockResolvedValue(MODEL_CONFIG);
+      answerModel(asked, () => "match");
+      return { first, work };
+    }
+
+    it("keeps a model match across pause and enable without asking again", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const asked: string[][] = [];
+        const { first, work } = await setupModelRule(store, asked);
+
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: work.id,
+          filter_rule_id: first.rule.id,
+        });
+        expect(asked).toEqual([[CAPTURE]]);
+
+        await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: false,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect(await currentRows(store)).toEqual([]);
+
+        const enabled = await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 2,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:01:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: work.id,
+          filter_rule_id: enabled.rule.id,
+        });
+        expect(asked).toEqual([[CAPTURE]]);
+        expect((await savedDecisions(store, enabled.rule.id)).map((row) => row.decision)).toEqual([
+          "match",
+        ]);
+      } finally {
+        close();
+      }
+    });
+
+    it("files a model match back after pause and enable with no model reachable", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const asked: string[][] = [];
+        const { first, work } = await setupModelRule(store, asked);
+
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: false,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect(await currentRows(store)).toEqual([]);
+
+        shared.readConfig.mockResolvedValue(undefined);
+        await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 2,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:01:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({ category_id: work.id });
+        expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(1);
+        expect(asked).toEqual([[CAPTURE]]);
+      } finally {
+        close();
+      }
+    });
+
+    it("asks a waiting message after a rename even when the new revision is newer than it", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const asked: string[][] = [];
+        const { first, work } = await setupModelRule(store, asked);
+        let answer: "match" | "undecided" = "undecided";
+        shared.resolveAwaitingModel.mockImplementation(
+          (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+            asked.push(pending.map((entry) => entry.capture.sourceItemId));
+            return Promise.resolve({
+              decisions: new Map(
+                pending.map((entry) => [
+                  entry.capture.sourceItemId,
+                  new Map([[entry.filterRuleId, answer]]),
+                ]),
+              ),
+              evaluated: pending.length,
+            });
+          },
+        );
+
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 0, failed: 0 });
+        expect(await currentRows(store)).toEqual([]);
+        expect(asked).toEqual([[CAPTURE]]);
+
+        const renamed = await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts renamed",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        expect(await savedDecisions(store, renamed.rule.id)).toEqual([]);
+
+        answer = "match";
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect(asked).toEqual([[CAPTURE], [CAPTURE]]);
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: work.id,
+          filter_rule_id: renamed.rule.id,
+        });
+      } finally {
+        close();
+      }
+    });
+
+    it("keeps a renamed rule's pending message eligible on a later pass", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const asked: string[][] = [];
+        const { first, work } = await setupModelRule(store, asked);
+        let answer: "match" | "undecided" = "undecided";
+        shared.resolveAwaitingModel.mockImplementation(
+          (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+            asked.push(pending.map((entry) => entry.capture.sourceItemId));
+            return Promise.resolve({
+              decisions: new Map(
+                pending.map((entry) => [
+                  entry.capture.sourceItemId,
+                  new Map([[entry.filterRuleId, answer]]),
+                ]),
+              ),
+              evaluated: pending.length,
+            });
+          },
+        );
+
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 0, failed: 0 });
+        const renamed = await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts renamed",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 0, failed: 0 });
+        expect(asked).toEqual([[CAPTURE], [CAPTURE]]);
+
+        answer = "match";
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect(asked).toEqual([[CAPTURE], [CAPTURE], [CAPTURE]]);
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: work.id,
+          filter_rule_id: renamed.rule.id,
+        });
+      } finally {
+        close();
+      }
+    });
+
+    it("copies no model decisions to an edited plan revision", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const asked: string[][] = [];
+        const { first, work } = await setupModelRule(store, asked);
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await savedDecisions(store, first.rule.id)).map((row) => row.decision)).toEqual([
+          "match",
+        ]);
+
+        const edited = await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message mention an invoice?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        expect(await savedDecisions(store, edited.rule.id)).toEqual([]);
+        expect((await savedDecisions(store, first.rule.id)).map((row) => row.decision)).toEqual([
+          "match",
+        ]);
+
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect(asked).toEqual([[CAPTURE], [CAPTURE]]);
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: work.id,
+          filter_rule_id: edited.rule.id,
+        });
+      } finally {
+        close();
+      }
+    });
   });
 
   it("keeps failed model requests from blocking later captures in the queue", async () => {
