@@ -4,6 +4,7 @@ import { AppError } from "@relay/observability";
 import { logMobileError } from "../observability";
 
 import type { LocalStore } from "./database";
+import { withExclusiveTransaction } from "./transaction";
 
 /**
  * What the device model already answered for one capture and one rule revision.
@@ -98,7 +99,7 @@ export async function recordSemanticDecisionAnswers(
   try {
     const updatedAt = (options.now ?? (() => new Date().toISOString()))();
     const model = options.model ?? null;
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const entry of entries) {
         await transaction.runAsync(
           `INSERT INTO semantic_decisions

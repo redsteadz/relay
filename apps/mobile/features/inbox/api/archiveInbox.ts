@@ -15,6 +15,7 @@ import {
   type LocalStore,
   type SqlParameter,
 } from "@/lib/local-store";
+import { withExclusiveTransaction } from "@/lib/local-store/transaction";
 import { logMobileError } from "@/lib/observability";
 import RelayDeviceIngress, {
   type ArchiveCursor,
@@ -674,7 +675,7 @@ async function ensureDerivedOnlyArchivePlaceholders(database: LocalStore): Promi
       }
       if (entries.length === 0) return;
       const recordedAt = new Date().toISOString();
-      await database.withExclusiveTransactionAsync(async (transaction) => {
+      await withExclusiveTransaction(database, async (transaction) => {
         for (let index = 0; index < entries.length; index += PLACEHOLDER_BATCH_SIZE) {
           const batch = entries.slice(index, index + PLACEHOLDER_BATCH_SIZE);
           const values = batch.map(() => "(?, ?, ?)").join(",");
@@ -1400,6 +1401,7 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
     logMobileError("database.archive_inbox_read_failed", normalized, {
       code: normalized.code,
       integration: "relay-device-ingress",
+      metadata: archiveFailureCause(normalized),
       operation: "listArchiveInbox",
     });
     throw normalized;
@@ -1609,9 +1611,58 @@ function archiveReadError(
   logMobileError(event, normalized, {
     code: normalized.code,
     integration: "relay-device-ingress",
+    metadata: archiveFailureCause(normalized),
     operation,
   });
   return normalized;
+}
+
+/**
+ * The SQLite result code named in a driver message, and nothing else from it.
+ *
+ * Upstream messages can carry statement text, paths or identifiers, which application logs must
+ * not contain. SQLite itself reports the failing condition as a `SQLITE_X` token and/or a numeric
+ * result code, and Expo's wrapper reports every SQLite failure under one generic error code, so
+ * those allowlisted parts are what tells one failure from another.
+ */
+function archiveFailureSqliteCode(message: string): string | undefined {
+  const token = /\bSQLITE_[A-Z][A-Z0-9_]{0,47}\b/u.exec(message)?.[0];
+  const number = /\bcode\s+(\d{1,4})\b/iu.exec(message)?.[1];
+  if (token === undefined && number === undefined) return undefined;
+  if (token !== undefined && number !== undefined) return `${token} (code ${number})`;
+  return token ?? `code ${number}`;
+}
+
+/**
+ * The underlying failure behind an archive read wrapper, kept for the error log.
+ *
+ * `serializeError` omits the cause chain outside debug builds, so a wrapper AppError alone says only
+ * that the read failed and not whether SQLite, the native bridge or a parse rejected it. Each link
+ * keeps its name and code, and the message is replaced by the SQLite result code parsed from it
+ * when one is present. Raw upstream messages are never logged.
+ */
+function archiveFailureCause(
+  error: AppError,
+): { cause: readonly Record<string, unknown>[] } | undefined {
+  const chain: Record<string, unknown>[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error.cause;
+  while (current !== undefined && current !== null && chain.length < 4 && !seen.has(current)) {
+    seen.add(current);
+    const record = typeof current === "object" ? (current as Record<string, unknown>) : undefined;
+    const rawName = typeof record?.name === "string" ? record.name : typeof current;
+    const name = rawName.slice(0, 64);
+    const code = typeof record?.code === "string" ? record.code.slice(0, 128) : undefined;
+    const sqlite =
+      typeof record?.message === "string" ? archiveFailureSqliteCode(record.message) : undefined;
+    chain.push({
+      name,
+      ...(code === undefined ? {} : { code }),
+      ...(sqlite === undefined ? {} : { message: sqlite }),
+    });
+    current = record?.cause;
+  }
+  return chain.length === 0 ? undefined : { cause: chain };
 }
 
 /**
@@ -1667,7 +1718,7 @@ async function setArchiveInboxItemHidden(
         [profileId, id, new Date().toISOString()],
       );
     } else {
-      await database.withExclusiveTransactionAsync(async (transaction) => {
+      await withExclusiveTransaction(database, async (transaction) => {
         await transaction.runAsync(
           "DELETE FROM hidden_archive_items WHERE tenant_id = ? AND archive_id = ?",
           [profileId, id],

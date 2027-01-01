@@ -82,6 +82,24 @@ describe("classificationItemFor", () => {
     });
   });
 
+  it("uses the derived sender fact when the source column has no sender", () => {
+    const item = classificationItemFor(
+      capture({
+        factValues: { sender: "Probe Sender" },
+        source: {
+          applicationId: "com.example.app",
+          kind: "notification",
+          occurredAt: "2026-09-05T09:00:00.000Z",
+          sender: undefined,
+          subject: "Rule test package",
+          threadId: undefined,
+        },
+      }),
+    );
+
+    expect(item.sender).toBe("Probe Sender");
+  });
+
   it("ignores derived facts no filter field reads", () => {
     const item = classificationItemFor(capture({ factValues: { reference: "INV-4", date: "x" } }));
 

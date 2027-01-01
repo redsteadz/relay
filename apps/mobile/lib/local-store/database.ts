@@ -22,6 +22,7 @@ import { demoModeEnabled } from "../demo/mode";
 import { ensureBuiltInCategories } from "./categories";
 import { LOCAL_STORE_DATABASE_NAME, LOCAL_STORE_MIGRATIONS, LOCAL_STORE_TABLES } from "./schema";
 import { openSqliteDatabase } from "./driver";
+import { LOCAL_STORE_BUSY_TIMEOUT_MS, withExclusiveTransaction } from "./transaction";
 import type { PruneBounds } from "./retention";
 
 /**
@@ -87,7 +88,7 @@ export async function migrateLocalStore(database: LocalStore): Promise<number> {
   for (let index = version; index < LOCAL_STORE_MIGRATIONS.length; index += 1) {
     const statements = LOCAL_STORE_MIGRATIONS[index] ?? [];
     const next = index + 1;
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const statement of statements) await transaction.execAsync(statement);
       // PRAGMA does not accept a bound parameter, and `next` is a loop index over a module constant.
       await transaction.execAsync(`PRAGMA user_version = ${next}`);
@@ -116,8 +117,11 @@ export function openLocalStore(): Promise<LocalStore> {
     const database = await openSqliteDatabase(LOCAL_STORE_DATABASE_NAME);
     // Write-ahead logging so a capture arriving while the inbox reads does not block on it, and
     // foreign-key enforcement left off deliberately: retention deletes a capture's children
-    // explicitly so the order is visible here rather than implied by the schema.
+    // explicitly so the order is visible here rather than implied by the schema. The busy timeout
+    // is hardening for the main connection; each exclusive transaction sets its own in
+    // `withExclusiveTransaction`.
     await database.execAsync("PRAGMA journal_mode = WAL");
+    await database.execAsync(`PRAGMA busy_timeout = ${LOCAL_STORE_BUSY_TIMEOUT_MS}`);
     await migrateLocalStore(database);
     return database;
   })().catch((error: unknown) => {
@@ -157,7 +161,7 @@ export function pruneLocalStore(
  */
 export async function clearLocalStoreTenant(database: LocalStore, tenantId: string): Promise<void> {
   try {
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const table of LOCAL_STORE_TABLES) {
         await transaction.runAsync(`DELETE FROM ${table} WHERE tenant_id = ?`, [tenantId]);
       }
@@ -208,7 +212,7 @@ export async function clearAllLocalStoreTenants(database: LocalStore): Promise<s
         }
       }
     }
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const table of LOCAL_STORE_TABLES) {
         await transaction.runAsync(`DELETE FROM ${table}`, []);
       }

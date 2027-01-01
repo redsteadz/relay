@@ -48,5 +48,6 @@ describe("openLocalStoreForLaunch", () => {
 
     expect(openSqliteDatabase).toHaveBeenCalledOnce();
     expect(database.execAsync).toHaveBeenCalledWith("PRAGMA journal_mode = WAL");
+    expect(database.execAsync).toHaveBeenCalledWith("PRAGMA busy_timeout = 5000");
   });
 });

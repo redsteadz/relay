@@ -97,6 +97,18 @@ internal class CaptureQueueStore(context: Context) :
     writableDatabase
   }
 
+  /**
+   * Raises the connection's busy timeout above Android's 2.5 s default.
+   *
+   * Android sets a 2.5 s busy timeout in `SQLiteConnection.nativeOpen`, so this is hardening
+   * against a slightly longer short write transaction from another helper connection, not a fix
+   * for an archive read failure whose cause is still unknown.
+   */
+  override fun onConfigure(db: SQLiteDatabase) {
+    super.onConfigure(db)
+    db.rawQuery("PRAGMA busy_timeout = 5000", emptyArray()).use { it.moveToFirst() }
+  }
+
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL("""
       CREATE TABLE capture_queue (

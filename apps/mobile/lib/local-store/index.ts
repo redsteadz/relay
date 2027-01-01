@@ -25,6 +25,7 @@ export {
   type DeviceDisclosureRecord,
   type StoredDeviceDisclosure,
 } from "./disclosures";
+export { LOCAL_STORE_BUSY_TIMEOUT_MS, withExclusiveTransaction } from "./transaction";
 export {
   clearAllLocalStore,
   clearAllLocalStoreTenants,

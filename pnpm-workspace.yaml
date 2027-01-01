@@ -14,5 +14,6 @@ minimumReleaseAgeExclude:
   - "@cloudflare/workers-types@5.20260823.1"
 
 patchedDependencies:
+  expo-modules-core@57.0.13: patches/expo-modules-core@57.0.13.patch
   expo-router: patches/expo-router.patch
   react-native-screens@4.26.0: patches/react-native-screens@4.26.0.patch
