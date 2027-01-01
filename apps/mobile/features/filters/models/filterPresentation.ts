@@ -350,6 +350,46 @@ export function filterDraftFor(revision: FilterRuleVersion | undefined): FilterD
   };
 }
 
+export type RuleCategoryChoice = {
+  archived: boolean;
+  id: string;
+  label: string;
+  name: string;
+};
+
+/**
+ * The categories the rule editor offers as a filing target.
+ *
+ * Active categories are always offered. A rule that already files into an archived category also
+ * shows that category, marked archived, so the stored target still looks selected when the rule is
+ * opened to pause or rename it. Archived categories are never offered to a new rule.
+ */
+export function ruleCategoryChoices(
+  active: readonly { id: string; name: string }[],
+  archived: readonly { id: string; name: string }[],
+  currentCategoryId: string | undefined,
+): RuleCategoryChoice[] {
+  const choices: RuleCategoryChoice[] = active.map((category) => ({
+    archived: false,
+    id: category.id,
+    label: category.name,
+    name: category.name,
+  }));
+  const archivedTarget =
+    currentCategoryId === undefined
+      ? undefined
+      : archived.find((category) => category.id === currentCategoryId);
+  if (archivedTarget !== undefined) {
+    choices.push({
+      archived: true,
+      id: archivedTarget.id,
+      label: `${archivedTarget.name} (archived)`,
+      name: archivedTarget.name,
+    });
+  }
+  return choices;
+}
+
 /**
  * The save body.
  *

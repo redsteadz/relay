@@ -211,12 +211,33 @@ export async function saveLocalFilterRule(
     }
 
     if (input.categoryId !== null && input.categoryId !== undefined) {
-      const category = await database.getFirstAsync<{ id: string }>(
-        "SELECT id FROM categories WHERE tenant_id = ? AND id = ? AND archived_at IS NULL",
-        [tenantId, input.categoryId],
-      );
+      const category = await database.getFirstAsync<{
+        archived_at: string | null;
+        id: string;
+      }>("SELECT id, archived_at FROM categories WHERE tenant_id = ? AND id = ?", [
+        tenantId,
+        input.categoryId,
+      ]);
       if (category === null) {
         throw storeFailure("unavailable", operation);
+      }
+      if (category.archived_at !== null) {
+        // An archived category still belongs to the rule already filing into it, so that rule can
+        // be paused, resumed or renamed. It cannot be chosen for a new rule or as a changed target.
+        const current =
+          input.seriesId === undefined
+            ? null
+            : await database.getFirstAsync<{ category_id: string | null }>(
+                `SELECT category_id
+                   FROM filter_rules
+                  WHERE tenant_id = ? AND series_id = ?
+                  ORDER BY version DESC
+                  LIMIT 1`,
+                [tenantId, input.seriesId],
+              );
+        if (current === null || current === undefined || current.category_id !== input.categoryId) {
+          throw storeFailure("unavailable", operation);
+        }
       }
     }
 

@@ -46,11 +46,15 @@ export default function AutomationsScreen() {
   // that cannot say where a capture lands has to say "file it", which is true but much less useful.
   const categoryNames = useMemo(() => {
     const named = new Map<string, string>();
-    for (const category of [...categories.activeCustom, ...categories.systemCategories]) {
+    for (const category of [
+      ...categories.activeCustom,
+      ...categories.archivedCustom,
+      ...categories.systemCategories,
+    ]) {
       named.set(category.id, category.name);
     }
     return named;
-  }, [categories.activeCustom, categories.systemCategories]);
+  }, [categories.activeCustom, categories.archivedCustom, categories.systemCategories]);
 
   const active = filters.rules.filter((rule) => rule.enabled).length;
 

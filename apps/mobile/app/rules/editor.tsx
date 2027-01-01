@@ -22,6 +22,7 @@ import {
   filterSaveErrorMessage,
   filterSaveRequest,
   previewFilterCompilation,
+  ruleCategoryChoices,
   syntheticPreviewItems,
   type FilterDraft,
 } from "@/features/filters/models/filterPresentation";
@@ -67,9 +68,14 @@ export default function RuleEditorScreen() {
   const descriptors = categories.activeCustom
     .concat(categories.systemCategories)
     .map((category) => ({ name: category.name, slug: category.slug }));
-  const options = categories.activeCustom
-    .concat(categories.systemCategories)
-    .map((category) => ({ id: category.id, name: category.name }));
+  // A rule already filing into an archived category still shows that category as its selected
+  // target, so pausing or renaming it does not look like clearing where it files.
+  const options = ruleCategoryChoices(
+    categories.activeCustom.concat(categories.systemCategories),
+    categories.archivedCustom,
+    existing?.categoryId,
+  );
+  const archivedTarget = options.find((option) => option.archived);
 
   // Compiled on every keystroke because it is a pure, synchronous function over a bounded intent.
   // The plan on screen is therefore always the plan for the text on screen.
@@ -175,14 +181,23 @@ export default function RuleEditorScreen() {
           />
           {options.map((category) => (
             <AppButton
-              accessibilityHint={`Files matching captures into ${category.name}`}
+              accessibilityHint={
+                category.archived
+                  ? `Targets ${category.name}, which is archived`
+                  : `Files matching captures into ${category.name}`
+              }
               key={category.id}
-              label={category.name}
+              label={category.label}
               onPress={() => update({ categoryId: category.id })}
               tone={current.categoryId === category.id ? "primary" : "secondary"}
             />
           ))}
         </View>
+        {archivedTarget === undefined || current.categoryId !== archivedTarget.id ? null : (
+          <AppText tone="muted" variant="caption">
+            {`${archivedTarget.name} is archived. This rule keeps it as its category, but new matches will not be filed there.`}
+          </AppText>
+        )}
         <AppSwitch
           detail="A paused rule keeps its history and stops deciding anything."
           label="Enabled"

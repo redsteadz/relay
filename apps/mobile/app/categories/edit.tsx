@@ -336,7 +336,7 @@ function CategoryEditorForm({
               </AppText>
             )}
             <AppText style={{ color: bento.muted }} variant="caption">
-              Shown in the category list and in Filter.
+              A note for yourself. Only shown when you edit this category.
             </AppText>
           </View>
 

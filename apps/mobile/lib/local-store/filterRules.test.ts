@@ -197,6 +197,133 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
     }
   });
 
+  it("lets a rule keep its archived category when paused, resumed or renamed", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const bills = await createLocalCategory(store, TENANT, { slug: "bills", name: "Bills" });
+      const first = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Bills", intent: "sender contains bills", categoryId: bills.id },
+        () => NOW,
+      );
+      await updateLocalCategory(store, TENANT, bills.id, { archived: true }, () => NOW);
+
+      const paused = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Bills",
+          intent: "sender contains bills",
+          categoryId: bills.id,
+          expectedVersion: 1,
+          seriesId: first.rule.seriesId,
+          enabled: false,
+        },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      expect(paused.rule).toMatchObject({
+        categoryId: bills.id,
+        enabled: false,
+        version: 2,
+      });
+
+      const resumed = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Bills",
+          intent: "sender contains bills",
+          categoryId: bills.id,
+          expectedVersion: 2,
+          seriesId: first.rule.seriesId,
+          enabled: true,
+        },
+        () => "2027-01-03T00:00:00.000Z",
+      );
+      expect(resumed.rule).toMatchObject({
+        categoryId: bills.id,
+        enabled: true,
+        version: 3,
+      });
+
+      const renamed = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Bills and invoices",
+          intent: "sender contains bills",
+          categoryId: bills.id,
+          expectedVersion: 3,
+          seriesId: first.rule.seriesId,
+          enabled: true,
+        },
+        () => "2027-01-04T00:00:00.000Z",
+      );
+      expect(renamed.rule).toMatchObject({
+        categoryId: bills.id,
+        enabled: true,
+        name: "Bills and invoices",
+        version: 4,
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it("refuses to change a rule's target to an archived category", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const work = await createLocalCategory(store, TENANT, { slug: "work", name: "Work" });
+      const bills = await createLocalCategory(store, TENANT, { slug: "bills", name: "Bills" });
+      const first = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Work", intent: "sender contains work", categoryId: work.id },
+        () => NOW,
+      );
+      await updateLocalCategory(store, TENANT, bills.id, { archived: true }, () => NOW);
+
+      await expect(
+        saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Work",
+            intent: "sender contains work",
+            categoryId: bills.id,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => NOW,
+        ),
+      ).rejects.toMatchObject({ reason: "unavailable" });
+
+      const unfiled = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Unfiled", intent: "sender contains notices" },
+        () => NOW,
+      );
+      await expect(
+        saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Unfiled",
+            intent: "sender contains notices",
+            categoryId: bills.id,
+            expectedVersion: 1,
+            seriesId: unfiled.rule.seriesId,
+          },
+          () => NOW,
+        ),
+      ).rejects.toMatchObject({ reason: "unavailable" });
+    } finally {
+      close();
+    }
+  });
+
   it("accepts a semantic rule and refuses invalid or foreign references", async () => {
     const { close, store } = localStoreDouble();
     try {

@@ -24,6 +24,7 @@ import {
   latestFilterRevisions,
   previewFilterCompilation,
   previewFilterOutcomes,
+  ruleCategoryChoices,
   syntheticPreviewItems,
 } from "./filterPresentation";
 
@@ -557,6 +558,22 @@ describe("filter category selection", () => {
       version: 3,
     });
     expect(restored.categoryId).toBe("8f4b1c2d-0000-4000-8000-00000000ab01");
+  });
+
+  it("shows an archived category only when it is the rule's own stored target", () => {
+    const active = [{ id: "cat-work", name: "Work" }];
+    const archived = [{ id: "cat-bills", name: "Bills" }];
+
+    expect(ruleCategoryChoices(active, archived, undefined).map((choice) => choice.label)).toEqual([
+      "Work",
+    ]);
+    expect(ruleCategoryChoices(active, archived, "cat-work").map((choice) => choice.label)).toEqual(
+      ["Work"],
+    );
+    expect(ruleCategoryChoices(active, archived, "cat-bills")).toEqual([
+      { archived: false, id: "cat-work", label: "Work", name: "Work" },
+      { archived: true, id: "cat-bills", label: "Bills (archived)", name: "Bills" },
+    ]);
   });
 });
 
