@@ -16,6 +16,7 @@ import {
   filterDraftError,
   filterDraftFor,
   filterFieldLabel,
+  positiveApplicationIdsInPlan,
   filterPlanSummary,
   filterRevisionHistory,
   filterRuleSentence,
@@ -144,6 +145,55 @@ describe("applicationIdsInPlan", () => {
     ).toEqual([]);
     expect(applicationIdsInPlan(plan(undefined))).toEqual([]);
     expect(applicationIdsInPlan(plan({ never: true }))).toEqual([]);
+  });
+});
+
+describe("positiveApplicationIdsInPlan", () => {
+  function plan(deterministic?: FilterPlan["deterministic"]): FilterPlan {
+    return { compilerVersion: 1, deterministic, intent: "test", schemaVersion: 1 };
+  }
+
+  it("names applications in positive predicates and groups", () => {
+    expect(
+      positiveApplicationIdsInPlan(
+        plan({
+          all: [
+            { field: "source.applicationId", operator: "equals", value: "com.example.bank" },
+            {
+              any: [
+                {
+                  field: "source.applicationId",
+                  operator: "in",
+                  value: ["com.example.shop", "com.example.chat"],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    ).toEqual(["com.example.bank", "com.example.chat", "com.example.shop"]);
+  });
+
+  it("ignores applications the plan only excludes with not", () => {
+    expect(
+      positiveApplicationIdsInPlan(
+        plan({
+          all: [
+            {
+              not: { field: "source.applicationId", operator: "equals", value: "com.example.spam" },
+            },
+            { field: "source.applicationId", operator: "equals", value: "com.example.bank" },
+          ],
+        }),
+      ),
+    ).toEqual(["com.example.bank"]);
+    expect(
+      positiveApplicationIdsInPlan(
+        plan({
+          not: { field: "source.applicationId", operator: "equals", value: "com.example.spam" },
+        }),
+      ),
+    ).toEqual([]);
   });
 });
 

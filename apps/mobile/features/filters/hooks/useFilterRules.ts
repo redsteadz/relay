@@ -16,13 +16,13 @@ import {
   openLocalStore,
   saveLocalFilterRule,
 } from "@/lib/local-store";
-import { runInBackground } from "@/lib/observability";
+import { logMobileError, runInBackground } from "@/lib/observability";
 
 import { listFilterRevisions, saveFilterRule } from "../api/filters";
 import {
-  applicationIdsInPlan,
   filterRevisionHistory,
   latestFilterRevisions,
+  positiveApplicationIdsInPlan,
 } from "../models/filterPresentation";
 
 function queryKey(userId: string | undefined) {
@@ -45,9 +45,49 @@ export async function saveRuleRevision(
 ): Promise<FilterCompileResponse> {
   return withdrawThenSave(client, userId, request.seriesId, async () => {
     const response = await saveFilterRule(accessToken, request);
-    await enableNamedApplications(userId, applicationIdsInPlan(response.rule.plan));
+    await enableApplicationsNamedBySavedRule(userId, request, response);
     return response;
   });
+}
+
+/**
+ * Turns back on apps the saved enabled rule positively names, without letting that decide the save.
+ *
+ * The revision is already stored when this runs, so a capture-settings failure is logged and
+ * swallowed: rejecting here would make the caller retry a save that already happened. A paused rule
+ * changes nothing, and an app the rule only excludes is not turned on.
+ */
+async function enableApplicationsNamedBySavedRule(
+  tenantId: string | undefined,
+  request: FilterCompileRequest,
+  response: FilterCompileResponse,
+): Promise<void> {
+  const savedEnabled = response.rule.enabled ?? request.enabled ?? true;
+  if (!savedEnabled) return;
+  try {
+    await enableNamedApplications(tenantId, positiveApplicationIdsInPlan(response.rule.plan));
+  } catch (error: unknown) {
+    logMobileError("capture.named_applications_enable_failed", error, {
+      code: "NAMED_APPLICATIONS_ENABLE_FAILED",
+      integration: "relay-device-ingress",
+      operation: "configureNotificationCapture",
+    });
+  }
+}
+
+export async function saveLocalRuleRevision(
+  database: Parameters<typeof saveLocalFilterRule>[0],
+  tenantId: string,
+  request: FilterCompileRequest,
+): Promise<FilterCompileResponse> {
+  const response = await saveLocalFilterRule(database, tenantId, request);
+  await enableApplicationsNamedBySavedRule(tenantId, request, response);
+  runInBackground(runLocalFilingPass(), "filters.local_filing_failed", {
+    code: "LOCAL_FILING_PASS_FAILED",
+    integration: "expo-sqlite",
+    operation: "runLocalFilingPass",
+  });
+  return response;
 }
 
 export function useFilterRules(
@@ -81,14 +121,7 @@ export function useFilterRules(
     mutationFn: async (request: FilterCompileRequest) => {
       if (isLocal) {
         const database = await openLocalStore();
-        const response = await saveLocalFilterRule(database, localTenantId, request);
-        await enableNamedApplications(localTenantId, applicationIdsInPlan(response.rule.plan));
-        runInBackground(runLocalFilingPass(), "filters.local_filing_failed", {
-          code: "LOCAL_FILING_PASS_FAILED",
-          integration: "expo-sqlite",
-          operation: "runLocalFilingPass",
-        });
-        return response;
+        return saveLocalRuleRevision(database, localTenantId, request);
       }
       return saveRuleRevision(
         client as SupabaseClient,

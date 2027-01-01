@@ -37,10 +37,12 @@ the archive: live updates such as downloads, music controls and navigation repos
   untouched rather than deleted: rolling back to the previous version still finds the list it wrote,
   and an upgrade write that cannot succeed never throws inside the listener. A stored `paused = true`
   stays paused; a phone that never configured capture had no stored config and is not paused.
-- **Saving a rule that names a turned-off app turns it on.** A rule cannot account for an app the
-  person turned off, so saving a rule whose compiled plan names that app removes it from
-  `disabled_packages`. A global pause is left alone; saving an ordinary rule writes no capture
-  settings.
+- **Saving an enabled rule that positively names a turned-off app turns it on.** A rule cannot
+  account for an app the person turned off, so saving an enabled rule whose compiled plan positively
+  names that app removes it from `disabled_packages`. A paused rule changes nothing, an app named
+  only under `not` is ignored, and a global pause is left alone. A failure to rewrite capture
+  settings is logged without failing the already-stored save; saving an ordinary rule writes no
+  capture settings.
 - **Delete all data keeps capture choices.** Deleting everything clears archived captures, queued
   messages, retained text, the quiet ledger and the active profile, but keeps `disabled_packages`
   and `paused`; capture therefore does not restart for every app after a delete.
@@ -61,9 +63,9 @@ the archive: live updates such as downloads, music controls and navigation repos
 
 Supersedes the capture gate in [ADR-0023](0023-naming-an-application-authorizes-capture.md): capture
 no longer depends on a list of allowed apps, because every app is on unless the person turns it off,
-and authorizing quiet does not edit the list. Saving a rule that names a turned-off app still turns
-that app back on so the rule can see it. The manual per-app list remains the control, now as apps
-turned off in Settings. [ADR-0020](0020-unscoped-quiet-rules.md)'s unscoped quiet rules still
+and authorizing quiet does not edit the list. Saving an enabled rule that positively names a
+turned-off app still turns that app back on so the rule can see it. The manual per-app list remains
+the control, now as apps turned off in Settings. [ADR-0020](0020-unscoped-quiet-rules.md)'s unscoped quiet rules still
 operate over what Relay captures, which is now every app except the ones turned off and the skipped
 live-update kinds.
 

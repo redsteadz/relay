@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as SilenceApi from "@/features/silence/api/silence";
+import type * as Observability from "@/lib/observability";
 import type { SilenceAuthorization } from "@/lib/notification-silence";
 
 vi.mock("react-native", () => ({
@@ -12,13 +13,22 @@ vi.mock("react-native", () => ({
 vi.mock("@/features/device-capture/hooks/useDeviceCaptureCapabilities", () => ({
   useDeviceCaptureMode: () => ({ tenantId: undefined }),
 }));
+const openLocalStore = vi.hoisted(() => vi.fn());
+const saveLocalFilterRule = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/local-store", () => ({
   listLocalFilterRevisions: vi.fn(),
   localStoreSupported: () => false,
-  openLocalStore: vi.fn(),
-  saveLocalFilterRule: vi.fn(),
+  openLocalStore,
+  saveLocalFilterRule,
 }));
-vi.mock("@/lib/local-filing", () => ({ runLocalFilingPass: vi.fn() }));
+const runLocalFilingPass = vi.hoisted(() => vi.fn(() => Promise.resolve({})));
+vi.mock("@/lib/local-filing", () => ({ runLocalFilingPass }));
+
+const logMobileError = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof Observability>()),
+  logMobileError,
+}));
 
 const configureNotificationSilence = vi.hoisted(() =>
   vi.fn<(tenantId: string, snapshot: NotificationSilenceSnapshot) => Promise<void>>(() =>
@@ -50,7 +60,7 @@ vi.mock("@/features/silence/api/silence", async (importOriginal) => ({
 const saveFilterRule = vi.hoisted(() => vi.fn());
 vi.mock("../api/filters", () => ({ listFilterRevisions: vi.fn(), saveFilterRule }));
 
-const { saveRuleRevision } = await import("./useFilterRules");
+const { saveLocalRuleRevision, saveRuleRevision } = await import("./useFilterRules");
 const { publishSilenceSnapshot } = await import("@/features/silence/api/silenceSnapshot");
 
 const TENANT = "70000000-0000-4000-8000-000000000001";
@@ -95,7 +105,8 @@ function published(): NotificationSilenceSnapshot[] {
 beforeEach(() => {
   vi.clearAllMocks();
   listSilenceAuthorizations.mockResolvedValue([clearing]);
-  saveFilterRule.mockResolvedValue({ rule: { plan } });
+  saveFilterRule.mockResolvedValue({ rule: { enabled: true, plan } });
+  saveLocalFilterRule.mockResolvedValue({ rule: { enabled: true, plan } });
   getCapabilities.mockResolvedValue({
     notificationCapturePaused: false,
     notificationDisabledPackages: [],
@@ -176,5 +187,97 @@ describe("saving a rule from Rules", () => {
   it("does not rewrite capture settings when the named app is already on", async () => {
     await saveRuleRevision(client, TENANT, "token", request({}));
     expect(configureNotificationCapture).not.toHaveBeenCalled();
+  });
+
+  it("does not turn a turned-off app back on when the saved rule is paused", async () => {
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: ["com.android.shell"],
+    });
+    saveFilterRule.mockResolvedValue({ rule: { enabled: false, plan } });
+
+    await saveRuleRevision(client, TENANT, "token", request({ enabled: false }));
+
+    expect(configureNotificationCapture).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved rule when turning its named app back on fails", async () => {
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: ["com.android.shell"],
+    });
+    const failure = new Error("capture_settings_write_failed");
+    configureNotificationCapture.mockRejectedValueOnce(failure);
+
+    await expect(saveRuleRevision(client, TENANT, "token", request({}))).resolves.toEqual({
+      rule: { enabled: true, plan },
+    });
+    expect(logMobileError).toHaveBeenCalledWith(
+      "capture.named_applications_enable_failed",
+      failure,
+      {
+        code: "NAMED_APPLICATIONS_ENABLE_FAILED",
+        integration: "relay-device-ingress",
+        operation: "configureNotificationCapture",
+      },
+    );
+  });
+
+  it("does not turn on an app a saved rule only excludes", async () => {
+    const exclusionPlan = {
+      ...plan,
+      deterministic: {
+        not: {
+          field: "source.applicationId" as const,
+          operator: "equals" as const,
+          value: "com.android.shell",
+        },
+      },
+    };
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: ["com.android.shell"],
+    });
+    saveFilterRule.mockResolvedValue({ rule: { enabled: true, plan: exclusionPlan } });
+
+    await saveRuleRevision(client, TENANT, "token", request({}));
+
+    expect(configureNotificationCapture).not.toHaveBeenCalled();
+  });
+
+  it("keeps a saved local rule when capture settings fail and still runs filing", async () => {
+    const response = { rule: { enabled: true, plan } };
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: ["com.android.shell"],
+    });
+    saveLocalFilterRule.mockResolvedValue(response);
+    const failure = new Error("capture_settings_write_failed");
+    configureNotificationCapture.mockRejectedValueOnce(failure);
+
+    await expect(saveLocalRuleRevision({} as never, TENANT, request({}))).resolves.toBe(response);
+    expect(logMobileError).toHaveBeenCalledWith(
+      "capture.named_applications_enable_failed",
+      failure,
+      {
+        code: "NAMED_APPLICATIONS_ENABLE_FAILED",
+        integration: "relay-device-ingress",
+        operation: "configureNotificationCapture",
+      },
+    );
+    expect(runLocalFilingPass).toHaveBeenCalledOnce();
+  });
+
+  it("does not turn a turned-off app back on for a paused local rule", async () => {
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: ["com.android.shell"],
+    });
+    saveLocalFilterRule.mockResolvedValue({ rule: { enabled: false, plan } });
+
+    await saveLocalRuleRevision({} as never, TENANT, request({ enabled: false }));
+
+    expect(configureNotificationCapture).not.toHaveBeenCalled();
+    expect(runLocalFilingPass).toHaveBeenCalledOnce();
   });
 });

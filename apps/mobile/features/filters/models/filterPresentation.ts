@@ -107,8 +107,33 @@ function collectApplicationIds(expression: FilterExpression | undefined, named: 
   for (const child of children) collectApplicationIds(child, named);
 }
 
+function collectPositiveApplicationIds(
+  expression: FilterExpression | undefined,
+  named: Set<string>,
+): void {
+  if (expression === undefined || "never" in expression) return;
+  if (isPredicate(expression)) {
+    if (
+      expression.field === "source.applicationId" &&
+      (expression.operator === "equals" || expression.operator === "in")
+    ) {
+      for (const value of Array.isArray(expression.value) ? expression.value : [expression.value]) {
+        named.add(value);
+      }
+    }
+    return;
+  }
+  // An app mentioned under `not` is excluded by the rule, not named as something it covers.
+  if ("not" in expression) return;
+  const children = "all" in expression ? expression.all : expression.any;
+  for (const child of children) collectPositiveApplicationIds(child, named);
+}
+
 /**
- * The applications a plan's deterministic clause names, for the capture grant in ADR-0023.
+ * The applications a plan's deterministic clause names, including ones it excludes.
+ *
+ * Used where the apps a rule mentions are shown or searched; a rule that excludes an app still
+ * mentions it. For turning turned-off apps back on, use `positiveApplicationIdsInPlan`.
  *
  * Mirrors `namedApplications` in `features/silence/models/silencePresentation.ts`, which walks the
  * device-evaluator's flattened clauses for the same `source.applicationId` test; this walks the
@@ -118,6 +143,18 @@ function collectApplicationIds(expression: FilterExpression | undefined, named: 
 export function applicationIdsInPlan(plan: FilterPlan): string[] {
   const named = new Set<string>();
   collectApplicationIds(plan.deterministic, named);
+  return [...named].sort((left, right) => left.localeCompare(right));
+}
+
+/**
+ * Applications a plan positively names, for turning turned-off apps back on (ADR-0027).
+ *
+ * An app mentioned only under `not` is deliberately absent: a rule that excludes an app must not
+ * turn capture back on for it.
+ */
+export function positiveApplicationIdsInPlan(plan: FilterPlan): string[] {
+  const named = new Set<string>();
+  collectPositiveApplicationIds(plan.deterministic, named);
   return [...named].sort((left, right) => left.localeCompare(right));
 }
 

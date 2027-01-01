@@ -2,9 +2,10 @@
  * Turns an application back on because a rule saved with it names it.
  *
  * Every app is on by default and only apps turned off are stored (ADR-0027). A rule cannot account
- * for an app the person turned off, so saving a rule that names one removes it from the disabled
- * list. A global pause stays paused: this turns the app on, it does not resume capture. When no
- * named app is turned off this makes no native call, so an ordinary save writes nothing.
+ * for an app the person turned off, so saving an enabled rule that positively names one removes it
+ * from the disabled list. A global pause stays paused: this turns the app on, it does not resume
+ * capture. When no named app is turned off this makes no native call, so an ordinary save writes
+ * nothing.
  */
 
 import { nextNotificationDisabledPackages } from "@/lib/notification-capture";

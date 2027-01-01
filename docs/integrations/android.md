@@ -33,8 +33,10 @@ Every app is captured unless the person turned it off. `NotificationCaptureSetti
 so `prepareNotificationCaptureState` persisting the active profile plus Android listener access is
 enough for capture to start. Upgrading ignores the old `allowed_packages` preference and leaves it
 in place for a rollback, so every app turns on, while a deliberate `paused` preference stays paused.
-Saving a rule that names a turned-off app removes it from `disabled_packages` (without resuming a
-global pause), and deleting all data clears saved messages and quiet state while keeping
+Saving an enabled rule that positively names a turned-off app removes it from `disabled_packages`
+(without resuming a global pause; paused rules and negative matches are ignored, and a capture
+settings failure is logged without failing the save), and deleting all data clears saved messages
+and quiet state while keeping
 `disabled_packages`, `paused` and the old allowlist key. Ongoing, foreground-service, media,
 navigation and progress notifications are skipped on both capture routes so live updates do not fill
 the archive; group summaries remain captured. See
@@ -266,8 +268,9 @@ Scope is the capture list intersected with the applications a rule names, or the
 for an unscoped rule ([ADR-0020](../decisions/0020-unscoped-quiet-rules.md)). Every app is on that
 list by default except apps the person turned off, which is the only per-app control
 ([ADR-0027](../decisions/0027-all-apps-on.md); it supersedes ADR-0023's rule-named capture gate, so
-authorizing quiet no longer changes the list, and saving a rule only turns back on a turned-off app
-it names). A notification from a turned-off app, or an ongoing, media, navigation or progress
+authorizing quiet no longer changes the list, and saving an enabled rule only turns back on a
+turned-off app it positively names). A notification from a turned-off app, or an ongoing, media,
+navigation or progress
 notification skipped by capture policy, is never evaluated and never recorded, so the ledger can
 only ever hold applications Relay captures.
 
