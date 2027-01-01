@@ -42,6 +42,7 @@ done
 [[ -n "$apk" && -f "$apk" ]] || emulator_die "--apk NEW.apk is required"
 [[ -n "$out" && ! -e "$out" ]] || emulator_die "--out must be a new directory path (existing evidence is never reused)"
 mkdir -p "$out/model" "$out/rollback"
+out="$(cd "$out" && pwd)"
 SUMMARY="$out/GATE-SUMMARY"
 
 server_pids=()
