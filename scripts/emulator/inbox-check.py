@@ -70,6 +70,11 @@ def local_pkt(year: int, month: int, day: int, hour: int, minute: int, second: i
     return int(datetime(year, month, day, hour, minute, second, tzinfo=KARACHI).timestamp())
 
 
+def _xml_block(xml: str, name: str) -> str:
+    match = re.search(r'<set name="' + re.escape(name) + r'">(.*?)</set>', xml, re.S)
+    return match.group(1) if match else ""
+
+
 def parse_bounds(node: ET.Element) -> tuple[int, int, int, int] | None:
     match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
     if not match:
@@ -6594,6 +6599,1050 @@ VALUES
             self.tap_text("Clear filters", xml)
             time.sleep(0.8)
 
+
+    # ---- all-apps-on (ADR-0027) ---------------------------------------------------------------
+    SECOND_APP_PACKAGE = "com.redsteadz.quietsender"
+
+    def launch_fresh_no_seed(self, name: str, epoch: int, seed_args: list[str] | None = None) -> None:
+        """Fresh install launch. seed_args None leaves capture prefs unseeded (new default-on)."""
+        self.current_group = name
+        self.log(f"=== group {name} ===")
+        self.set_timezone()
+        self.set_clock(epoch)
+        self.wake_screen()
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.adb_quiet("shell", f"pm clear {PACKAGE}")
+        self.shell(f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+        self.device("listener", "grant")
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        if seed_args is not None:
+            self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+            self.device("seed-capture", *seed_args)
+            time.sleep(0.5)
+            self.launch_direct() if self.bundled else self.launch_dev_url()
+            self._finish_launch_to_inbox()
+        time.sleep(2.5)
+
+    def prefs_xml(self) -> str:
+        return self.sanitized_prefs()
+
+    def disabled_packages_from_prefs(self) -> list[str]:
+        prefs = self.prefs_xml()
+        block = re.search(r'<set name="disabled_packages">(.*?)</set>', prefs, re.S)
+        if block is None:
+            return []
+        return re.findall(r"<string>([^<]+)</string>", block.group(1))
+
+    def archive_row_ids(self) -> list[str]:
+        return [row["id"] for row in self.db_rows()]
+
+    def source_app_for_archive(self, archive_ids: list[str]) -> list[str]:
+        if not archive_ids:
+            return []
+        quoted = ",".join("'" + row_id.replace("'", "''") + "'" for row_id in archive_ids)
+        out = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT DISTINCT application_id FROM source_items "
+            f"WHERE archive_id IN ({quoted});\n",
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def wait_for_source_app(self, archive_id: str, package: str, timeout: float = 20) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            apps = self.source_app_for_archive([archive_id])
+            if package in apps:
+                return True
+            time.sleep(0.8)
+        return False
+
+    def post_second_app(self, *, ident: int, title: str, text: str) -> list[dict[str, str]]:
+        """Post from a second app (quietsender) with no spaces in title/text extras."""
+        before = {row["id"] for row in self.db_rows()}
+        created: list[dict[str, str]] = []
+        for attempt in range(3):
+            self.shell(
+                f"am broadcast -a com.redsteadz.quietsender.POST "
+                f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver "
+                f"--ei id {ident} --es title {title} --es text {text}"
+            )
+            deadline = time.time() + 9
+            while time.time() < deadline:
+                time.sleep(1.2)
+                created = self.new_ids(before)
+                if created:
+                    break
+            if created:
+                break
+            self.shell(
+                f"am broadcast -a com.redsteadz.quietsender.CLEAR "
+                f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver"
+            )
+            time.sleep(1.2 + attempt * 0.8)
+        if not created:
+            raise CheckFailure(f"second app notification {ident} was not archived")
+        self.shell(
+            f"am broadcast -a com.redsteadz.quietsender.CLEAR "
+            f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver"
+        )
+        return created
+
+    def expect_not_captured(self, args: list[str], name: str, wait: float = 4.5) -> None:
+        before = {row["id"] for row in self.db_rows()}
+        self.device("notify", *args)
+        time.sleep(wait)
+        self.device("clear-notifications", timeout=30)
+        created = self.new_ids(before)
+        self.require(
+            len(created) == 0,
+            name,
+            f"notification created {len(created)} archive row(s), expected none",
+        )
+
+    def expect_fixture_captured(self, ident: int, title: str, text: str, name: str) -> list[dict[str, str]]:
+        created = self.post(ident=ident, title=title, text=text)
+        self.require(
+            len(created) >= 1 and any(row["kind"] == "notification" for row in created),
+            name,
+            f"fixture notification {ident} archived ({len(created)} row(s))",
+        )
+        return created
+
+    def open_manage_apps(self) -> str:
+        screen = self.open_notification_source()
+        if not self.tap_text("Manage apps", screen):
+            self.snapshot("manage-apps-button-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps button not found on Android notifications")
+        selector = self.wait_until(
+            lambda candidate: candidate if "Search apps" in candidate and "Save apps" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if selector is None:
+            self.snapshot("manage-apps-screen-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps screen did not open")
+        return selector
+
+    def toggle_app_off_ui(self, package: str, label: str) -> None:
+        """Turn an app off (or back on) through Settings > Sources > Android notifications."""
+        self.open_manage_apps()
+        self.select_app_in_manage_apps(package, label)
+        screen = self.wait_until(
+            lambda candidate: candidate if "Android notifications" in candidate and "Manage apps" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if screen is None:
+            self.snapshot("managed-apps-return-miss", include_full_logcat=True)
+            raise CheckFailure("did not return to Android notifications after Save apps")
+        self.snapshot("managed-apps-returned")
+
+    def type_field_clear(self, label: str, value: str, index: int = 0, clear: bool = False) -> None:
+        self.dismiss_keyboard()
+        time.sleep(0.25)
+        xml = self.dump_xml()
+        node = None
+        for candidate in self.nodes(xml):
+            if candidate.attrib.get("content-desc") == label:
+                node = candidate
+                break
+        if node is None:
+            edits = [n for n in self.nodes(xml) if n.attrib.get("class", "").endswith("EditText")]
+            node = edits[index] if index < len(edits) else None
+        if node is None:
+            self.snapshot("type-field-miss", include_full_logcat=True)
+            raise CheckFailure(f"input {label!r} not found")
+        self.tap_node(node)
+        time.sleep(0.35)
+        if clear:
+            self.shell("input keyevent 123")
+            self.shell("for i in $(seq 1 220); do input keyevent 67; done")
+            time.sleep(0.3)
+        self.shell("input text " + value.replace(" ", "%s"))
+        time.sleep(0.45)
+
+    def tap_desc_prefix_ic(self, prefix: str, xml: str | None = None) -> bool:
+        current = xml if xml is not None else self.dump_xml()
+        for node in self.nodes(current):
+            if node.attrib.get("content-desc", "").startswith(prefix):
+                self.tap_node(node)
+                return True
+        return False
+
+    def create_rule_builder(self, app_label: str, sentence: str, category: str) -> str:
+        """Create an enabled rule from the Lagoon WHEN/THEN builder; returns its stored name."""
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        rules_screen = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate and "Rules" in candidate else None,
+            15,
+            overlay=False,
+        )
+        if rules_screen is None:
+            self.snapshot("allapps-rules-miss", include_full_logcat=True)
+            raise CheckFailure("Rules screen did not open")
+        if not self.tap_desc("New rule", rules_screen) and not self.tap_text("New rule", rules_screen):
+            raise CheckFailure("New rule button not found")
+        editor = self.wait_until(
+            lambda candidate: candidate
+            if "WHEN" in candidate and "THEN" in candidate and "Save" in candidate and "What should match" in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("allapps-builder-miss", include_full_logcat=True)
+            raise CheckFailure("New rule builder did not open")
+        if not self.tap_desc_prefix_ic("Apps,", editor) and not self.tap_text("Choose apps", editor):
+            raise CheckFailure("Apps row not found in WHEN block")
+        apps_sheet = self.wait_until(
+            lambda candidate: candidate if "Search apps" in candidate and "Done" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if apps_sheet is None:
+            self.snapshot("allapps-apps-sheet-miss", include_full_logcat=True)
+            raise CheckFailure("Apps sheet did not open")
+        app_node = self.find_visible(apps_sheet, desc=app_label) or self.find_visible(apps_sheet, text=app_label)
+        if app_node is None:
+            search = self.find_node(apps_sheet, desc="Search apps") or next(
+                (n for n in self.nodes(apps_sheet) if n.attrib.get("class", "").endswith("EditText")),
+                None,
+            )
+            if search is not None:
+                self.tap_node(search)
+                time.sleep(0.3)
+                self.shell("input text " + app_label.split()[0])
+                time.sleep(0.8)
+                self.dismiss_keyboard()
+                time.sleep(0.3)
+                apps_sheet = self.dump_xml()
+        app_node = self.find_visible(apps_sheet, desc=app_label) or self.find_visible(
+            apps_sheet, text=app_label
+        )
+        if app_node is None:
+            self.snapshot("allapps-app-miss", include_full_logcat=True)
+            raise CheckFailure(f"app {app_label!r} not found in Apps sheet")
+        self.tap_node(app_node)
+        time.sleep(0.5)
+        self.dismiss_keyboard()
+        done = self.wait_until(
+            lambda candidate: candidate if "Done" in candidate and "Search apps" in candidate else None,
+            6,
+            overlay=False,
+        )
+        if done is None or not self.tap_desc("Done", done):
+            self.snapshot("allapps-apps-done-miss", include_full_logcat=True)
+            raise CheckFailure("Apps sheet Done button not found")
+        closed = self.wait_until(
+            lambda candidate: candidate if "Search apps" not in candidate and "What should match" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if closed is None:
+            raise CheckFailure("Apps sheet did not close")
+        self.require(
+            "Apps, 1 chosen" in closed,
+            "rule builder app chosen",
+            "WHEN block shows one chosen app",
+        )
+        self.type_field_clear("What should match", sentence, 0, clear=True)
+        self.dismiss_keyboard()
+        time.sleep(0.5)
+        typed = self.dump_xml()
+        self.require(
+            sentence.split()[0] in typed and "Apps, 1 chosen" in typed,
+            "rule builder sentence typed",
+            f"editor holds {sentence!r} and one chosen app",
+        )
+        if not self.tap_desc_prefix_ic("Category,"):
+            raise CheckFailure("Category row not found in THEN block")
+        cats = self.wait_until(
+            lambda candidate: candidate if "Categories" in candidate and category in candidate else None,
+            10,
+            overlay=False,
+        )
+        if cats is None:
+            self.snapshot("allapps-categories-miss", include_full_logcat=True)
+            raise CheckFailure("Categories sheet did not open")
+        cat_node = self.find_visible(cats, desc=category) or self.find_visible(cats, text=category)
+        if cat_node is None:
+            for _ in range(4):
+                self.shell("input swipe 540 1750 540 750 260")
+                time.sleep(0.45)
+                cats = self.dump_xml()
+                cat_node = self.find_visible(cats, desc=category) or self.find_visible(cats, text=category)
+                if cat_node is not None:
+                    break
+        if cat_node is None:
+            self.snapshot("allapps-category-miss", include_full_logcat=True)
+            raise CheckFailure(f"category {category!r} not found in Categories sheet")
+        self.tap_node(cat_node)
+        chosen = self.wait_until(
+            lambda candidate: candidate
+            if "Categories" not in candidate and f"Category, {category}" in candidate and "What should match" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if chosen is None:
+            raise CheckFailure(f"category {category!r} was not selected")
+        self.dismiss_keyboard()
+        xml = self.dump_xml()
+        if not self.tap_desc("Save", xml) and not self.tap_text("Save", xml):
+            self.snapshot("allapps-rule-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save button not found on New rule")
+        saved = self.wait_until(
+            lambda candidate: candidate
+            if "What should match" not in candidate and "Rules" in candidate and "New rule" in candidate
+            else None,
+            25,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("allapps-rule-saved-miss", include_full_logcat=True)
+            raise CheckFailure("did not return to Rules list after Save")
+        needle = sentence.replace("'", "''")
+        row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT name || '~' || enabled FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND intent LIKE '%{needle}%' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1;\n",
+        ).strip()
+        parts = row.split("~")
+        self.require(
+            len(parts) == 2 and parts[1] == "1",
+            "rule builder saved enabled",
+            f"stored rule row: {row!r}",
+        )
+        return parts[0]
+
+    def open_saved_rule(self, name: str) -> str:
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        rules_xml = self.wait_until(
+            lambda candidate: candidate if name in candidate and "New rule" in candidate and "Rules" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if rules_xml is None:
+            self.snapshot("allapps-rule-row-miss", include_full_logcat=True)
+            raise CheckFailure(f"saved rule {name!r} not shown on Rules list")
+        if not self.tap_desc_prefix_ic(name, rules_xml) and not self.tap_text(name, rules_xml):
+            raise CheckFailure(f"could not tap saved rule {name!r}")
+        edit = self.wait_until(
+            lambda candidate: candidate if "Pause rule" in candidate or "Turn rule on" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            self.snapshot("allapps-rule-edit-miss", include_full_logcat=True)
+            raise CheckFailure(f"saved rule {name!r} editor did not open")
+        return edit
+
+    def group_allapps_fresh(self) -> None:
+        """Fresh install of the all-apps-on build captures from any app with listener access only."""
+        self.launch_fresh_no_seed("allapps-fresh", local_pkt(2027, 1, 2, 12, 0))
+        prefs = self.prefs_xml()
+        self.require(
+            'name="tenant_id"' in prefs and 'name="paused" value="true"' not in prefs,
+            "fresh tenant prepared without pause",
+            f"capture prefs after onboarding: {prefs[:320]!r}",
+        )
+        self.require(
+            'name="allowed_packages"' not in prefs and not self.disabled_packages_from_prefs(),
+            "fresh no old allowlist or disabled apps",
+            "no allowed_packages key and disabled_packages empty on fresh install",
+        )
+        self.snapshot("allapps-fresh-source-prefs")
+        fixture_created = self.expect_fixture_captured(
+            2001, "Fresh fixture message", "Fresh install fixture body saved.", "fresh fixture app captured"
+        )
+        self.require(
+            any(row["id"] for row in fixture_created),
+            "fresh fixture archive row",
+            f"fixture capture id {fixture_created[0]['id']}",
+        )
+        other_created = self.post_second_app(ident=2002, title="AnyAppTitle", text="AnyAppBody")
+        other_id = other_created[0]["id"]
+        self.relaunch_inbox()
+        self.require(
+            self.wait_for_source_app(other_id, self.SECOND_APP_PACKAGE, timeout=12),
+            "fresh second app captured",
+            f"notification from {self.SECOND_APP_PACKAGE} archived as {other_id}",
+        )
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "Fresh install fixture body saved." in candidate
+            and ("AnyAppBody" in candidate or "Quiet" in candidate)
+            else None,
+            15,
+            overlay=False,
+        )
+        self.require(
+            inbox is not None,
+            "fresh inbox shows both apps",
+            "Inbox lists the fixture message and the second app message after a fresh install",
+        )
+        self.snapshot("allapps-fresh-inbox")
+        (self.out / "fresh-state.json").write_text(
+            json.dumps(
+                {
+                    "archive_ids": [row["id"] for row in fixture_created] + [other_id],
+                    "second_app_archive_id": other_id,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    def group_allapps_old_seed(self) -> None:
+        """Seed 8ef4d77 with an old allowlist holding only the fixture app."""
+        self.launch_fresh_no_seed(
+            "allapps-old-seed",
+            local_pkt(2027, 1, 2, 12, 10),
+            seed_args=[FIXTURE_PACKAGE],
+        )
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        prefs = self.prefs_xml()
+        self.require(
+            FIXTURE_PACKAGE in prefs
+            and 'name="allowed_packages"' in prefs
+            and 'name="paused" value="false"' in prefs,
+            "old seed allowlist fixture only",
+            f"old capture prefs: {prefs[:320]!r}",
+        )
+        created = self.expect_fixture_captured(
+            2101,
+            "Old allowlist message",
+            "Old allowlist body saved before upgrade.",
+            "old fixture app captured",
+        )
+        old_ids = [row["id"] for row in created]
+        # Old allowlist must refuse the second app; proves the upgrade changes real behaviour.
+        before = {row["id"] for row in self.db_rows()}
+        self.shell(
+            f"am broadcast -a com.redsteadz.quietsender.POST "
+            f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver "
+            "--ei id 2102 --es title OldBlockedTitle --es text OldBlockedBody"
+        )
+        time.sleep(4.5)
+        self.shell(
+            f"am broadcast -a com.redsteadz.quietsender.CLEAR "
+            f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver"
+        )
+        self.require(
+            len(self.new_ids(before)) == 0,
+            "old allowlist blocks second app",
+            "8ef4d77 did not capture the app outside its allowlist",
+        )
+        rule_name = self.create_rule_builder(
+            FIXTURE_LABEL, "A message about a parcel delivery", "Deliveries"
+        )
+        self.relaunch_inbox()
+        rule_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                f"WHERE tenant_id = '{TENANT}';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        category_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || slug || '|' || name || '|' || is_system || '|' || "
+                "COALESCE(sort_order, 'NULL') || '|' || COALESCE(description, '') || '|' || "
+                "COALESCE(archived_at, 'NULL') FROM categories "
+                f"WHERE tenant_id = '{TENANT}';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        state = {
+            "archive_ids": old_ids,
+            "schema_version": version,
+            "rule_rows": rule_rows,
+            "rule_name": rule_name,
+            "category_rows": category_rows,
+            "old_prefs": prefs,
+            "old_source_items": self.app_sql(
+                "files/SQLite/relay-local.db", "SELECT COUNT(*) FROM source_items;\n"
+            ).strip(),
+        }
+        (self.out / "seed-state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+        self.snapshot("allapps-old-seed-inbox")
+
+    def group_allapps_upgrade(self) -> None:
+        """Upgrade 8ef4d77 -> all-apps-on keeps data, turns every app on, keeps deliberate pause."""
+        state_path = self.out / "seed-state.json"
+        if not state_path.exists():
+            raise CheckFailure("seed-state.json missing; run allapps-old-seed on 8ef4d77 first")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.resume_session("allapps-upgrade", local_pkt(2027, 1, 2, 12, 20))
+        prefs = self.prefs_xml()
+        self.require(
+            FIXTURE_PACKAGE in _xml_block(prefs, "allowed_packages"),
+            "upgrade keeps legacy allowed_packages",
+            "old allowed_packages key still lists the fixture app for rollback",
+        )
+        self.require(
+            'name="paused" value="true"' not in prefs,
+            "upgrade not paused",
+            "active capture stays active after upgrade",
+        )
+        self.require(
+            not self.disabled_packages_from_prefs(),
+            "upgrade disabled list empty",
+            f"disabled_packages after upgrade: {self.disabled_packages_from_prefs()!r}",
+        )
+        old_ids = state.get("archive_ids", [])
+        quoted = ",".join("'" + row_id + "'" for row_id in old_ids)
+        archive_present = self.app_sql(
+            "databases/relay-capture.db",
+            f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+        ).strip()
+        source_present = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+        ).strip()
+        self.require(
+            archive_present == str(len(old_ids)) and source_present == str(len(old_ids)),
+            "upgrade keeps old messages",
+            f"archive {archive_present}/{len(old_ids)}, source_items {source_present}/{len(old_ids)}",
+        )
+        rule_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                f"WHERE tenant_id = '{TENANT}';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            rule_rows == state.get("rule_rows", []),
+            "upgrade keeps rule rows",
+            f"rule rows byte-identical after upgrade ({len(rule_rows)})",
+        )
+        category_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || slug || '|' || name || '|' || is_system || '|' || "
+                "COALESCE(sort_order, 'NULL') || '|' || COALESCE(description, '') || '|' || "
+                "COALESCE(archived_at, 'NULL') FROM categories "
+                f"WHERE tenant_id = '{TENANT}';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            category_rows == state.get("category_rows", []),
+            "upgrade keeps categories",
+            f"all {len(category_rows)} category rows unchanged",
+        )
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        self.require(
+            version == state.get("schema_version"),
+            "upgrade keeps schema version",
+            f"schema v{version} (was v{state.get('schema_version')})",
+        )
+        # A previously excluded app is now captured, on listener access alone.
+        created = self.expect_fixture_captured(
+            2201,
+            "Upgraded fixture message",
+            "Upgraded fixture body saved.",
+            "upgrade fixture still captured",
+        )
+        new_other = self.post_second_app(ident=2202, title="UpgradeAnyTitle", text="UpgradeAnyBody")
+        self.relaunch_inbox()
+        self.require(
+            self.wait_for_source_app(new_other[0]["id"], self.SECOND_APP_PACKAGE, timeout=15),
+            "upgrade turns every app on",
+            f"previously unlisted {self.SECOND_APP_PACKAGE} captured after upgrade ({new_other[0]['id']})",
+        )
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "Old allowlist body saved before upgrade." in candidate
+            and "Upgraded fixture body saved." in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        self.require(
+            "Old allowlist body saved before upgrade." in (inbox or ""),
+            "upgrade old message visible",
+            "Inbox shows the seeded message after upgrade",
+        )
+        self.snapshot("allapps-upgrade-inbox")
+        state["upgrade_archive_ids"] = state.get("archive_ids", []) + [row["id"] for row in created] + [
+            row["id"] for row in new_other
+        ]
+        (self.out / "seed-state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    def group_allapps_features(self) -> None:
+        """Turned-off apps stay off through pause and delete; enabled rule save turns them on;
+        live/media/progress notifications are skipped."""
+        self.resume_session("allapps-features", local_pkt(2027, 1, 2, 12, 30))
+        # Source screen copy and empty disabled list.
+        screen = self.open_notification_source()
+        self.require(
+            "All apps on" in screen and "Manage apps" in screen,
+            "all apps on UI",
+            "Android notifications screen says All apps on with Manage apps",
+        )
+        self.snapshot("allapps-source-initial")
+        # 1. Turn the fixture app off through Manage apps.
+        self.toggle_app_off_ui(FIXTURE_PACKAGE, FIXTURE_LABEL)
+        prefs = self.prefs_xml()
+        self.require(
+            FIXTURE_PACKAGE in self.disabled_packages_from_prefs(),
+            "turn app off stores disabled_packages",
+            f"prefs after turning fixture off: {prefs[:360]!r}",
+        )
+        screen = self.dump_xml()
+        self.require(
+            "1 app off" in screen or "one app off" in screen,
+            "turned-off app copy",
+            "Android notifications says 1 app off",
+        )
+        self.snapshot("allapps-one-app-off")
+        # Off app is not captured; another app still is.
+        self.expect_not_captured(
+            ["notify", "--id", "2301", "--title", "Off app message", "--text", "Off app body."],
+            "turned-off app not captured",
+        )
+        other_mid = self.post_second_app(ident=2302, title="StillOnTitle", text="StillOnBody")
+        self.relaunch_inbox()
+        self.require(
+            self.wait_for_source_app(other_mid[0]["id"], self.SECOND_APP_PACKAGE, timeout=12),
+            "other apps stay on when one is off",
+            "second app still captured while fixture is turned off",
+        )
+        # 2. Saving an enabled rule naming the turned-off app turns it on.
+        rule_name = self.create_rule_builder(FIXTURE_LABEL, "A parcel delivery message", "Deliveries")
+        self.dismiss_keyboard()
+        prefs_after_enable = self.prefs_xml()
+        self.require(
+            FIXTURE_PACKAGE not in self.disabled_packages_from_prefs(),
+            "enabled rule save turns named app on",
+            f"disabled_packages after saving enabled {rule_name!r}: "
+            f"{self.disabled_packages_from_prefs()!r}",
+        )
+        created = self.expect_fixture_captured(
+            2303,
+            "Turned back on message",
+            "Enabled rule save turned fixture back on.",
+            "fixture captured after enabled rule save",
+        )
+        self.snapshot("allapps-rule-enabled-app")
+        # 3. Turn fixture off again, then pause the rule that names it: it must stay off.
+        self.toggle_app_off_ui(FIXTURE_PACKAGE, FIXTURE_LABEL)
+        self.require(
+            FIXTURE_PACKAGE in self.disabled_packages_from_prefs(),
+            "fixture off again before pausing rule",
+            "disabled_packages again lists fixture",
+        )
+        edit = self.open_saved_rule(rule_name)
+        if not self.tap_desc("Pause rule", edit):
+            self.snapshot("allapps-pause-rule-miss", include_full_logcat=True)
+            raise CheckFailure("Pause rule switch not found in saved rule editor")
+        time.sleep(0.5)
+        edit = self.dump_xml()
+        if not self.tap_desc("Save", edit) and not self.tap_text("Save", edit):
+            self.snapshot("allapps-pause-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save button not found while pausing rule")
+        paused_rules = self.wait_until(
+            lambda candidate: candidate
+            if rule_name in candidate and "Rules" in candidate and "What should match" not in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if paused_rules is None:
+            self.snapshot("allapps-paused-rule-list-miss", include_full_logcat=True)
+            raise CheckFailure("did not return to Rules after pausing rule")
+        enabled_flag = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT enabled FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND name = '{rule_name}' ORDER BY version DESC, rowid DESC LIMIT 1;\n",
+        ).strip()
+        self.require(
+            enabled_flag == "0",
+            "rule paused stored",
+            f"stored enabled flag for {rule_name!r} is {enabled_flag!r}",
+        )
+        self.require(
+            FIXTURE_PACKAGE in self.disabled_packages_from_prefs(),
+            "off app stays off after pausing named rule",
+            "disabled_packages still lists fixture after pausing the rule that names it",
+        )
+        self.expect_not_captured(
+            ["notify", "--id", "2310", "--title", "Still off after pause", "--text", "Off after pause."],
+            "fixture still off after pausing rule",
+        )
+        self.snapshot("allapps-rule-paused-app-off")
+        # 4. Delete everything keeps the turned-off app off and capture does not restart for it.
+        settings = self.open_settings()
+        xml, delete_node = self.scroll_detail_to(
+            label="Delete all data on this phone", max_swipes=15
+        )
+        self.require(delete_node is not None, "delete row visible", "Settings shows Delete all data on this phone")
+        self.tap_node(delete_node)
+        dialog = self.wait_until(
+            lambda candidate: candidate if "Delete everything" in candidate and "Type DELETE" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("allapps-delete-dialog-miss", include_full_logcat=True)
+            raise CheckFailure("Delete all data dialog did not open")
+        dialog_xml = dialog
+        edit_node = next(
+            (n for n in self.nodes(dialog) if n.attrib.get("class", "").endswith("EditText")),
+            None,
+        )
+        if edit_node is None:
+            edit_node = self.find_node(dialog, contains="Type DELETE")
+        if edit_node is None:
+            raise CheckFailure("DELETE confirmation field not found")
+        self.tap_node(edit_node)
+        time.sleep(0.4)
+        self.shell("input text DELETE")
+        time.sleep(0.6)
+        self.dismiss_keyboard()
+        dialog = self.dump_xml()
+        if not self.tap_text("Delete everything", dialog):
+            self.snapshot("allapps-delete-confirm-miss", include_full_logcat=True)
+            raise CheckFailure("Delete everything button not found after typing DELETE")
+        success = self.wait_until(
+            lambda candidate: candidate
+            if "Deleted everything" in candidate or "Delete all data" not in candidate
+            else None,
+            25,
+            overlay=False,
+        )
+        self.snapshot("allapps-after-delete")
+        prefs_after_delete = self.prefs_xml()
+        self.require(
+            FIXTURE_PACKAGE in self.disabled_packages_from_prefs(),
+            "off app stays off after Delete everything",
+            f"disabled_packages after delete: {self.disabled_packages_from_prefs()!r}",
+        )
+        self.require(
+            'name="paused" value="true"' not in prefs_after_delete,
+            "global pause unchanged by Delete everything",
+            "capture was not paused before delete and is not paused after",
+        )
+        native_counts = self.table_counts("databases/relay-capture.db", NATIVE_CAPTURE_TABLES)
+        self.require(
+            all(count == 0 for count in native_counts.values()),
+            "Delete everything clears captures",
+            f"native counting tables after delete: {native_counts}",
+        )
+        # Other apps still captured after delete, fixture stays off.
+        self.relaunch_inbox()
+        self.expect_not_captured(
+            ["notify", "--id", "2320", "--title", "After delete off app", "--text", "Off after delete."],
+            "fixture still off after Delete everything",
+        )
+        after_delete_other = self.post_second_app(ident=2321, title="AfterDeleteOn", text="AfterDeleteBody")
+        self.relaunch_inbox()
+        self.require(
+            self.wait_for_source_app(after_delete_other[0]["id"], self.SECOND_APP_PACKAGE, timeout=12),
+            "other apps still on after Delete everything",
+            "second app captured after delete while fixture remains off",
+        )
+        # Copy checks: the old dialog/success copy claims chosen apps are cleared and saving stops.
+        misleading_dialog = "clears the apps you chose to save from" in dialog_xml or "stops saving new messages" in dialog_xml
+        misleading_success = "Chosen apps were cleared" in (success or "")
+        self.check(
+            not misleading_dialog,
+            "delete dialog copy matches kept choices",
+            "dialog does not claim the apps you chose are cleared"
+            if not misleading_dialog
+            else "dialog still says it clears the apps you chose to save from and stops saving",
+        )
+        self.check(
+            not misleading_success,
+            "delete success copy matches kept choices",
+            "success message does not claim chosen apps were cleared"
+            if not misleading_success
+            else "success message still says chosen apps were cleared and saving stopped",
+        )
+        # 5. Saving an enabled rule naming the turned-off app turns it on again.
+        rule_after_delete = self.create_rule_builder(
+            FIXTURE_LABEL, "A second parcel delivery message", "Deliveries"
+        )
+        self.dismiss_keyboard()
+        self.require(
+            FIXTURE_PACKAGE not in self.disabled_packages_from_prefs(),
+            "enabled rule after delete turns named app on",
+            f"disabled_packages after saving {rule_after_delete!r}: "
+            f"{self.disabled_packages_from_prefs()!r}",
+        )
+        created_after_delete = self.expect_fixture_captured(
+            2330,
+            "On again after delete",
+            "Rule save turned fixture on after delete.",
+            "fixture captured after rule save post-delete",
+        )
+        screen = self.open_notification_source()
+        self.require(
+            "All apps on" in screen,
+            "source screen all apps on after rule save",
+            "Android notifications shows All apps on again",
+        )
+        self.snapshot("allapps-all-apps-on-again")
+        # 6. Ongoing, media, foreground-service, navigation and progress notifications are skipped.
+        self.expect_fixture_captured(
+            2340,
+            "Skip control normal",
+            "Normal message before skipped kinds.",
+            "normal notification captured before skip checks",
+        )
+        skip_cases = [
+            ("ongoing", ["--ongoing", "--id", "2341", "--title", "Ongoing download", "--text", "Ongoing body."]),
+            (
+                "media template",
+                ["--media", "--id", "2342", "--title", "Media player", "--text", "Song playing."],
+            ),
+            (
+                "transport category",
+                [
+                    "--category", "transport", "--id", "2343",
+                    "--title", "Transport controls", "--text", "Play controls.",
+                ],
+            ),
+            (
+                "progress max",
+                [
+                    "--progress", "100", "--progress-value", "40", "--id", "2344",
+                    "--title", "Progress upload", "--text", "Uploading 40 percent.",
+                ],
+            ),
+            (
+                "indeterminate progress",
+                [
+                    "--indeterminate", "--id", "2345",
+                    "--title", "Indeterminate spinner", "--text", "Working on it.",
+                ],
+            ),
+            (
+                "progress category",
+                [
+                    "--category", "progress", "--id", "2346",
+                    "--title", "Progress category", "--text", "Progress category body.",
+                ],
+            ),
+            (
+                "foreground service",
+                [
+                    "--foreground-service", "--id", "2347",
+                    "--title", "Foreground service", "--text", "Foreground service body.",
+                ],
+            ),
+            (
+                "navigation category",
+                [
+                    "--category", "navigation", "--id", "2348",
+                    "--title", "Navigation turn", "--text", "Turn left in 200m.",
+                ],
+            ),
+        ]
+        for name, args in skip_cases:
+            self.expect_not_captured(args, f"skips {name} notification")
+        self.expect_fixture_captured(
+            2350,
+            "Skip control normal after",
+            "Normal message after skipped kinds.",
+            "normal notification still captured after skip checks",
+        )
+        self.snapshot("allapps-skip-kinds-done")
+        ledger = {
+            "archive_ids": self.archive_row_ids(),
+            "message_texts": [
+                "Old allowlist body saved before upgrade.",
+                "Upgraded fixture body saved.",
+                "Enabled rule save turned fixture back on.",
+                "Rule save turned fixture on after delete.",
+                "Normal message after skipped kinds.",
+            ],
+            "rule_name": rule_after_delete,
+        }
+        (self.out / "message-ledger.json").write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+
+    def group_allapps_paused_seed(self) -> None:
+        """Seed 8ef4d77, capture one message, then deliberately pause capture through Sources."""
+        self.launch_fresh_no_seed("allapps-paused-seed", local_pkt(2027, 1, 2, 12, 40), seed_args=[FIXTURE_PACKAGE])
+        created = self.expect_fixture_captured(
+            2401,
+            "Before pause message",
+            "Saved before the deliberate pause.",
+            "paused seed message captured",
+        )
+        screen = self.open_notification_source()
+        switch = self.find_switch(screen, "Capturing")
+        self.require(switch is not None, "old capture switch", "Capturing switch shown")
+        if switch is not None:
+            self.tap_node(switch)
+        deadline = time.time() + 15
+        paused = False
+        while time.time() < deadline:
+            if 'name="paused" value="true"' in self.prefs_xml():
+                paused = True
+                break
+            time.sleep(0.7)
+        self.require(paused, "deliberate pause stored", "old build stored paused=true")
+        self.snapshot("allapps-paused-seed-source")
+        state = {
+            "archive_ids": [row["id"] for row in created],
+            "schema_version": self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip(),
+            "old_prefs": self.prefs_xml(),
+        }
+        (self.out / "seed-state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    def group_allapps_paused_upgrade(self) -> None:
+        """Upgrade a deliberately paused 8ef4d77 install: pause stays paused and data stays."""
+        state_path = self.out / "seed-state.json"
+        if not state_path.exists():
+            raise CheckFailure("seed-state.json missing; run allapps-paused-seed on 8ef4d77 first")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.resume_session("allapps-paused-upgrade", local_pkt(2027, 1, 2, 12, 50))
+        prefs = self.prefs_xml()
+        self.require(
+            'name="paused" value="true"' in prefs,
+            "upgrade keeps deliberate pause",
+            f"prefs after upgrading a paused install: {prefs[:320]!r}",
+        )
+        self.require(
+            not self.disabled_packages_from_prefs(),
+            "paused upgrade disabled list empty",
+            "old allowlist ignored as turned-off list; every app on but capture paused",
+        )
+        self.require(
+            FIXTURE_PACKAGE in _xml_block(prefs, "allowed_packages"),
+            "paused upgrade keeps legacy allowlist",
+            "old allowed_packages key untouched for rollback",
+        )
+        ids = state.get("archive_ids", [])
+        quoted = ",".join("'" + row_id + "'" for row_id in ids)
+        kept = self.app_sql(
+            "databases/relay-capture.db",
+            f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+        ).strip()
+        self.require(
+            kept == str(len(ids)),
+            "paused upgrade keeps old messages",
+            f"{kept}/{len(ids)} seeded messages remain after upgrade",
+        )
+        before = {row["id"] for row in self.db_rows()}
+        self.device("notify", "--id", "2450", "--title", "Blocked by pause", "--text", "Must not save while paused.")
+        time.sleep(5.0)
+        self.device("clear-notifications", timeout=30)
+        self.require(
+            len(self.new_ids(before)) == 0,
+            "paused upgrade saves nothing",
+            "notification after upgrading paused install was not archived",
+        )
+        screen = self.open_notification_source()
+        self.require(
+            "Paused" in screen,
+            "paused upgrade UI",
+            "Android notifications screen shows Paused after upgrade",
+        )
+        self.snapshot("allapps-paused-upgrade-source")
+
+    def group_allapps_rollback(self) -> None:
+        """Rollback to 8ef4d77 still captures the apps its old allowlist had allowed."""
+        self.current_group = "allapps-rollback"
+        self.log("=== group allapps-rollback ===")
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 2, 13, 0))
+        self.wake_screen()
+        prefs = self.prefs_xml()
+        self.require(
+            FIXTURE_PACKAGE in _xml_block(prefs, "allowed_packages"),
+            "rollback old allowlist intact",
+            f"allowed_packages after rollback: {_xml_block(prefs, 'allowed_packages')!r}",
+        )
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        time.sleep(2.5)
+        ledger_path = self.out / "message-ledger.json"
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
+        ids = ledger.get("archive_ids", [])
+        if ids:
+            quoted = ",".join("'" + row_id + "'" for row_id in ids)
+            present = self.app_sql(
+                "databases/relay-capture.db",
+                f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+            ).strip()
+            self.require(
+                present == str(len(ids)),
+                "rollback keeps every saved message row",
+                f"{present}/{len(ids)} ledger archive rows remain after rollback",
+            )
+        seed_state = {}
+        seed_path = self.out / "seed-state.json"
+        if seed_path.exists():
+            seed_state = json.loads(seed_path.read_text(encoding="utf-8"))
+        old_ids = seed_state.get("archive_ids", [])
+        if old_ids:
+            quoted = ",".join("'" + row_id + "'" for row_id in old_ids)
+            present = self.app_sql(
+                "databases/relay-capture.db",
+                f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+            ).strip()
+            self.require(
+                present == str(len(old_ids)),
+                "rollback keeps original seed rows",
+                f"{present}/{len(old_ids)} original seed rows remain after rollback",
+            )
+        inbox = self.wait_until(
+            lambda candidate: candidate if "Search the inbox" in candidate and "All" in candidate else None,
+            15,
+            overlay=False,
+        )
+        self.require(inbox is not None, "rollback opens Inbox", "8ef4d77 opens to Inbox on downgraded data")
+        # Allowed fixture app captured again by the old build.
+        created = self.expect_fixture_captured(
+            2501,
+            "Rollback fixture message",
+            "Captured by 8ef4d77 after rollback.",
+            "rollback captures old allowed fixture app",
+        )
+        self.relaunch_inbox()
+        self.require(
+            self.wait_for_source_app(created[0]["id"], FIXTURE_PACKAGE, timeout=15),
+            "rollback fixture source row",
+            "archive row linked to fixture package after rollback capture",
+        )
+        # Not-allowed second app is refused again by the old allowlist.
+        before = {row["id"] for row in self.db_rows()}
+        self.shell(
+            f"am broadcast -a com.redsteadz.quietsender.POST "
+            f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver "
+            "--ei id 2502 --es title RollbackBlockedTitle --es text RollbackBlockedBody"
+        )
+        time.sleep(4.5)
+        self.shell(
+            f"am broadcast -a com.redsteadz.quietsender.CLEAR "
+            f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver"
+        )
+        self.require(
+            len(self.new_ids(before)) == 0,
+            "rollback old allowlist blocks other apps",
+            "8ef4d77 did not capture the app outside its old allowlist after rollback",
+        )
+        self.relaunch_inbox()
+        self.snapshot("allapps-rollback-inbox")
+
     def run(self, groups: list[str]) -> int:
         mapping = {
             "titles": self.group_titles,
@@ -6616,6 +7665,13 @@ VALUES
             "saving-notice": self.group_saving_notice,
             "filing-rules": self.group_filing_rules,
             "category-screen": self.group_category_screen,
+            "allapps-fresh": self.group_allapps_fresh,
+            "allapps-old-seed": self.group_allapps_old_seed,
+            "allapps-upgrade": self.group_allapps_upgrade,
+            "allapps-features": self.group_allapps_features,
+            "allapps-paused-seed": self.group_allapps_paused_seed,
+            "allapps-paused-upgrade": self.group_allapps_paused_upgrade,
+            "allapps-rollback": self.group_allapps_rollback,
         }
         for name in groups:
             self.run_group(name, mapping[name])

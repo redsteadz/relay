@@ -18,9 +18,11 @@ Usage: scripts/emulator/device.sh <command> [args]
   advance <N><s|m|h|d>
   airplane <on|off|status>
   listener <grant|revoke|status>
-  seed-capture [package ...]           seed synthetic local tenant for the fixture app
+  seed-capture [--paused] [package ...] seed synthetic local tenant for the fixture app
   notify [--id N] [--title TEXT] [--text TEXT] [--big-text TEXT] [--long CHARS]
          [--lines "one\ntwo"] [--summary TEXT] [--sub-text TEXT] [--ongoing]
+         [--foreground-service] [--media] [--category CATEGORY]
+         [--progress MAX [--progress-value N]] [--indeterminate]
          [--conversation TITLE] [--sender NAME] [--no-title] [--no-text]
   clear-notifications [--id N]
   snapshot <run-dir> <step>
@@ -143,6 +145,11 @@ case "$command" in
     ;;
 
   seed-capture)
+    paused=false
+    if [[ "${1:-}" == "--paused" ]]; then
+      paused=true
+      shift
+    fi
     packages=("$@")
     if [[ ${#packages[@]} -eq 0 ]]; then
       packages=("$RELAY_FIXTURE_PACKAGE")
@@ -161,7 +168,7 @@ case "$command" in
         printf '        <string>%s</string>\n' "$package"
       done
       printf '%s\n' '    </set>'
-      printf '%s\n' '    <boolean name="paused" value="false" />'
+      printf '    <boolean name="paused" value="%s" />\n' "$paused"
       printf '%s\n' '</map>'
     } > "$xml_file"
     # Write the preferences before stopping the package. Stopping a package whose notification
@@ -203,6 +210,12 @@ case "$command" in
     summary=""
     sub_text=""
     ongoing=0
+    foreground_service=0
+    media=0
+    category=""
+    progress_max=0
+    progress_value=0
+    indeterminate=0
     conversation=""
     sender=""
     no_title=0
@@ -218,6 +231,12 @@ case "$command" in
         --summary) summary="$2"; shift 2 ;;
         --sub-text) sub_text="$2"; shift 2 ;;
         --ongoing) ongoing=1; shift ;;
+        --foreground-service) foreground_service=1; shift ;;
+        --media) media=1; shift ;;
+        --category) category="$2"; shift 2 ;;
+        --progress) progress_max="$2"; shift 2 ;;
+        --progress-value) progress_value="$2"; shift 2 ;;
+        --indeterminate) indeterminate=1; shift ;;
         --conversation) conversation="$2"; shift 2 ;;
         --sender) sender="$2"; shift 2 ;;
         --no-title) no_title=1; shift ;;
@@ -239,6 +258,12 @@ case "$command" in
     [[ "$no_title" == "1" ]] && broadcast+=(--ez noTitle true)
     [[ "$no_text" == "1" ]] && broadcast+=(--ez noText true)
     [[ "$ongoing" == "1" ]] && broadcast+=(--ez ongoing true)
+    [[ "$foreground_service" == "1" ]] && broadcast+=(--ez foregroundService true)
+    [[ "$media" == "1" ]] && broadcast+=(--ez mediaStyle true)
+    [[ -n "$category" ]] && broadcast+=(--es "categoryB64" "$(printf '%s' "$category" | base64 -w0)")
+    [[ "$progress_max" != "0" ]] && broadcast+=(--ei progressMax "$progress_max")
+    [[ "$progress_value" != "0" ]] && broadcast+=(--ei progress "$progress_value")
+    [[ "$indeterminate" == "1" ]] && broadcast+=(--ez progressIndeterminate true)
     adbd shell am broadcast "${broadcast[@]}" | tail -1
     ;;
 

@@ -56,6 +56,12 @@ final class NotificationPoster {
     String linesText = textExtra(extras, "lines");
     String[] lines = linesText == null || linesText.isEmpty() ? null : linesText.split("\n");
     boolean ongoing = extras.getBoolean("ongoing", false);
+    boolean foregroundService = extras.getBoolean("foregroundService", false);
+    boolean mediaStyle = extras.getBoolean("mediaStyle", false);
+    String category = textExtra(extras, "category");
+    int progressMax = extras.getInt("progressMax", 0);
+    int progress = extras.getInt("progress", 0);
+    boolean progressIndeterminate = extras.getBoolean("progressIndeterminate", false);
     String conversationTitle = textExtra(extras, "conversationTitle");
     String sender = textExtra(extras, "sender");
 
@@ -74,6 +80,12 @@ final class NotificationPoster {
             .setOngoing(ongoing);
     if (!noTitle && title != null) builder.setContentTitle(title);
     if (!noText && text != null) builder.setContentText(text);
+    if (category != null && !category.isEmpty()) {
+      builder.setCategory(category);
+    }
+    if (progressMax > 0 || progressIndeterminate) {
+      builder.setProgress(progressMax, progress, progressIndeterminate);
+    }
 
     if (summaryText != null && !summaryText.isEmpty()) builder.setSubText(summaryText);
     if (subText != null && !subText.isEmpty()) builder.setSubText(subText);
@@ -106,8 +118,21 @@ final class NotificationPoster {
       extraFields.putParcelableArray(Notification.EXTRA_MESSAGES, new Bundle[] {message});
     }
     if (!extraFields.isEmpty()) builder.addExtras(extraFields);
+    if (mediaStyle) {
+      builder.setStyle(new Notification.MediaStyle());
+    }
 
-    manager.notify(id, builder.build());
+    Notification notification = builder.build();
+    if (mediaStyle) {
+      // Notification.Style normally writes this template name; set it explicitly so the capture
+      // policy sees a real MediaStyle template even on framework versions that defer it.
+      notification.extras.putCharSequence(
+          Notification.EXTRA_TEMPLATE, "android.app.Notification$MediaStyle");
+    }
+    if (foregroundService) {
+      notification.flags |= Notification.FLAG_FOREGROUND_SERVICE;
+    }
+    manager.notify(id, notification);
   }
 
   static void clear(Context context, Bundle extras) {
