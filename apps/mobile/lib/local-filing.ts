@@ -12,7 +12,9 @@
  *
  * The pass is advisory: it reports what it changed and never throws into the capture path, because
  * a capture that stays unfiled is filed on the next pass. Bounded by the rules the reader has; the
- * archive read only decrypts envelopes when a local rule actually references the body.
+ * archive read only decrypts envelopes when a local rule actually references the body, and each
+ * capture is read once per rule set because its filing mark records which rules it was checked
+ * against.
  */
 
 import { ingressEnvelopeSchema } from "@relay/contracts";
@@ -21,6 +23,7 @@ import { referencedFilterFields, type ClassifiableRule, type FilterDecision } fr
 import {
   classificationPass,
   classifiableRules,
+  type AwaitingModel,
   type ClassifiableCapture,
 } from "@/features/inbox/models/deviceClassification";
 
@@ -35,7 +38,13 @@ import {
   type LocalClassificationWrite,
 } from "./local-store/classifications";
 import { localStoreSupported, openLocalStore, type LocalStore } from "./local-store/database";
+import { recordFilingMarks } from "./local-store/filingMarks";
 import { listLocalFilterRevisions } from "./local-store/filterRules";
+import {
+  listSemanticDecisions,
+  recordSemanticDecisionAnswers,
+  type StoredSemanticDecision,
+} from "./local-store/semanticDecisions";
 import { logMobileError, runInBackground } from "./observability";
 
 export type LocalFilingPassResult = {
@@ -47,6 +56,7 @@ export type LocalFilingPassResult = {
 
 const EMPTY_RESULT: LocalFilingPassResult = { changed: 0, failed: 0, profiles: 0 };
 const ENVELOPE_BATCH = 100;
+const DECISION_KEY_SEPARATOR = "\u0000";
 
 type CaptureRow = {
   application_id: string | null;
@@ -85,11 +95,18 @@ function factValueMap(rows: readonly FactRow[]): Map<string, Record<string, stri
 
 type CaptureContent = { body: string | undefined; subject: string | undefined };
 
+type EnvelopeRead = {
+  content: Map<string, CaptureContent>;
+  /** Archive ids whose read returned, so a capture is not retried forever for an unreadable row. */
+  readArchiveIds: Set<string>;
+};
+
 async function envelopeContent(
   profileId: string,
   rows: readonly CaptureRow[],
-): Promise<Map<string, CaptureContent>> {
-  const result = new Map<string, CaptureContent>();
+): Promise<EnvelopeRead> {
+  const content = new Map<string, CaptureContent>();
+  const readArchiveIds = new Set<string>();
   for (let start = 0; start < rows.length; start += ENVELOPE_BATCH) {
     const chunk = rows.slice(start, start + ENVELOPE_BATCH);
     let items;
@@ -98,7 +115,8 @@ async function envelopeContent(
         chunk.map((row) => ({ id: row.archive_id, profileId })),
       );
     } catch (error: unknown) {
-      // Body-using rules simply treat the body as unavailable for this pass; the next pass retries.
+      // Body-using rules simply treat the body as unavailable for this pass; these captures keep
+      // no filing mark, so the next pass reads them again.
       logMobileError("background.local_filing_envelope_read_failed", error, {
         code: "LOCAL_FILING_ENVELOPE_READ_FAILED",
         integration: "relay-device-ingress",
@@ -106,28 +124,56 @@ async function envelopeContent(
       });
       continue;
     }
+    for (const row of chunk) readArchiveIds.add(row.archive_id);
     for (const item of items) {
       if (item.envelopeJson === undefined) continue;
       try {
         const envelope = ingressEnvelopeSchema.parse(JSON.parse(item.envelopeJson));
-        result.set(item.id, { body: envelope.body, subject: envelope.subject });
+        content.set(item.id, { body: envelope.body, subject: envelope.subject });
       } catch {
         // A malformed archived envelope cannot answer a body rule; local metadata still classifies.
       }
     }
   }
-  return result;
+  return { content, readArchiveIds };
 }
 
 function rulesNeedBody(rules: readonly ClassifiableRule[]): boolean {
   return rules.some((rule) => referencedFilterFields(rule.plan).has("body"));
 }
 
+/**
+ * A stable, bounded fingerprint of the rules this pass evaluates.
+ *
+ * The full ordered rule set matters: first match wins, and a revision or category change has to
+ * invalidate every capture's mark so the changed rule is evaluated against the whole archive once.
+ */
+function filingRulesKey(rules: readonly ClassifiableRule[]): string {
+  const source = JSON.stringify(rules.map((rule) => [rule.id, rule.categoryId ?? null, rule.plan]));
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${first.toString(16).padStart(8, "0")}${second.toString(16).padStart(8, "0")}`;
+}
+
+type ProfileCaptures = {
+  archiveBySource: Map<string, string>;
+  captures: ClassifiableCapture[];
+  needsBody: boolean;
+  readArchiveIds: Set<string>;
+};
+
 async function capturesForProfile(
   database: LocalStore,
   profileId: string,
   rules: readonly ClassifiableRule[],
-): Promise<ClassifiableCapture[]> {
+  rulesKey: string,
+): Promise<ProfileCaptures> {
+  const needsBody = rulesNeedBody(rules);
   const rows = await database.getAllAsync<CaptureRow>(
     `SELECT si.id,
             COALESCE(si.archive_id, si.id) AS archive_id,
@@ -144,11 +190,22 @@ async function capturesForProfile(
          ON c.tenant_id = si.tenant_id
         AND c.source_item_id = si.id
         AND c.superseded_at IS NULL
+       LEFT JOIN filing_marks fm
+         ON fm.tenant_id = si.tenant_id
+        AND fm.source_item_id = si.id
       WHERE si.tenant_id = ?
+        AND (fm.rules_key IS NULL OR fm.rules_key <> ?)
       ORDER BY si.created_at ASC, si.id ASC`,
-    [profileId],
+    [profileId, rulesKey],
   );
-  if (rows.length === 0) return [];
+  if (rows.length === 0) {
+    return {
+      archiveBySource: new Map(),
+      captures: [],
+      needsBody,
+      readArchiveIds: new Set(),
+    };
+  }
 
   const facts = await database.getAllAsync<FactRow>(
     `SELECT source_item_id, kind, value
@@ -156,12 +213,14 @@ async function capturesForProfile(
       WHERE tenant_id = ? AND certainty = 'certain' AND value IS NOT NULL`,
     [profileId],
   );
-  const contentByArchive: Map<string, CaptureContent> = rulesNeedBody(rules)
+  const envelope: EnvelopeRead = needsBody
     ? await envelopeContent(profileId, rows)
-    : new Map<string, CaptureContent>();
+    : { content: new Map(), readArchiveIds: new Set() };
   const factsBySource = factValueMap(facts);
+  const archiveBySource = new Map<string, string>();
 
-  return rows.map((row) => {
+  const captures = rows.map((row) => {
+    archiveBySource.set(row.id, row.archive_id);
     const existing =
       row.class_origin === null
         ? undefined
@@ -173,7 +232,7 @@ async function capturesForProfile(
             origin: row.class_origin === "server" ? ("server" as const) : ("device" as const),
             rationale: undefined,
           };
-    const content = contentByArchive.get(row.archive_id);
+    const content = envelope.content.get(row.archive_id);
     return {
       category: existing,
       content,
@@ -189,6 +248,72 @@ async function capturesForProfile(
       sourceItemId: row.id,
     };
   });
+
+  return { archiveBySource, captures, needsBody, readArchiveIds: envelope.readArchiveIds };
+}
+
+function semanticKey(sourceItemId: string, filterRuleId: string): string {
+  return `${sourceItemId}${DECISION_KEY_SEPARATOR}${filterRuleId}`;
+}
+
+function mergeDecisions(
+  base: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
+  addition: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
+): Map<string, Map<string, FilterDecision>> {
+  const merged = new Map<string, Map<string, FilterDecision>>();
+  for (const source of [base, addition]) {
+    for (const [sourceItemId, byRule] of source) {
+      const rules = merged.get(sourceItemId) ?? new Map<string, FilterDecision>();
+      for (const [filterRuleId, decision] of byRule) rules.set(filterRuleId, decision);
+      merged.set(sourceItemId, rules);
+    }
+  }
+  return merged;
+}
+
+function rememberedDecisions(saved: readonly StoredSemanticDecision[]): {
+  attemptTimes: Map<string, string>;
+  decisions: Map<string, Map<string, FilterDecision>>;
+  models: Map<string, string>;
+} {
+  const attemptTimes = new Map<string, string>();
+  const decisions = new Map<string, Map<string, FilterDecision>>();
+  const models = new Map<string, string>();
+  for (const row of saved) {
+    const key = semanticKey(row.sourceItemId, row.filterRuleId);
+    attemptTimes.set(key, row.updatedAt);
+    if (row.model !== null) models.set(key, row.model);
+    if (row.decision === "undecided") continue;
+    const byRule = decisions.get(row.sourceItemId) ?? new Map<string, FilterDecision>();
+    byRule.set(row.filterRuleId, row.decision);
+    decisions.set(row.sourceItemId, byRule);
+  }
+  return { attemptTimes, decisions, models };
+}
+
+/**
+ * Puts captures never asked about ahead of previously failed ones, so a few unreachable-model
+ * captures cannot hold the rest of the queue at the front of the per-pass limit.
+ */
+function orderPendingForModel(
+  pending: readonly AwaitingModel[],
+  attemptTimes: ReadonlyMap<string, string>,
+): AwaitingModel[] {
+  return pending
+    .map((entry, index) => ({
+      attempt: attemptTimes.get(semanticKey(entry.capture.sourceItemId, entry.filterRuleId)),
+      entry,
+      index,
+    }))
+    .sort((left, right) => {
+      if (left.attempt === undefined && right.attempt === undefined)
+        return left.index - right.index;
+      if (left.attempt === undefined) return -1;
+      if (right.attempt === undefined) return 1;
+      const byTime = left.attempt.localeCompare(right.attempt);
+      return byTime !== 0 ? byTime : left.index - right.index;
+    })
+    .map((item) => item.entry);
 }
 
 async function fileProfile(
@@ -199,30 +324,59 @@ async function fileProfile(
   await ensureBuiltInCategories(database, profileId);
   const revisions = await listLocalFilterRevisions(database, profileId);
   const rules = classifiableRules(revisions);
-  const captures = await capturesForProfile(database, profileId, rules);
-  if (captures.length === 0) return { changed: 0, failed: 0 };
+  const rulesKey = filingRulesKey(rules);
+  const profile = await capturesForProfile(database, profileId, rules, rulesKey);
+  if (profile.captures.length === 0) return { changed: 0, failed: 0 };
 
-  const first = classificationPass(captures, rules);
+  const saved = rules.some((rule) => rule.plan.semantic !== undefined)
+    ? await listSemanticDecisions(database, profileId)
+    : [];
+  const remembered = rememberedDecisions(saved);
+  let semanticDecisions = new Map(remembered.decisions);
+  const semanticModels = new Map(remembered.models);
+  let semanticModel: string | undefined;
+  const first = classificationPass(
+    profile.captures,
+    rules,
+    semanticDecisions.size > 0 ? semanticDecisions : undefined,
+  );
   let writes = first.writes;
   let withdrawals = first.withdrawals;
-  let semanticDecisions: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>> | undefined;
-  let semanticModel: string | undefined;
+  let pending = first.pending;
 
-  if (first.pending.length > 0) {
+  if (pending.length > 0) {
     const config = await readDeviceSemanticConfig(profileId);
     if (config !== undefined) {
+      semanticModel = config.model;
       try {
-        const resolved = await resolveAwaitingModel(first.pending, rules, {
-          config,
-          database,
-          tenantId: profileId,
-        });
+        const resolved = await resolveAwaitingModel(
+          orderPendingForModel(pending, remembered.attemptTimes),
+          rules,
+          {
+            config,
+            database,
+            tenantId: profileId,
+          },
+        );
         if (resolved.evaluated > 0) {
-          semanticDecisions = resolved.decisions;
-          semanticModel = config.model;
-          const full = classificationPass(captures, rules, resolved.decisions);
+          try {
+            await recordSemanticDecisionAnswers(database, profileId, resolved.decisions, {
+              model: config.model,
+            });
+          } catch {
+            // Already logged. The answers still apply to this pass; the next pass will ask again
+            // only if this write failed, because the capture is not marked unless its pass settled.
+          }
+          semanticDecisions = mergeDecisions(semanticDecisions, resolved.decisions);
+          for (const [sourceItemId, byRule] of resolved.decisions) {
+            for (const filterRuleId of byRule.keys()) {
+              semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
+            }
+          }
+          const full = classificationPass(profile.captures, rules, semanticDecisions);
           writes = full.writes;
           withdrawals = full.withdrawals;
+          pending = full.pending;
         }
       } catch (error: unknown) {
         logMobileError("background.local_filing_semantic_failed", error, {
@@ -234,32 +388,56 @@ async function fileProfile(
     }
   }
 
-  if (writes.length === 0 && withdrawals.length === 0) return { changed: 0, failed: 0 };
+  let result: { changed: number; failed: number } = { changed: 0, failed: 0 };
+  if (writes.length > 0 || withdrawals.length > 0) {
+    const localWrites: LocalClassificationWrite[] = writes.map((write) => {
+      const key = semanticKey(write.sourceItemId, write.filterRuleId);
+      const semantic =
+        semanticDecisions.get(write.sourceItemId)?.get(write.filterRuleId) === "match";
+      const model = semanticModel ?? semanticModels.get(key);
+      return {
+        categoryId: write.categoryId,
+        filterRuleId: write.filterRuleId,
+        ...(semantic
+          ? {
+              method: "semantic" as const,
+              ...(model === undefined ? {} : { model }),
+            }
+          : { method: "deterministic" as const }),
+        rationale: write.rationale,
+        sourceItemId: write.sourceItemId,
+      };
+    });
 
-  const localWrites: LocalClassificationWrite[] = writes.map((write) => {
-    const semantic =
-      semanticDecisions?.get(write.sourceItemId)?.get(write.filterRuleId) === "match";
-    return {
-      categoryId: write.categoryId,
-      filterRuleId: write.filterRuleId,
-      ...(semantic
-        ? {
-            method: "semantic" as const,
-            ...(semanticModel === undefined ? {} : { model: semanticModel }),
-          }
-        : { method: "deterministic" as const }),
-      rationale: write.rationale,
-      sourceItemId: write.sourceItemId,
-    };
-  });
+    result = await recordLocalClassifications(
+      database,
+      profileId,
+      localWrites,
+      withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
+      now,
+    );
+  }
 
-  return recordLocalClassifications(
-    database,
-    profileId,
-    localWrites,
-    withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
-    now,
-  );
+  if (result.failed === 0) {
+    const pendingIds = new Set(pending.map((entry) => entry.capture.sourceItemId));
+    const settledIds = profile.captures
+      .filter((capture) => {
+        if (pendingIds.has(capture.sourceItemId)) return false;
+        if (!profile.needsBody) return true;
+        const archiveId = profile.archiveBySource.get(capture.sourceItemId) ?? capture.sourceItemId;
+        return profile.readArchiveIds.has(archiveId);
+      })
+      .map((capture) => capture.sourceItemId);
+    if (settledIds.length > 0) {
+      try {
+        await recordFilingMarks(database, profileId, settledIds, rulesKey, now);
+      } catch {
+        // Already logged; an unmarked capture is simply evaluated again next pass.
+      }
+    }
+  }
+
+  return result;
 }
 
 async function runPass(): Promise<LocalFilingPassResult> {

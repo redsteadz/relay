@@ -219,9 +219,26 @@ export async function clearAllLocalStoreTenants(database: LocalStore): Promise<s
   }
 }
 
-/** Opens the store and clears every profile. Returns [] on platforms without a local store. */
+/**
+ * Opens the store, clears every profile, and adds the built-in categories back for each profile it
+ * held. Returns [] on platforms without a local store.
+ *
+ * Delete all data leaves each profile usable with its ten built-ins, not an empty category list,
+ * and a failure to seed one profile does not undo the clear or stop the others. The seeding happens
+ * here rather than in `clearAllLocalStoreTenants`, whose callers (and durability tests) expect the
+ * table wipe itself to leave every table empty.
+ */
 export async function clearAllLocalStore(): Promise<string[]> {
   if (!localStoreSupported()) return [];
   const database = await openLocalStore();
-  return clearAllLocalStoreTenants(database);
+  const tenantIds = await clearAllLocalStoreTenants(database);
+  if (demoModeEnabled()) return tenantIds;
+  for (const tenantId of tenantIds) {
+    try {
+      await ensureBuiltInCategories(database, tenantId);
+    } catch {
+      // ensureBuiltInCategories logs its own terminal failure; the next launch or read retries.
+    }
+  }
+  return tenantIds;
 }

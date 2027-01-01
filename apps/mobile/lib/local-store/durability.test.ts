@@ -224,14 +224,14 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
       await seedCapture(store, profileB, "b-capture", new Date(NOW - DAY).toISOString());
       await store.runAsync(
         `INSERT INTO categories
-           (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'category-a', 'synthetic-a', 'Synthetic A', 0, 0)`,
+           (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'category-a', 'synthetic-a', 'Synthetic A', 'synthetic a', 0, 0, 0)`,
         [profileA],
       );
       await store.runAsync(
         `INSERT INTO categories
-           (tenant_id, id, slug, name, is_system, quiet_by_default)
-         VALUES (?, 'category-b', 'synthetic-b', 'Synthetic B', 0, 0)`,
+           (tenant_id, id, slug, name, normalized_name, is_system, quiet_by_default, sort_order)
+         VALUES (?, 'category-b', 'synthetic-b', 'Synthetic B', 'synthetic b', 0, 0, 0)`,
         [profileB],
       );
       await store.runAsync(

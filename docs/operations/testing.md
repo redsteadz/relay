@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: qa
-last_verified: 2026-12-28
+last_verified: 2027-01-01
 ---
 
 # Testing The App
@@ -110,8 +110,10 @@ issue numbers to be attached.
      targets in the same transaction; device semantic filing is accepted and manual device filing
      refused.
    - `apps/mobile/lib/local-store/seeding.test.ts`: launch seeds the built-ins for a fresh profile
-     and `clearLocalStoreForTenant` (Delete all data) clears rules, classifications and import
-     markers and seeds the ten built-ins again.
+     and `clearLocalStoreForTenant` clears rules, classifications and import markers and seeds the
+     ten built-ins again.
+   - `apps/mobile/lib/local-store/clear-all.test.ts`: `clearAllLocalStore` clears every profile's
+     rows and puts the ten built-in categories back for each profile it cleared.
    - `apps/mobile/lib/local-store/filterRules.test.ts`: local rule saves compile with
      `@relay/domain` against local categories, append versions only on the expected version, honour
      creation-key retries and conflicts, accept semantic rules, and refuse invalid or foreign
@@ -121,8 +123,11 @@ issue numbers to be attached.
      server-authored classifications are never overwritten or withdrawn.
    - `apps/mobile/lib/local-filing.test.ts`: a local rule files a capture and an unchanged pass
      writes nothing; editing and disabling a rule re-files and withdraws; server rows stay; a body
-     rule reads the archived envelope; a semantic clause records method and model after the phone's
-     model answers.
+     rule reads the archived envelope, reads only new captures on later passes and reads the whole
+     archive once more when the rule changes; a semantic clause records method and model after the
+     phone's model answers; model no-matches are remembered per capture and rule revision so the
+     ninth capture is asked on the next pass, and failed requests move behind captures never asked
+     instead of blocking the queue.
    - `apps/mobile/lib/local-store/import.test.ts` and `apps/mobile/lib/account-import.test.ts`: the
      one-time signed-in copy keeps existing local categories and maps server ids by id, slug or
      normalized name; rules and current classifications point at the mapped ids; retries are

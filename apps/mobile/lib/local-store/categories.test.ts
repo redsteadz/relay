@@ -346,7 +346,7 @@ describe.skipIf(sqlite === undefined)("local category storage", () => {
         [TENANT, TENANT],
       );
 
-      await expect(migrateLocalStore(store)).resolves.toBe(6);
+      await expect(migrateLocalStore(store)).resolves.toBe(7);
 
       const migrated = await store.getFirstAsync<{
         archived_at: string | null;

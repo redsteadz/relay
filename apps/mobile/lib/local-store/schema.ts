@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 6;
+export const LOCAL_STORE_SCHEMA_VERSION = 7;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -429,6 +429,41 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
       PRIMARY KEY (tenant_id, kind)
     )`,
   ],
+  [
+    /*
+     * Remembering what a filing pass already decided.
+     *
+     * `semantic_decisions` keeps each model answer for one capture and one rule revision, so a
+     * no-match is not sent to the model again on every pass and the queue advances past the first
+     * eight captures. `undecided` rows record failed attempts only: they never suppress a retry,
+     * they only move that capture behind ones that have never been asked.
+     *
+     * `filing_marks` records which rule set a capture was last fully evaluated against. A new
+     * capture has no mark and is evaluated once; when the rules change, the key changes and every
+     * capture is evaluated once against the new rules. Unchanged captures are skipped, so a body
+     * rule does not decrypt every archived envelope on every pass.
+     */
+    `CREATE TABLE semantic_decisions (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      filter_rule_id TEXT NOT NULL,
+      decision TEXT NOT NULL CHECK (decision IN ('match', 'no-match', 'undecided')),
+      model TEXT,
+      updated_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id, filter_rule_id)
+    )`,
+    `CREATE INDEX semantic_decisions_item
+      ON semantic_decisions (tenant_id, source_item_id)`,
+    `CREATE TABLE filing_marks (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      rules_key TEXT NOT NULL,
+      marked_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id)
+    )`,
+  ],
 ];
 
 /**
@@ -455,4 +490,6 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "archive_placeholder_sync",
   "ai_disclosures",
   "local_imports",
+  "semantic_decisions",
+  "filing_marks",
 ];
