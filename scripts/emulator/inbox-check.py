@@ -2725,6 +2725,44 @@ VALUES
                 "downgrade keeps original seed rows",
                 f"seed archive {seed_archive}/{len(ids)}, source_items {seed_source}/{len(ids)}",
             )
+        if seed_state.get("category_rows"):
+            current_categories = set(
+                line.strip()
+                for line in self.app_sql(
+                    "files/SQLite/relay-local.db",
+                    "SELECT id || '|' || slug || '|' || name || '|' || is_system || '|' || "
+                    "COALESCE(sort_order, 'NULL') || '|' || COALESCE(description, '') || '|' || "
+                    "COALESCE(archived_at, 'NULL') FROM categories WHERE tenant_id = '" + TENANT + "';\n",
+                ).splitlines()
+                if line.strip()
+            )
+            missing_categories = [
+                row for row in seed_state["category_rows"] if row not in current_categories
+            ]
+            self.require(
+                not missing_categories,
+                "downgrade keeps seed categories",
+                f"all {len(seed_state['category_rows'])} seeded category rows remain after rollback"
+                + (f"; missing: {missing_categories[:2]!r}" if missing_categories else ""),
+            )
+        if seed_state.get("rule_rows"):
+            current_rules = set(
+                line.strip()
+                for line in self.app_sql(
+                    "files/SQLite/relay-local.db",
+                    "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                    "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                    "WHERE tenant_id = '" + TENANT + "';\n",
+                ).splitlines()
+                if line.strip()
+            )
+            missing_rules = [row for row in seed_state["rule_rows"] if row not in current_rules]
+            self.require(
+                not missing_rules,
+                "downgrade keeps seed rules",
+                f"all {len(seed_state['rule_rows'])} seeded rule revision row(s) remain after rollback"
+                + (f"; missing: {missing_rules[:2]!r}" if missing_rules else ""),
+            )
         rule_name = ledger.get("rule_name", "TripsArchiveRule")
         rule_count = self.app_sql(
             "files/SQLite/relay-local.db",
@@ -3510,6 +3548,36 @@ VALUES
             "Today source card counts the 6 seeded messages and old source card",
         )
         self.snapshot("category-seed-today")
+        category_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || slug || '|' || name || '|' || is_system || '|' || "
+                "COALESCE(sort_order, 'NULL') || '|' || COALESCE(description, '') || '|' || "
+                "COALESCE(archived_at, 'NULL') FROM categories WHERE tenant_id = '" + TENANT + "';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            len(category_rows) == 10,
+            "seed categories stored",
+            f"local store has {len(category_rows)} built-in category rows before update",
+        )
+        rule_rows = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                "WHERE tenant_id = '" + TENANT + "';\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            len(rule_rows) == 1,
+            "seed rule rows stored",
+            f"local store has {len(rule_rows)} rule revision row(s) before update",
+        )
         state = {
             "archive_ids": sorted(all_ids),
             "archive_count": len(all_ids),
@@ -3522,6 +3590,8 @@ VALUES
             "rule_name": "ProbeRule",
             "rule_version": rule_version,
             "schema_version": version,
+            "category_rows": category_rows,
+            "rule_rows": rule_rows,
             "seed_texts": [
                 "Old message saved before the update.",
                 "Dinner due 2027-01-02",
@@ -3606,6 +3676,40 @@ VALUES
             "update saved rule kept",
             f"rule row after update: {rule_row!r}",
         )
+        seeded_categories = state.get("category_rows", [])
+        if seeded_categories:
+            category_rows = sorted(
+                line.strip()
+                for line in self.app_sql(
+                    "files/SQLite/relay-local.db",
+                    "SELECT id || '|' || slug || '|' || name || '|' || is_system || '|' || "
+                    "COALESCE(sort_order, 'NULL') || '|' || COALESCE(description, '') || '|' || "
+                    "COALESCE(archived_at, 'NULL') FROM categories WHERE tenant_id = '" + TENANT + "';\n",
+                ).splitlines()
+                if line.strip()
+            )
+            self.require(
+                category_rows == seeded_categories,
+                "update categories kept",
+                f"all {len(category_rows)} seeded category rows are unchanged after update",
+            )
+        seeded_rules = state.get("rule_rows", [])
+        if seeded_rules:
+            rule_rows = sorted(
+                line.strip()
+                for line in self.app_sql(
+                    "files/SQLite/relay-local.db",
+                    "SELECT id || '|' || series_id || '|' || version || '|' || name || '|' || enabled || "
+                    "'|' || COALESCE(category_id, 'NULL') || '|' || hex(plan) FROM filter_rules "
+                    "WHERE tenant_id = '" + TENANT + "';\n",
+                ).splitlines()
+                if line.strip()
+            )
+            self.require(
+                rule_rows == seeded_rules,
+                "update rule rows kept",
+                f"all {len(rule_rows)} seeded rule revision row(s) are byte-identical after update",
+            )
         self.open_today()
         counts = state.get("today_counts", [6, 1, 5])
         today = self.wait_today_counts(
