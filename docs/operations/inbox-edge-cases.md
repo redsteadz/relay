@@ -380,10 +380,13 @@ unchanged light palette.
 
 The `tab-probe` group runs 10 fresh-launch trials (override with `RELAY_TAB_PROBE_TRIALS`): save
 two notifications, relaunch, and tap Settings as soon as both rows appear, then check the crash
-buffer for a new Relay crash. It writes `probe-summary.txt` with the per-trial pass/crash count and
-saves the crash buffer and exit info for each crashed trial. It is expected to fail on builds with
-the Fabric `RetryableMountingLayerException: Unable to find viewState for tag 162` tab-switch crash
-and pass 10/10 once that is fixed.
+buffer for a new Relay crash. On a clean run it confirms the Settings screen loaded (Appearance and
+Storage present), captures the screen and UI tree, and checks the Inbox tab icon is still in the UI
+tree and visibly drawn while Settings is open; a missing Inbox icon fails the trial. It writes
+`probe-summary.txt` with per-trial pass/crash/missing-icon/miss counts and saves screenshots, UI
+trees, crash buffers and exit info for evidence. It is expected to fail on builds with the Fabric
+`RetryableMountingLayerException: Unable to find viewState for tag 162` tab-switch crash and pass
+10/10 with a visible Inbox icon once the fix is in.
 
 Not exercised on the emulator by this script: custom date ranges (the UI exposes Today, This week
 and This month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows

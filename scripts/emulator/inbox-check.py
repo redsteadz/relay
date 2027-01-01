@@ -2062,6 +2062,80 @@ VALUES
 """,
         )
 
+    def inbox_tab_icon_check(self, name: str) -> tuple[bool, str]:
+        """Check the Inbox tab icon exists in the UI tree and is visibly drawn on screen."""
+        directory = self.out / "evidence" / self.current_group
+        (directory / "screenshots").mkdir(parents=True, exist_ok=True)
+        (directory / "ui").mkdir(parents=True, exist_ok=True)
+        png = directory / "screenshots" / f"{name}.png"
+        with png.open("wb") as handle:
+            subprocess.run(
+                ["adb", "-s", SERIAL, "exec-out", "screencap", "-p"],
+                stdout=handle,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+        xml = self.dump_xml()
+        (directory / "ui" / f"{name}.xml").write_text(xml, encoding="utf-8")
+        tab_bounds = None
+        for node in self.nodes(xml):
+            if node.attrib.get("content-desc") != "Inbox":
+                continue
+            bounds = parse_bounds(node)
+            if bounds is not None and bounds[1] >= 1900:
+                tab_bounds = bounds
+                break
+        if tab_bounds is None:
+            return False, "Inbox tab missing from the UI tree"
+        icon_bounds = None
+        for node in self.nodes(xml):
+            node_class = node.attrib.get("class", "")
+            if "SvgView" not in node_class and "ImageView" not in node_class:
+                continue
+            bounds = parse_bounds(node)
+            if bounds is None:
+                continue
+            if (
+                bounds[0] >= tab_bounds[0]
+                and bounds[2] <= tab_bounds[2]
+                and bounds[1] >= tab_bounds[1]
+                and bounds[3] <= tab_bounds[3]
+                and bounds[2] > bounds[0]
+                and bounds[3] > bounds[1]
+            ):
+                if icon_bounds is None or (
+                    (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
+                    > (icon_bounds[2] - icon_bounds[0]) * (icon_bounds[3] - icon_bounds[1])
+                ):
+                    icon_bounds = bounds
+        if icon_bounds is None:
+            return False, "Inbox tab has no icon view in the UI tree"
+        try:
+            from PIL import Image
+        except ImportError as error:  # pragma: no cover - Pillow is in the QA environment
+            raise CheckFailure("Pillow is required for screenshot colour checks") from error
+        image = Image.open(png).convert("RGB")
+        background_counts: dict[tuple[int, int, int], int] = {}
+        for y in range(tab_bounds[1], tab_bounds[3]):
+            for x in range(tab_bounds[0], tab_bounds[2]):
+                pixel = image.getpixel((x, y))
+                background_counts[pixel] = background_counts.get(pixel, 0) + 1
+        background = max(background_counts, key=background_counts.get)
+        drawn = 0
+        total = 0
+        for y in range(icon_bounds[1], icon_bounds[3]):
+            for x in range(icon_bounds[0], icon_bounds[2]):
+                pixel = image.getpixel((x, y))
+                total += 1
+                if max(
+                    abs(pixel[0] - background[0]),
+                    abs(pixel[1] - background[1]),
+                    abs(pixel[2] - background[2]),
+                ) > 24:
+                    drawn += 1
+        detail = f"Inbox tab icon drawn: {drawn}/{total} px at {icon_bounds}"
+        return drawn >= 200, detail
+
     def group_tab_probe(self) -> None:
         """Repeat the two-row immediate Settings tap probe and count crashes."""
         trials = int(os.environ.get("RELAY_TAB_PROBE_TRIALS", "10"))
@@ -2133,12 +2207,29 @@ VALUES
                             xml = self.dump_xml()
                             activity = self.adb_quiet("shell", "dumpsys activity activities | grep -m1 ResumedActivity")
                             alive = self.adb_quiet("shell", "pidof com.redsteadz.relay").strip()
-                            if bool(alive) and "com.redsteadz.relay" in activity and "Settings" in xml:
-                                outcome = "pass"
-                                detail = "Settings opened without a crash"
+                            if (
+                                bool(alive)
+                                and "com.redsteadz.relay" in activity
+                                and "Appearance" in xml
+                                and "Storage" in xml
+                            ):
+                                icon_ok, icon_detail = self.inbox_tab_icon_check(
+                                    f"trial-{trial}-settings"
+                                )
+                                if icon_ok:
+                                    outcome = "pass"
+                                    detail = f"Settings opened without a crash; {icon_detail}"
+                                    self.log(f"PASS tab-probe-{trial} inbox icon: {icon_detail}")
+                                else:
+                                    outcome = "missing-icon"
+                                    detail = icon_detail
+                                    self.log(f"FAIL tab-probe-{trial} inbox icon: {icon_detail}")
                             else:
                                 outcome = "miss"
-                                detail = f"Relay alive={bool(alive)} activity={activity.strip()!r}"
+                                detail = (
+                                    f"Relay alive={bool(alive)} activity={activity.strip()!r} "
+                                    f"Settings screen markers present={"Appearance" in xml and "Storage" in xml}"
+                                )
             except Exception as error:  # noqa: BLE001 - one trial's harness issue must not stop the probe
                 outcome = "error"
                 detail = repr(error)
@@ -2147,18 +2238,25 @@ VALUES
             results.append((trial, outcome, detail))
         self.current_group = "tab-probe"
         crashes = sum(1 for _, outcome, _ in results if outcome == "crash")
+        missing_icons = sum(1 for _, outcome, _ in results if outcome == "missing-icon")
+        misses = sum(1 for _, outcome, _ in results if outcome in ("miss", "error"))
         passes = sum(1 for _, outcome, _ in results if outcome == "pass")
         summary = (
-            f"TABPROBE SUMMARY: trials={trials} crashes={crashes} passes={passes}\n"
+            f"TABPROBE SUMMARY: trials={trials} crashes={crashes} missing_icons={missing_icons} "
+            f"misses={misses} passes={passes}\n"
             + "\n".join(f"{trial}\t{outcome}\t{detail}" for trial, outcome, detail in results)
             + "\n"
         )
         (self.out / "probe-summary.txt").write_text(summary, encoding="utf-8")
-        self.log(f"TABPROBE SUMMARY: trials={trials} crashes={crashes} passes={passes}")
+        self.log(
+            f"TABPROBE SUMMARY: trials={trials} crashes={crashes} missing_icons={missing_icons} "
+            f"misses={misses} passes={passes}"
+        )
         self.require(
-            crashes == 0 and passes == trials,
+            crashes == 0 and missing_icons == 0 and misses == 0 and passes == trials,
             "tab probe",
-            f"{crashes} crash(es), {passes}/{trials} clean Settings opens",
+            f"{crashes} crash(es), {missing_icons} missing icon(s), {misses} miss(es), "
+            f"{passes}/{trials} clean Settings opens with visible Inbox icon",
         )
 
     def group_settings_dark(self) -> None:
