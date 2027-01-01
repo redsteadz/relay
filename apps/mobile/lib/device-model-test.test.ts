@@ -85,7 +85,7 @@ describe("testing a configured model", () => {
 
   it.each<[number, DeviceModelTestFailure]>([
     [401, "bad-key"],
-    [403, "bad-key"],
+    [403, "forbidden"],
     [402, "no-credit"],
     [404, "wrong-address-or-model"],
     [400, "wrong-address-or-model"],
@@ -118,6 +118,31 @@ describe("testing a configured model", () => {
     expect(unreachable).toMatchObject({ reason: "unreachable", status: "failed" });
   });
 
+  it("keeps the timeout running until the whole reply arrives", async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slowBody = new Response(
+      new ReadableStream({
+        start(controller) {
+          timer = setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode("{}"));
+            controller.close();
+          }, 500);
+        },
+        cancel() {
+          if (timer !== undefined) clearTimeout(timer);
+        },
+      }),
+      { status: 200 },
+    );
+    const started = Date.now();
+    const result = await testDeviceSemanticModel(CHAT_CONFIG, {
+      fetcher: () => Promise.resolve(slowBody),
+      timeoutMs: 25,
+    });
+    expect(result).toMatchObject({ reason: "timed-out", status: "failed" });
+    expect(Date.now() - started).toBeLessThan(400);
+  });
+
   it.each([
     ["both protocols", CHAT_CONFIG],
     ["decision engines", DECISION_CONFIG],
@@ -147,6 +172,7 @@ describe("testing a configured model", () => {
   it("explains every failure without returning raw endpoint text", () => {
     for (const reason of [
       "bad-key",
+      "forbidden",
       "invalid-config",
       "invalid-response",
       "no-credit",

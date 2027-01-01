@@ -27,6 +27,8 @@ import {
   systemOneRequestBody,
 } from "@relay/domain";
 
+import { ModelDeadline } from "./model-deadline";
+
 const TEST_CLAUSE: NonNullable<FilterPlan["semantic"]> = {
   allowedFields: ["subject"],
   minimumConfidence: 0.8,
@@ -41,6 +43,7 @@ export const DEVICE_MODEL_TEST_TIMEOUT_MS = 8_000;
 
 export type DeviceModelTestFailure =
   | "bad-key"
+  | "forbidden"
   | "invalid-config"
   | "invalid-response"
   | "no-credit"
@@ -73,7 +76,10 @@ function failure(
 }
 
 function httpFailure(status: number): DeviceModelTestFailure {
-  if (status === 401 || status === 403) return "bad-key";
+  if (status === 401) return "bad-key";
+  // 403 is not the same as a rejected key: the key may be valid but not allowed to use this model,
+  // or the provider or a proxy may be blocking the request.
+  if (status === 403) return "forbidden";
   if (status === 402) return "no-credit";
   if (status === 429) return "rate-limited";
   if (status === 400 || status === 404 || status === 405 || status === 422) {
@@ -112,43 +118,42 @@ export async function testDeviceSemanticModel(
   const route = settings.protocol === "system-one" ? "/systemone" : "/chat/completions";
 
   const fetcher = options.fetcher ?? fetch;
-  const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    options.timeoutMs ?? DEVICE_MODEL_TEST_TIMEOUT_MS,
-  );
-
+  const deadline = new ModelDeadline(options.timeoutMs ?? DEVICE_MODEL_TEST_TIMEOUT_MS);
   let response: Response;
-  try {
-    response = await fetcher(`${endpoint.baseUrl}${route}`, {
-      body: JSON.stringify(body),
-      headers: {
-        "content-type": "application/json",
-        ...(settings.apiKey === undefined ? {} : { authorization: `Bearer ${settings.apiKey}` }),
-      },
-      method: "POST",
-      signal: controller.signal,
-    });
-  } catch {
-    return failure(startedAt, controller.signal.aborted ? "timed-out" : "unreachable");
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  if (!response.ok) {
-    try {
-      await response.body?.cancel();
-    } catch {
-      // The status already answers the test; a failed cleanup changes nothing.
-    }
-    return failure(startedAt, httpFailure(response.status), response.status);
-  }
-
   let text: string;
   try {
-    text = await response.text();
-  } catch {
-    return failure(startedAt, controller.signal.aborted ? "timed-out" : "unreachable");
+    const head = await deadline.race(() =>
+      fetcher(`${endpoint.baseUrl}${route}`, {
+        body: JSON.stringify(body),
+        headers: {
+          "content-type": "application/json",
+          ...(settings.apiKey === undefined ? {} : { authorization: `Bearer ${settings.apiKey}` }),
+        },
+        method: "POST",
+        signal: deadline.signal,
+      }),
+    );
+    if (head.kind !== "ok") {
+      const timedOut = head.kind === "aborted" || deadline.aborted;
+      return failure(startedAt, timedOut ? "timed-out" : "unreachable");
+    }
+    response = head.value;
+    deadline.watchBody(response);
+
+    if (!response.ok) {
+      deadline.cancel(response);
+      // The status already answers the test; a failed cleanup changes nothing.
+      return failure(startedAt, httpFailure(response.status), response.status);
+    }
+
+    const reply = await deadline.race(() => response.text());
+    if (reply.kind !== "ok") {
+      const timedOut = reply.kind === "aborted" || deadline.aborted;
+      return failure(startedAt, timedOut ? "timed-out" : "unreachable", response.status);
+    }
+    text = reply.value;
+  } finally {
+    deadline.dispose();
   }
   if (text.length > MAX_SEMANTIC_RESPONSE_BYTES) {
     return failure(startedAt, "invalid-response", response.status);
@@ -174,6 +179,8 @@ export function deviceModelTestFailureExplanation(reason: DeviceModelTestFailure
   switch (reason) {
     case "bad-key":
       return "The endpoint rejected the key. Check the key saved for this model.";
+    case "forbidden":
+      return "The provider refused access (403). The key may not be allowed to use this model, or the request may be blocked.";
     case "invalid-config":
       return "That address, model or key cannot be used. Check each field.";
     case "invalid-response":

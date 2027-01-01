@@ -270,4 +270,31 @@ describe("every failure leaves the capture alone", () => {
     });
     expect(result.refusal).toBe("timed-out");
   });
+
+  it("keeps the timeout running until the whole reply arrives", async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slowBody = new Response(
+      new ReadableStream({
+        start(controller) {
+          timer = setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode("{}"));
+            controller.close();
+          }, 500);
+        },
+        cancel() {
+          if (timer !== undefined) clearTimeout(timer);
+        },
+      }),
+      { status: 200 },
+    );
+    const started = Date.now();
+    const result = await evaluateDeviceSemanticClause(clause(), ITEM, CONFIG, {
+      fetcher: () => Promise.resolve(slowBody),
+      timeoutMs: 25,
+    });
+    expect(result.decision).toBe("undecided");
+    expect(result.refusal).toBe("timed-out");
+    expect(result.disclosure?.host).toBe("192.168.1.10");
+    expect(Date.now() - started).toBeLessThan(400);
+  });
 });

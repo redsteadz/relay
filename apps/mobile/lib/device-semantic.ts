@@ -27,6 +27,7 @@ import {
   type FilterPlan,
   type SemanticDisclosure,
 } from "@relay/contracts";
+import { ModelDeadline } from "./model-deadline";
 import {
   MAX_SEMANTIC_RESPONSE_BYTES,
   minimizeSemanticDisclosure,
@@ -111,39 +112,52 @@ export async function evaluateDeviceSemanticClause(
   const sent = { disclosure, host: endpoint.host, model: settings.model };
 
   const fetcher = options.fetcher ?? fetch;
-  const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    options.timeoutMs ?? DEVICE_SEMANTIC_TIMEOUT_MS,
-  );
-
+  const deadline = new ModelDeadline(options.timeoutMs ?? DEVICE_SEMANTIC_TIMEOUT_MS);
   let response: Response;
+  let text: string;
   try {
-    response = await fetcher(`${endpoint.baseUrl}${route}`, {
-      body: JSON.stringify(body),
-      headers: {
-        "content-type": "application/json",
-        // A local server usually wants no credential, and sending an empty bearer to one that does
-        // not expect it is a good way to be refused.
-        ...(settings.apiKey === undefined ? {} : { authorization: `Bearer ${settings.apiKey}` }),
-      },
-      method: "POST",
-      signal: controller.signal,
-    });
-  } catch {
-    // Deliberately opaque: the cause carries the endpoint, which is the reader's own network
-    // topology and has no business in an outcome this module returns.
-    return {
-      ...undecided(controller.signal.aborted ? "timed-out" : "endpoint-unreachable"),
-      disclosure: sent,
-    };
+    const head = await deadline.race(() =>
+      fetcher(`${endpoint.baseUrl}${route}`, {
+        body: JSON.stringify(body),
+        headers: {
+          "content-type": "application/json",
+          // A local server usually wants no credential, and sending an empty bearer to one that
+          // does not expect it is a good way to be refused.
+          ...(settings.apiKey === undefined ? {} : { authorization: `Bearer ${settings.apiKey}` }),
+        },
+        method: "POST",
+        signal: deadline.signal,
+      }),
+    );
+    if (head.kind !== "ok") {
+      // Deliberately opaque: the cause carries the endpoint, which is the reader's own network
+      // topology and has no business in an outcome this module returns.
+      const timedOut = head.kind === "aborted" || deadline.aborted;
+      return {
+        ...undecided(timedOut ? "timed-out" : "endpoint-unreachable"),
+        disclosure: sent,
+      };
+    }
+    response = head.value;
+    deadline.watchBody(response);
+    if (!response.ok) {
+      deadline.cancel(response);
+      return { ...undecided("rejected"), disclosure: sent };
+    }
+
+    const reply = await deadline.race(() => response.text());
+    if (reply.kind !== "ok") {
+      const timedOut = reply.kind === "aborted" || deadline.aborted;
+      return {
+        ...undecided(timedOut ? "timed-out" : "endpoint-unreachable"),
+        disclosure: sent,
+      };
+    }
+    text = reply.value;
   } finally {
-    clearTimeout(timeout);
+    deadline.dispose();
   }
 
-  if (!response.ok) return { ...undecided("rejected"), disclosure: sent };
-
-  const text = await response.text();
   // Bounded before parsing. A reply larger than this is not a decision whatever it claims to be,
   // and a local endpoint is exactly where an accidental model dump would arrive from.
   if (text.length > MAX_SEMANTIC_RESPONSE_BYTES) {
