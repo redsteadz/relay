@@ -2258,7 +2258,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
           "SELECT COUNT(*) AS count FROM filing_waiting WHERE tenant_id = ? AND source_item_id = ?",
           [TENANT, CAPTURE],
         ),
-      ).toEqual({ count: 1 });
+      ).toEqual({ count: 0 });
 
       shared.getArchiveEnvelopes.mockResolvedValue([envelopeItem(CAPTURE, "Receipt body")]);
       await runLocalFilingPass();
@@ -2268,6 +2268,71 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         method: "semantic",
         superseded_at: null,
       });
+    } finally {
+      close();
+    }
+  });
+
+  it("does not let unreadable captures block retrying a readable one", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      for (let index = 1; index <= 9; index += 1) {
+        await insertCapture(store, {}, captureId(index), `2027-01-01T10:00:0${index}.000Z`);
+      }
+      // 2..9 (the newest eight) have no readable envelope; 1 is readable.
+      shared.getArchiveEnvelopes.mockImplementation(
+        (entries: { id: string; profileId: string }[]) =>
+          Promise.resolve(
+            entries
+              .filter((entry) => entry.id === captureId(1))
+              .map((entry) => envelopeItem(entry.id)),
+          ),
+      );
+      shared.readConfig.mockResolvedValue({
+        activeSince: NOW,
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      const work = await createLocalCategory(store, TENANT, { slug: "sto", name: "Sto" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Alpha",
+          intent: "Receipts from my bank over 50 USD",
+          categoryId: work.id,
+        },
+        () => NOW,
+      );
+      const asked: string[][] = [];
+      let up = false;
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          asked.push(pending.map((entry) => entry.capture.sourceItemId.slice(-2)));
+          return Promise.resolve({
+            decisions: new Map(
+              pending.map((entry) => [
+                entry.capture.sourceItemId,
+                new Map([[entry.filterRuleId, up ? ("match" as const) : ("undecided" as const)]]),
+              ]),
+            ),
+            evaluated: pending.length,
+          });
+        },
+      );
+
+      await runLocalFilingPass();
+      up = true;
+      for (let index = 0; index < 3; index += 1) await runLocalFilingPass();
+      expect(asked).toEqual([["01"], ["01"]]);
+      expect(
+        await store.getAllAsync<{ source_item_id: string }>(
+          "SELECT source_item_id FROM filing_waiting WHERE tenant_id = ?",
+          [TENANT],
+        ),
+      ).toEqual([]);
     } finally {
       close();
     }

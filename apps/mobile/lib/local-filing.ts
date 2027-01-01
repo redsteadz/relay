@@ -697,10 +697,18 @@ async function fileProfile(
         return profile.readArchiveIds.has(archiveId);
       })
       .map((capture) => capture.sourceItemId);
-    const pendingWrites: PendingFiling[] = pending.map((entry) => ({
-      filterRuleId: entry.filterRuleId,
-      sourceItemId: entry.capture.sourceItemId,
-    }));
+    // An unreadable capture gets no waiting row: it stays unmarked, so the next pass reads it again
+    // without taking one of the few slots that waiting captures share.
+    const pendingWrites: PendingFiling[] = pending
+      .filter((entry) =>
+        profile.readArchiveIds.has(
+          profile.archiveBySource.get(entry.capture.sourceItemId) ?? entry.capture.sourceItemId,
+        ),
+      )
+      .map((entry) => ({
+        filterRuleId: entry.filterRuleId,
+        sourceItemId: entry.capture.sourceItemId,
+      }));
     if (settledIds.length > 0 || pendingWrites.length > 0) {
       try {
         await recordFilingProgress(database, profileId, settledIds, pendingWrites, rulesKey, now);
