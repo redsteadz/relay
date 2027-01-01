@@ -6,8 +6,11 @@ import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceC
 import { authorizeNamedApplications } from "@/features/device-capture/hooks/authorizeNamedApplications";
 import { withdrawThenSave } from "@/features/silence/api/silenceSnapshot";
 import { silenceQueryKeys } from "@/features/silence/hooks/useNotificationSilence";
+import { deleteDemoFilterRule } from "@/lib/demo/relay-api";
+import { demoModeEnabled } from "@/lib/demo/mode";
 import { runLocalFilingPass } from "@/lib/local-filing";
 import {
+  deleteLocalFilterRule,
   listLocalFilterRevisions,
   localStoreSupported,
   openLocalStore,
@@ -106,11 +109,35 @@ export function useFilterRules(
       await queryClient.invalidateQueries({ queryKey: silenceQueryKeys.state(userId) });
     },
   });
+  const canDelete = isLocal || demoModeEnabled();
+  const remove = useMutation({
+    mutationFn: async (seriesId: string) => {
+      if (isLocal) {
+        const database = await openLocalStore();
+        await deleteLocalFilterRule(database, localTenantId, seriesId);
+        return;
+      }
+      if (demoModeEnabled()) {
+        await deleteDemoFilterRule(seriesId);
+        return;
+      }
+      throw new Error("Deleting rules is not available for this account.");
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKey(tenantKey) });
+      await queryClient.invalidateQueries({ queryKey: silenceQueryKeys.state(userId) });
+    },
+  });
 
   const revisions = query.data ?? [];
   return {
     available,
+    canDelete,
+    clearDeleteError: remove.reset,
     clearSaveError: save.reset,
+    deleteError: remove.error,
+    deleteRule: remove.mutateAsync,
+    deleting: remove.isPending,
     historyFor: (seriesId: string) => filterRevisionHistory(revisions, seriesId),
     isLoading: query.isFetching && query.data === undefined,
     loadError: query.error,

@@ -172,20 +172,22 @@ export async function latestDeviceFailuresByRule(
     sinceFilter = " AND d.created_at >= ?";
     params.push(options.since);
   }
+  // Rank each rule's rows once instead of running a correlated subquery per row: on a phone with
+  // thousands of disclosures the old query took seconds every time Rules gained focus.
   const rows = await database.getAllAsync<StoredDeviceDisclosure>(
     `SELECT ${DISCLOSURE_COLUMNS}
-       FROM ai_disclosures d
-      WHERE d.tenant_id = ?
-        AND d.failure_reason IS NOT NULL
-        AND d.filter_rule_id IS NOT NULL
-        AND d.rowid = (
-          SELECT x.rowid
-            FROM ai_disclosures x
-           WHERE x.tenant_id = d.tenant_id
-             AND x.filter_rule_id = d.filter_rule_id
-           ORDER BY x.created_at DESC, x.rowid DESC
-           LIMIT 1
-        )${sinceFilter}`,
+       FROM (
+         SELECT ${DISCLOSURE_COLUMNS},
+                ROW_NUMBER() OVER (
+                  PARTITION BY filter_rule_id
+                  ORDER BY created_at DESC, rowid DESC
+                ) AS rule_rank
+           FROM ai_disclosures
+          WHERE tenant_id = ?
+            AND filter_rule_id IS NOT NULL
+       ) d
+      WHERE d.rule_rank = 1
+        AND d.failure_reason IS NOT NULL${sinceFilter}`,
     params,
   );
   return new Map(

@@ -97,7 +97,6 @@ export function modelActivityEntries(
       icon: "brain",
       id: `model-${row.id}`,
       kind: "model",
-      note: "Field names only. Prompts and message text are never recorded.",
       occurredAt: row.created_at,
       tags: [decisionTag(row.decision)],
       title: ruleName === undefined ? view.purpose : `${ruleName} · model call`,
@@ -210,11 +209,10 @@ export function serverActivityEntries(entries: readonly ActivityEntry[]): BentoA
     if (entry.kind === "disclosure") {
       return {
         detail: `${entry.provider} · ${entry.model}`,
-        fields: entry.fields,
+        ...(entry.fields.length === 0 ? {} : { fields: entry.fields }),
         icon: "brain",
         id: `server-${entry.id}`,
         kind: "model",
-        note: "Field names and purpose only. The prompt and the source content are never recorded.",
         occurredAt: entry.occurredAt,
         title: entry.title,
         tone: "lilac",

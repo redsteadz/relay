@@ -116,16 +116,7 @@ export default function ActivityScreen() {
     void server.refresh().catch(reportActivityUiFailure);
   }
 
-  const header = (
-    <>
-      <BentoActivityTopBar onBack={() => router.back()} />
-      <AppText style={{ color: bento.muted }} variant="caption">
-        {usingLocal
-          ? "What Relay did on this phone. No account needed."
-          : "Everything Relay has recorded for this account."}
-      </AppText>
-    </>
-  );
+  const header = <BentoActivityTopBar onBack={() => router.back()} />;
 
   if (session === null && !usingLocal) {
     return (

@@ -1,37 +1,30 @@
 import type { FilterRuleVersion } from "@relay/contracts";
 import { router } from "expo-router";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Icon } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText } from "@/components/ui";
-import { BentoConfirmDialog } from "@/features/categories/components/BentoConfirmDialog";
 import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
 import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
-import { RuleRow } from "@/features/filters/components/RuleRow";
-import {
-  BentoRuleErrorBanner,
-  BentoRuleLoadingRows,
-  BentoRuleNote,
-  BentoRuleStateCard,
-} from "@/features/filters/components/BentoRuleStates";
+import { BentoRuleRow } from "@/features/filters/components/BentoRuleRow";
+import { RuleErrorBanner, RuleNotice } from "@/features/filters/components/RuleNotice";
 import { useFilterRules } from "@/features/filters/hooks/useFilterRules";
 import {
   filterDraftFor,
   filterSaveErrorMessage,
   filterSaveRequest,
 } from "@/features/filters/models/filterPresentation";
+import { ruleApplicationIds } from "@/features/filters/models/rulePresentation";
 import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
 import { BentoCenterState } from "@/features/inbox/components/bento/BentoCenterState";
 import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
+import { useArchiveVisuals } from "@/features/inbox/hooks/useArchiveVisuals";
 import { useRuleModelErrors } from "@/features/privacy/hooks/useDeviceModelErrors";
 import { useAuth } from "@/lib/auth-context";
 import { reportUnexpectedUiError } from "@/lib/observability";
-import { fontFamilies, useRelayTheme } from "@/theme";
-
-const EVALUATION_NOTE =
-  "Checks on this phone run first. A rule reaches a model only for a clause those checks cannot decide, and only if you have set one up.";
+import { useRelayTheme } from "@/theme";
 
 function reportRuleUiFailure(error: unknown, operation: string): void {
   reportUnexpectedUiError(error, "ui.filter_rule_operation_failed", {
@@ -41,29 +34,93 @@ function reportRuleUiFailure(error: unknown, operation: string): void {
   });
 }
 
-/**
- * The rules deciding what happens to a capture, in Lagoon.
- *
- * Each card states the rule as the conditional it compiles to, so what is read is what runs. Only
- * pausing switches in place; changing a rule appends a version, so it opens the editor. A failed
- * pause keeps the dialog open with the reason instead of closing silently.
- */
+function RuleLoadingRows() {
+  const theme = useRelayTheme();
+  const { bento, borders, radii, sizes, spacing } = theme.relay;
+  return (
+    <View
+      accessibilityLabel="Loading rules"
+      accessibilityRole="progressbar"
+      style={{ gap: spacing.sm }}
+    >
+      {[0, 1, 2].map((index) => (
+        <View
+          key={index}
+          style={{
+            alignItems: "center",
+            backgroundColor: bento.surface,
+            borderColor: bento.line,
+            borderRadius: radii.xl,
+            borderWidth: borders.hairline,
+            flexDirection: "row",
+            gap: spacing.sm,
+            opacity: index === 2 ? 0.7 : 1,
+            padding: spacing.md,
+          }}
+        >
+          <View
+            style={{
+              backgroundColor: bento.surfaceSoft,
+              borderRadius: radii.md,
+              height: sizes.tile,
+              width: sizes.tile,
+            }}
+          />
+          <View style={{ flex: 1, gap: spacing.xs }}>
+            <View
+              style={{
+                backgroundColor: bento.surfaceSoft,
+                borderRadius: radii.xs,
+                height: spacing.md,
+                width: "52%",
+              }}
+            />
+            <View
+              style={{
+                backgroundColor: bento.surfaceSoft,
+                borderRadius: radii.pill,
+                height: spacing.md,
+                width: spacing.xxl + spacing.xl,
+              }}
+            />
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function StateCard({ children }: { children: ReactNode }) {
+  const theme = useRelayTheme();
+  const { bento, borders, radii } = theme.relay;
+  return (
+    <View
+      style={{
+        backgroundColor: bento.surface,
+        borderColor: bento.line,
+        borderRadius: radii.xl,
+        borderWidth: borders.hairline,
+        overflow: "hidden",
+      }}
+    >
+      {children}
+    </View>
+  );
+}
+
 export default function AutomationsScreen() {
   const theme = useRelayTheme();
   const insets = useSafeAreaInsets();
-  const { bento, layout, radii, sizes, spacing } = theme.relay;
+  const { bento, borders, interaction, layout, radii, sizes, spacing } = theme.relay;
   const scale = useBentoScale();
   const { client, session } = useAuth();
   const mode = useDeviceCaptureMode();
   const filters = useFilterRules(client, session?.user.id, session?.access_token);
   const categories = useCategoryManagement(client, session?.user.id);
   const modelErrors = useRuleModelErrors(mode.tenantId);
-  const [disableTarget, setDisableTarget] = useState<FilterRuleVersion>();
-  const [disableError, setDisableError] = useState<string>();
-  const [infoOpen, setInfoOpen] = useState(false);
+  const [togglingId, setTogglingId] = useState<string>();
+  const [toggleError, setToggleError] = useState<string>();
 
-  // Resolved once for the whole list rather than per row: a rule names a category by id, and a row
-  // that cannot say where a capture lands is much less useful.
   const namedCategories = useMemo(() => {
     const named = new Map<string, { name: string; slug: string }>();
     for (const category of [
@@ -76,108 +133,104 @@ export default function AutomationsScreen() {
     return named;
   }, [categories.activeCustom, categories.archivedCustom, categories.systemCategories]);
 
-  const active = filters.rules.filter((rule) => rule.enabled).length;
+  const appIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const rule of filters.rules) {
+      for (const id of ruleApplicationIds(rule)) ids.add(id);
+    }
+    return [...ids].sort();
+  }, [filters.rules]);
+  const visuals = useArchiveVisuals(appIds);
+
+  const activeCount = filters.rules.filter((rule) => rule.enabled).length;
   const countLabel = filters.isLoading
     ? "Loading..."
     : filters.rules.length === 0
       ? "No rules yet"
-      : `${String(active)} active`;
-
-  async function applyDisable() {
-    if (disableTarget === undefined) return;
-    setDisableError(undefined);
-    try {
-      await filters.save(
-        filterSaveRequest({ ...filterDraftFor(disableTarget), enabled: !disableTarget.enabled }),
-      );
-      setDisableTarget(undefined);
-    } catch (error: unknown) {
-      reportRuleUiFailure(error, "toggleFilterRule");
-      setDisableError(filterSaveErrorMessage(error));
-    }
-  }
-
-  function refreshRules() {
-    void filters.refresh().catch((error: unknown) => {
-      reportRuleUiFailure(error, "refreshFilterRules");
-    });
-  }
+      : `${String(activeCount)} active`;
 
   function openNewRule() {
     filters.clearSaveError();
     router.push("/rules/editor");
   }
 
+  async function toggleRule(rule: FilterRuleVersion) {
+    if (filters.saving) return;
+    setToggleError(undefined);
+    setTogglingId(rule.seriesId);
+    try {
+      await filters.save(filterSaveRequest({ ...filterDraftFor(rule), enabled: !rule.enabled }));
+    } catch (error: unknown) {
+      reportRuleUiFailure(error, "toggleFilterRule");
+      setToggleError(filterSaveErrorMessage(error));
+    } finally {
+      setTogglingId(undefined);
+    }
+  }
+
   const header = (
-    <View style={{ gap: spacing.xs }}>
-      <View style={[styles.headerRow, { gap: spacing.sm }]}>
-        <View style={{ flexShrink: 1, minWidth: 0 }}>
-          <AppText accessibilityRole="header" style={{ color: bento.ink }} variant="display">
-            Rules
-          </AppText>
-          <AppText style={{ color: bento.muted }} variant="caption">
-            {countLabel}
-          </AppText>
-        </View>
-        <View style={[styles.headerActions, { gap: spacing.sm }]}>
-          <Pressable
-            accessibilityHint="Explains when a model is asked"
-            accessibilityLabel="How rules are evaluated"
-            accessibilityRole="button"
-            accessibilityState={{ expanded: infoOpen }}
-            onPress={() => setInfoOpen((open) => !open)}
-            style={({ pressed }) => [
-              styles.infoButton,
-              {
-                backgroundColor: bento.surface,
-                borderColor: bento.line,
-                borderRadius: radii.lg,
-                borderWidth: theme.relay.borders.hairline,
-                height: sizes.touchTarget,
-                opacity: pressed ? theme.relay.interaction.pressedOpacity : 1,
-                width: sizes.touchTarget,
-              },
-            ]}
-          >
-            <Icon color={bento.ink} size={scale(sizes.icon.md)} source="information-outline" />
-          </Pressable>
-          <BentoButton
-            accessibilityLabel="New rule"
-            disabled={!filters.available}
-            icon="plus"
-            label="New rule"
-            onPress={openNewRule}
-            tone="blue"
-          />
-        </View>
+    <View style={[styles.header, { gap: spacing.sm, paddingTop: spacing.sm }]}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <AppText accessibilityRole="header" style={{ color: bento.ink }} variant="display">
+          Rules
+        </AppText>
+        <AppText style={{ color: bento.muted }} variant="caption">
+          {countLabel}
+        </AppText>
       </View>
-      {infoOpen ? <BentoRuleNote text={EVALUATION_NOTE} /> : null}
+      <Pressable
+        accessibilityLabel="Settings"
+        accessibilityRole="button"
+        onPress={() => router.push("/settings")}
+        style={({ pressed }) => [
+          styles.square,
+          {
+            backgroundColor: bento.surface,
+            borderColor: bento.line,
+            borderRadius: radii.lg,
+            borderWidth: borders.hairline,
+            height: sizes.touchTarget,
+            opacity: pressed ? interaction.pressedOpacity : 1,
+            width: sizes.touchTarget,
+          },
+        ]}
+      >
+        <Icon color={bento.ink} size={scale(sizes.icon.md + 1)} source="cog-outline" />
+      </Pressable>
+      <BentoButton
+        accessibilityLabel="New rule"
+        disabled={!filters.available}
+        icon="plus"
+        label="New rule"
+        onPress={openNewRule}
+        tone="blue"
+      />
     </View>
   );
+
+  const scrollContent = [
+    styles.content,
+    {
+      gap: spacing.md,
+      maxWidth: sizes.contentMaxWidth,
+      paddingBottom: layout.screenBottom + insets.bottom,
+      paddingHorizontal: spacing.lg,
+    },
+  ];
 
   if (!filters.available) {
     return (
       <View style={[styles.root, { backgroundColor: bento.canvas, paddingTop: insets.top }]}>
-        <ScrollView
-          contentContainerStyle={[
-            styles.content,
-            {
-              gap: spacing.lg,
-              maxWidth: sizes.contentMaxWidth,
-              paddingHorizontal: spacing.lg,
-              paddingTop: spacing.sm,
-            },
-          ]}
-        >
+        <ScrollView contentContainerStyle={scrollContent}>
           {header}
-          <BentoRuleStateCard>
+          <StateCard>
             <BentoCenterState
               detail="Rules are stored on this phone. This build cannot open its local rule store."
               icon="alert-outline"
               title="Rules are unavailable"
               tone="neutral"
             />
-          </BentoRuleStateCard>
+          </StateCard>
         </ScrollView>
       </View>
     );
@@ -190,90 +243,79 @@ export default function AutomationsScreen() {
 
   return (
     <View style={[styles.root, { backgroundColor: bento.canvas, paddingTop: insets.top }]}>
-      <ScrollView
-        contentContainerStyle={[
-          styles.content,
-          {
-            gap: spacing.lg,
-            maxWidth: sizes.contentMaxWidth,
-            paddingBottom: layout.screenBottom,
-            paddingHorizontal: spacing.lg,
-            paddingTop: spacing.sm,
-          },
-        ]}
-        showsVerticalScrollIndicator={false}
-      >
+      <ScrollView contentContainerStyle={scrollContent} showsVerticalScrollIndicator={false}>
         {header}
 
-        {filters.isLoading ? <BentoRuleLoadingRows /> : null}
+        {toggleError === undefined ? null : <RuleNotice message={toggleError} />}
+
+        {filters.isLoading ? <RuleLoadingRows /> : null}
 
         {refreshFailed ? (
-          <BentoRuleErrorBanner
-            message="Relay could not refresh your rules. Showing the ones already saved."
-            onRetry={refreshRules}
+          <RuleErrorBanner
+            message="Could not refresh your rules. Showing the ones already saved."
+            onRetry={() => {
+              void filters.refresh().catch((error: unknown) => {
+                reportRuleUiFailure(error, "refreshFilterRules");
+              });
+            }}
           />
         ) : null}
 
         {firstLoadFailed ? (
-          <BentoRuleStateCard>
+          <StateCard>
             <BentoCenterState
-              actions={<BentoButton label="Try again" onPress={refreshRules} tone="ghost" />}
-              detail="Your rules are still safe. Check your connection and try again."
+              actions={
+                <BentoButton
+                  label="Try again"
+                  onPress={() => {
+                    void filters.refresh().catch((error: unknown) => {
+                      reportRuleUiFailure(error, "refreshFilterRules");
+                    });
+                  }}
+                  tone="ghost"
+                />
+              }
+              detail="Check your connection and try again."
               icon="alert-outline"
               title="Couldn't load your rules"
               tone="coral"
             />
-          </BentoRuleStateCard>
+          </StateCard>
         ) : null}
 
         {empty ? (
-          <BentoRuleStateCard>
+          <StateCard>
             <BentoCenterState
               actions={
-                <BentoButton icon="plus" label="New rule" onPress={openNewRule} tone="primary" />
+                <BentoButton icon="plus" label="New rule" onPress={openNewRule} tone="blue" />
               }
-              detail="Describe a rule in plain language. Relay shows how it compiles, a dry run, and what a model would see before you save."
+              detail="Pick apps and write one sentence."
               icon="filter-variant"
               title="No rules yet"
               tone="blue"
             />
-          </BentoRuleStateCard>
+          </StateCard>
         ) : null}
 
         {filters.rules.length === 0 ? null : (
           <View style={{ gap: spacing.sm }}>
-            <View style={[styles.sectionLabel, { gap: spacing.sm }]}>
-              <AppText
-                accessibilityRole="header"
-                style={{ color: bento.muted, fontFamily: fontFamilies.bodyStrong }}
-                variant="caption"
-              >
-                Your rules
-              </AppText>
-              <AppText style={{ color: bento.muted }} variant="caption">
-                {String(filters.rules.length)}
-              </AppText>
-            </View>
             {filters.rules.map((rule) => {
               const category =
                 rule.categoryId === undefined ? undefined : namedCategories.get(rule.categoryId);
               return (
-                <RuleRow
-                  busy={filters.saving}
-                  {...(category === undefined
-                    ? {}
-                    : { categoryName: category.name, categorySlug: category.slug })}
-                  history={filters.historyFor(rule.seriesId)}
+                <BentoRuleRow
+                  applicationIds={ruleApplicationIds(rule)}
+                  busy={filters.saving || togglingId === rule.seriesId}
+                  categoryName={category?.name}
+                  icons={visuals.icons}
                   key={rule.seriesId}
+                  labels={visuals.labels}
                   modelError={modelErrors.get(rule.id)}
                   onOpen={() => {
                     filters.clearSaveError();
                     router.push({ params: { seriesId: rule.seriesId }, pathname: "/rules/editor" });
                   }}
-                  onToggleEnabled={() => {
-                    setDisableError(undefined);
-                    setDisableTarget(rule);
-                  }}
+                  onToggleEnabled={() => void toggleRule(rule)}
                   revision={rule}
                 />
               );
@@ -281,43 +323,13 @@ export default function AutomationsScreen() {
           </View>
         )}
       </ScrollView>
-
-      <BentoConfirmDialog
-        confirmLabel={disableTarget?.enabled === true ? "Pause rule" : "Enable rule"}
-        detail={
-          disableTarget?.enabled === true
-            ? "While this rule is paused, messages it filed move to Unfiled unless another rule matches them. Enable it again to file them back. Messages in archived categories stay where they are."
-            : "This rule starts filing again, including saved messages that match it, unless another rule matches them first. Messages in archived categories stay where they are."
-        }
-        errorMessage={disableError}
-        loading={filters.saving}
-        onCancel={() => {
-          if (!filters.saving) setDisableTarget(undefined);
-        }}
-        onConfirm={() => void applyDisable()}
-        title={disableTarget?.enabled === true ? "Pause this rule?" : "Enable this rule?"}
-        visible={disableTarget !== undefined}
-      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   content: { alignSelf: "center", width: "100%" },
-  headerActions: { alignItems: "center", flexDirection: "row", flexWrap: "wrap" },
-  headerRow: {
-    alignItems: "flex-start",
-    flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "space-between",
-    width: "100%",
-  },
-  infoButton: { alignItems: "center", justifyContent: "center" },
+  header: { alignItems: "center", flexDirection: "row", width: "100%" },
   root: { flex: 1 },
-  sectionLabel: {
-    alignItems: "center",
-    flexDirection: "row",
-    justifyContent: "space-between",
-    width: "100%",
-  },
+  square: { alignItems: "center", justifyContent: "center" },
 });

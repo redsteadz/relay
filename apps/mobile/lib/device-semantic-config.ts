@@ -2,6 +2,8 @@ import { deviceSemanticConfigSchema, type DeviceSemanticConfig } from "@relay/co
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 
+import { logMobileError } from "./observability";
+
 /**
  * The model endpoint this device uses, and its key if it needs one.
  *
@@ -198,11 +200,24 @@ export async function clearDeviceSemanticConfig(tenantId: string): Promise<void>
     for (const key of keys) volatileWebConfigs.delete(key);
     return;
   }
+  let failure: unknown;
   for (const key of keys) {
     try {
       await SecureStore.deleteItemAsync(key);
-    } catch {
-      // Already gone is the outcome this was asked for.
+    } catch (error: unknown) {
+      // Keep trying the other key so a partial removal never leaves a stale saved timestamp; the
+      // caller still needs to know removal failed, or the UI would claim the model was removed.
+      failure ??= error;
     }
+  }
+  if (failure !== undefined) {
+    logMobileError("device.semantic_config_clear_failed", failure, {
+      code: "DEVICE_MODEL_REMOVE_FAILED",
+      integration: "expo-secure-store",
+      operation: "clearDeviceSemanticConfig",
+    });
+    throw failure instanceof Error
+      ? failure
+      : new Error("Device model removal failed", { cause: failure });
   }
 }

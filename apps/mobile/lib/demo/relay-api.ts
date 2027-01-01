@@ -307,6 +307,17 @@ function compileFilter(body: unknown): DemoApiResponse {
   };
 }
 
+/** Demo stand-in for deleting a rule series, used by the Rules screen in demo mode. */
+export async function deleteDemoFilterRule(seriesId: string): Promise<void> {
+  await demoDatabase.ready();
+  const rows = demoDatabase.rows("filter_rules");
+  const kept = rows.filter((row) => row.series_id !== seriesId);
+  if (kept.length === rows.length) return;
+  demoDatabase.replace("filter_rules", kept);
+  appendAudit("filter.rule_deleted", { seriesId });
+  demoDatabase.touch();
+}
+
 export async function demoRelayApi(
   path: string,
   init: { body?: unknown; method?: "DELETE" | "GET" | "PATCH" | "POST" | "PUT" },

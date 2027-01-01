@@ -32,6 +32,7 @@ export function useDeviceModel(tenantId: string | undefined) {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
+  const [removeError, setRemoveError] = useState<string>();
   const [agreementError, setAgreementError] = useState<unknown>(null);
 
   const refresh = useCallback(async () => {
@@ -56,27 +57,18 @@ export function useDeviceModel(tenantId: string | undefined) {
     void refresh();
   }, [refresh]);
 
-  /**
-   * Stores the endpoint, keeping the existing key when the field was left blank.
-   *
-   * Blank-means-keep is the same convention the server panel uses, and it is what lets a reader
-   * change a model or an address without retyping a key they cannot see.
-   */
-  const save = useCallback(
-    async (values: DeviceModelFormValues) => {
-      if (tenantId === undefined) return;
+  /** Stores an already-validated config and reports whether it was written. */
+  const saveConfig = useCallback(
+    async (next: DeviceSemanticConfig): Promise<boolean> => {
+      if (tenantId === undefined) return false;
       setSaving(true);
       setSaveError(null);
       try {
-        const form = deviceModelConfigFrom(values);
-        const retained =
-          form.apiKey === undefined && config?.apiKey !== undefined
-            ? { ...form, apiKey: config.apiKey }
-            : form;
-        const stored = await writeDeviceSemanticConfig(tenantId, retained);
+        const stored = await writeDeviceSemanticConfig(tenantId, next);
         const saved = await readDeviceSemanticConfigSavedAt(tenantId);
         setConfig(stored);
         setSavedAt(saved ?? stored.activeSince);
+        return true;
       } catch (error: unknown) {
         reportUnexpectedUiError(error, "ui.device_model_save_failed", {
           code: "DEVICE_MODEL_SAVE_FAILED",
@@ -84,11 +76,31 @@ export function useDeviceModel(tenantId: string | undefined) {
           operation: "writeDeviceSemanticConfig",
         });
         setSaveError(error);
+        return false;
       } finally {
         setSaving(false);
       }
     },
-    [config?.apiKey, tenantId],
+    [tenantId],
+  );
+
+  /**
+   * Stores the endpoint, keeping the existing key when the field was left blank.
+   *
+   * Blank-means-keep is the same convention the server panel uses, and it is what lets a reader
+   * change a model or an address without retyping a key they cannot see.
+   */
+  const save = useCallback(
+    async (values: DeviceModelFormValues): Promise<boolean> => {
+      if (tenantId === undefined) return false;
+      const form = deviceModelConfigFrom(values);
+      const retained =
+        form.apiKey === undefined && config?.apiKey !== undefined
+          ? { ...form, apiKey: config.apiKey }
+          : form;
+      return saveConfig(retained);
+    },
+    [config?.apiKey, saveConfig, tenantId],
   );
 
   /**
@@ -145,13 +157,23 @@ export function useDeviceModel(tenantId: string | undefined) {
   );
 
   /** Forgets this device's endpoint. The server's credential is separate and is untouched. */
-  const remove = useCallback(async () => {
-    if (tenantId === undefined) return;
+  const remove = useCallback(async (): Promise<boolean> => {
+    if (tenantId === undefined) return false;
     setSaving(true);
+    setRemoveError(undefined);
     try {
       await clearDeviceSemanticConfig(tenantId);
       setConfig(undefined);
       setSavedAt(undefined);
+      return true;
+    } catch (error: unknown) {
+      reportUnexpectedUiError(error, "ui.device_model_remove_failed", {
+        code: "DEVICE_MODEL_REMOVE_FAILED",
+        integration: "device-semantic",
+        operation: "clearDeviceSemanticConfig",
+      });
+      setRemoveError("Could not remove the model from this phone. Try again.");
+      return false;
     } finally {
       setSaving(false);
     }
@@ -159,11 +181,14 @@ export function useDeviceModel(tenantId: string | undefined) {
 
   return {
     agreementError,
+    clearRemoveError: () => setRemoveError(undefined),
     config,
     loading,
     refresh,
     remove,
+    removeError,
     save,
+    saveConfig,
     savedAt,
     saveError,
     saving,

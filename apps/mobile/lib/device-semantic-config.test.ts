@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const store = new Map<string, string>();
+const control = { failDelete: false };
 vi.mock("react-native", () => ({ Platform: { OS: "android" } }));
 vi.mock("expo-secure-store", () => ({
   deleteItemAsync: (key: string) => {
+    if (control.failDelete) return Promise.reject(new Error("Keychain unavailable"));
     store.delete(key);
     return Promise.resolve();
   },
@@ -15,6 +17,7 @@ vi.mock("expo-secure-store", () => ({
 }));
 
 const {
+  clearDeviceSemanticConfig,
   deviceSemanticConfigKey,
   readDeviceSemanticConfig,
   readDeviceSemanticConfigSavedAt,
@@ -35,6 +38,7 @@ const LATER = "2027-01-02T10:00:00.000Z";
 
 beforeEach(() => {
   store.clear();
+  control.failDelete = false;
 });
 
 describe("the device model's active boundary", () => {
@@ -110,6 +114,16 @@ describe("the device model's active boundary", () => {
 
     await setDeviceSemanticExistingAgreement(TENANT, false, () => SAVED_AT);
     expect(await readDeviceSemanticConfigSavedAt(TENANT)).toBe(SAVED_AT);
+  });
+
+  it("surfaces a failed removal and leaves the stored model in place", async () => {
+    await writeDeviceSemanticConfig(TENANT, CONFIG, () => SAVED_AT);
+    control.failDelete = true;
+    await expect(clearDeviceSemanticConfig(TENANT)).rejects.toThrow("Keychain unavailable");
+    expect(await readDeviceSemanticConfig(TENANT)).toMatchObject({ model: CONFIG.model });
+    control.failDelete = false;
+    await clearDeviceSemanticConfig(TENANT);
+    expect(await readDeviceSemanticConfig(TENANT)).toBeUndefined();
   });
 
   it("starts a new boundary and clears the agreement for a new host", async () => {
