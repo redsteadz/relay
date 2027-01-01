@@ -2745,7 +2745,9 @@ VALUES
         if not self.tap_text("New rule", rules_screen):
             raise CheckFailure("New rule button not found")
         editor = self.wait_until(
-            lambda candidate: candidate if "What it is called" in candidate and "Save v1" in candidate else None,
+            lambda candidate: candidate
+            if "What it is called" in candidate and "V1 · NEW SERIES" in candidate
+            else None,
             12,
             overlay=False,
         )
