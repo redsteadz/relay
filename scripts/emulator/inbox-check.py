@@ -2330,10 +2330,11 @@ VALUES
         """Repeat fresh Inbox-to-Today launches on saved data, keeping the full log for each.
 
         Expects the seeded five-message store from update-seed, after the new APK is installed
-        over the old one. A trial only passes when Today shows the real counts and source card;
-        a crash, the retry screen, wrong numbers or a missing screen all fail the probe.
+        over the old one. A trial only passes when Today shows the real counts and source card
+        and the full app log contains no database.archive_* error; a crash, the retry screen,
+        wrong numbers, a missing screen or any archive read error in the log all fail the probe.
         """
-        trials = int(os.environ.get("RELAY_TODAY_PROBE_TRIALS", "20"))
+        trials = int(os.environ.get("RELAY_TODAY_PROBE_TRIALS", "40"))
         self.current_group = "today-probe"
         self.log("=== group today-probe ===")
         self.set_timezone()
@@ -2439,20 +2440,21 @@ VALUES
                         )
                 except Exception:
                     pass
-            if outcome in ("miss", "wrong-numbers") and xml:
-                pass
+            time.sleep(1.2)
             full = self.full_logcat()
             (evidence / f"trial-{trial}-full.log").write_text(full, encoding="utf-8")
             (evidence / f"trial-{trial}-ui.xml").write_text(xml or self.dump_xml(), encoding="utf-8")
-            if outcome == "error":
-                db_lines = [line for line in full.splitlines() if "database." in line]
-                events = sorted(
-                    set(re.findall(r'"event":"(database\.[^"]+)"', "\n".join(db_lines)))
-                )
+            db_lines = [line for line in full.splitlines() if "database." in line]
+            events = sorted(
+                set(re.findall(r'"event":"(database\.[^"]+)"', "\n".join(db_lines)))
+            )
+            archive_events = [event for event in events if event.startswith("database.archive_")]
+            if db_lines:
                 (evidence / f"trial-{trial}-database-lines.txt").write_text(
-                    "\n".join(db_lines) + ("\n" if db_lines else ""), encoding="utf-8"
+                    "\n".join(db_lines) + "\n", encoding="utf-8"
                 )
-                database_events.extend(events or ["(no database.* event line found)"])
+            database_events.extend(events)
+            if outcome == "error":
                 recovered = False
                 retry_xml = self.dump_xml()
                 if self.tap_text("Try again", retry_xml) or self.tap_desc("Try again", retry_xml):
@@ -2482,6 +2484,12 @@ VALUES
                 if not alive:
                     outcome = "dead-after-open"
                     detail = "Today showed numbers but the Relay process exited"
+                elif archive_events:
+                    outcome = "archive-error"
+                    detail = (
+                        "Today showed real counts but the full log had archive read error(s): "
+                        + ", ".join(archive_events)
+                    )
             self.log(f"TODAYPROBE {trial}/{trials}: {outcome}: {detail}")
             results.append((trial, outcome, detail))
         self.current_group = "today-probe"
@@ -2496,9 +2504,11 @@ VALUES
             for _, outcome, _ in results
             if outcome in ("miss", "wrong-numbers", "dead-after-open")
         )
+        archive_errors = sum(1 for _, outcome, _ in results if outcome == "archive-error")
         summary = (
             f"TODAYPROBE SUMMARY: trials={trials} passes={passes} crashes={crashes} "
-            f"errors={errors} recovered_after_retry={recovered} misses={misses}\n"
+            f"errors={errors} recovered_after_retry={recovered} archive_errors={archive_errors} "
+            f"misses={misses}\n"
             + "\n".join(f"{trial}\t{outcome}\t{detail}" for trial, outcome, detail in results)
             + "\n"
             + "database events: "
@@ -2508,10 +2518,14 @@ VALUES
         (self.out / "today-probe-summary.txt").write_text(summary, encoding="utf-8")
         self.log(summary.splitlines()[0])
         self.require(
-            passes == trials and crashes == 0 and errors == 0 and misses == 0,
+            passes == trials
+            and crashes == 0
+            and errors == 0
+            and archive_errors == 0
+            and misses == 0,
             "today probe",
             f"{passes}/{trials} passes with real counts, {crashes} crash(es), {errors} error screen(s), "
-            f"{misses} miss(es)",
+            f"{archive_errors} archive log error(s), {misses} miss(es)",
         )
 
     def full_logcat(self) -> str:
