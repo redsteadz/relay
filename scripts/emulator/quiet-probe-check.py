@@ -25,7 +25,7 @@ SENDER_PKG = "com.redsteadz.quietsender"
 PROBE_CTRL = "com.redsteadz.quietprobe/.ControlReceiver"
 SENDER_RCVR = "com.redsteadz.quietsender/.QuietSenderReceiver"
 APK_DIR = Path.home() / ".bloks/relay-emulator/apks"
-PROBE_APK = APK_DIR / "quiet-probe.apk"
+PROBE_APK = Path(os.environ.get("QUIET_PROBE_APK", str(APK_DIR / "quiet-probe.apk")))
 SENDER_APK = APK_DIR / "quiet-sender.apk"
 
 TAG_PAT = re.compile(r"(\w+)=(\"[^\"]*\"|\S+)")
@@ -126,7 +126,7 @@ class Harness:
         )
         self.sleep(0.45)
 
-    def probe_control(self, a=None, b=None, quiet=None, clear_events=False):
+    def probe_control(self, a=None, b=None, c=None, quiet=None, delay=None, clear_events=False):
         parts = [
             f"am broadcast -n {PROBE_CTRL} -a {PROBE_PKG}.CONTROL",
         ]
@@ -134,22 +134,33 @@ class Harness:
             parts.append(f"--ez method_a {'true' if a else 'false'}")
         if b is not None:
             parts.append(f"--ez method_b {'true' if b else 'false'}")
+        if c is not None:
+            parts.append(f"--ez method_c {'true' if c else 'false'}")
         if quiet is not None:
             parts.append(f"--ez quiet {'true' if quiet else 'false'}")
+        if delay is not None:
+            parts.append(f"--es delay {shlex.quote(str(delay))}")
         if clear_events:
             parts.append("--ez clear_events true")
         parts.append(">/dev/null 2>&1")
         self.sh(" ".join(parts))
         self.sleep(0.45)
 
-    def set_method(self, method: str | None):
-        """Configure probe: 'A', 'B', or None (off). Keeps quiet default true."""
+    def set_method(self, method: str | None, delay=None):
+        """Configure probe: 'A', 'B', 'C', or None (off). Keeps quiet default true."""
         if method == "A":
-            self.probe_control(a=True, b=False, quiet=True)
+            self.probe_control(a=True, b=False, c=False, quiet=True, delay=delay)
         elif method == "B":
-            self.probe_control(a=False, b=True, quiet=True)
+            self.probe_control(a=False, b=True, c=False, quiet=True, delay=delay)
+        elif method == "C":
+            self.probe_control(a=False, b=False, c=True, quiet=True, delay=delay)
         else:
-            self.probe_control(a=False, b=False)
+            self.probe_control(a=False, b=False, c=False)
+
+    def set_quiet(self, quiet: bool):
+        """Set the probe's default decision explicitly (do not rely on title markers)."""
+        self.probe_control(quiet=quiet)
+        self.sleep(0.15)
 
     def sender_post(self, channel, nid, title, text):
         # use shlex quoting for shell on device; adb shell gets one command string
@@ -690,25 +701,36 @@ class Harness:
         self.record(record)
         return record
 
-    def record(self, result):
-        self.results.append(result)
+    def flush_results(self):
         out = self.run_dir / "results.json"
         tmp = out.with_suffix(".json.tmp")
         with open(tmp, "w") as f:
             json.dump(self.results, f, indent=1)
         os.replace(tmp, out)
+
+    def record(self, result):
+        self.results.append(result)
+        self.flush_results()
         # concise log line
         if result.get("group") in ("env", "state"):
             return
         marks = []
-        if result.get("audio", {}).get("sound_started"):
+        audio = result.get("audio") if isinstance(result.get("audio"), dict) else {}
+        sound = audio.get("sound_started") if audio else result.get("audio_sound_started")
+        if "sound_started" not in audio and sound is None:
+            sound = bool(result.get("audio_starts"))
+        if sound:
             marks.append("sound")
-        if result.get("vibration", {}).get("vibrated"):
+        vib = result.get("vibration") if isinstance(result.get("vibration"), dict) else {}
+        vibrated = vib.get("vibrated") if vib else result.get("vibrated")
+        if "vibrated" not in vib and vibrated is None:
+            vibrated = bool(result.get("vibration_entries"))
+        if vibrated:
             marks.append("vib")
         hu = result.get("heads_up")
         if (isinstance(hu, dict) and hu.get("shown")) or (
             isinstance(hu, list) and any(x.get("state") == 1 for x in hu)
-        ):
+        ) or result.get("heads_up_shown"):
             marks.append("heads")
         if result.get("mutes"):
             marks.append("mute")
@@ -716,13 +738,22 @@ class Harness:
             marks.append(
                 "ring=" + str(r.get("result")) + "/" + str(r.get("via")) + "/" + str(r.get("reason"))
             )
-        delay = result.get("timing", {}).get("post_to_audio_start_ms")
+        # flat q3/q7 records carry probe events instead of rings list
+        for ev in result.get("probe_events_after", []) or []:
+            if ev.get("event") == "ring":
+                marks.append(
+                    "ring=" + str(ev.get("result")) + "/" + str(ev.get("via")) + "/" + str(ev.get("reason"))
+                )
+        timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        delay = timing.get("post_to_audio_start_ms", result.get("audio_delay_post_to_start_ms"))
+        ringms = timing.get("post_to_probe_ring_ms", result.get("post_to_probe_ring_ms"))
+        after = result.get("after", {})
         self.log(
             f"CASE {result.get('case')}: {','.join(marks) or 'silent'} "
-            f"delay_audio_ms={delay} delay_ring_ms={result.get('timing', {}).get('post_to_probe_ring_ms')} "
-            f"hint={result.get('after', {}).get('listener_hints')} "
-            f"zen={result.get('after', {}).get('zen_mode_setting')} "
-            f"rule={result.get('after', {}).get('quiet_probe_rule_present')}"
+            f"delay_audio_ms={delay} delay_ring_ms={ringms} "
+            f"hint={after.get('listener_hints')} "
+            f"zen={after.get('zen_mode_setting')} "
+            f"rule={after.get('quiet_probe_rule_present')}"
         )
 
     def add_state(self, case, **kwargs):
@@ -831,11 +862,18 @@ def main():
         if "q2" in groups:
             q2(h)
         if "q3" in groups:
-            q3(h)
+            q3_methods = tuple(
+                m.strip() for m in os.environ.get("QUIET_Q3_METHODS", "A,B").split(",") if m.strip()
+            )
+            q3(h, methods=q3_methods)
         if "q4" in groups:
             q4(h)
         if "q5" in groups:
             q5(h)
+        if "q6" in groups:
+            q6(h)
+        if "q7" in groups:
+            q7(h)
         h.log("run finished")
     except Exception as e:
         import traceback
@@ -957,7 +995,7 @@ def precheck_muted(h: Harness, method: str, stage: str):
         group="q3",
         method=method,
         channel="message_high",
-        title=f"[PROBE:QUIET] Q3 {method} {stage} precheck",
+        title=f"Q3 {method} {stage} precheck",
         text="precondition muted message",
         screen_state_name="on_unlocked",
         sample_screen=False,
@@ -1006,15 +1044,16 @@ def monitor_after_event(h: Harness, duration_s: float, interval_s: float = 0.35)
     return timeline
 
 
-def q3(h: Harness):
+def q3(h: Harness, methods=("A", "B")):
     h.log("=== Q3 listener killed / force-stop / update / reboot ===")
-    for method in ("A", "B"):
+    for method in methods:
         # ---- kill ----
         for rep in range(1, 4):
             h.ensure_clean()
             h.set_method(method)
             h.sleep(0.5)
             pre_ok = precheck_muted(h, method, f"kill-r{rep}")
+            h.set_quiet(False)
             h.sh(f"input keyevent KEYCODE_HOME >/dev/null 2>&1")
             h.sleep(0.3)
             # ensure no sender notification pending before kill
@@ -1044,7 +1083,7 @@ def q3(h: Harness):
             h.sender_post(
                 "message_high",
                 nid,
-                "[PROBE:ALLOW] Q3 kill normal ring",
+                "Q3 kill normal ring",
                 "message that should ring right after listener kill",
             )
             post_info = h.read_sender_line(nid, timeout=2.0)
@@ -1123,7 +1162,7 @@ def q3(h: Harness):
             h.sender_post(
                 "message_high",
                 nid2,
-                "[PROBE:ALLOW] Q3 kill second message",
+                "Q3 kill second message",
                 "message that should ring after listener rebind settle",
             )
             post2_info = h.read_sender_line(nid2, timeout=2.0)
@@ -1180,6 +1219,7 @@ def q3(h: Harness):
         h.set_method(method)
         h.sleep(0.5)
         pre_ok = precheck_muted(h, method, "force-stop")
+        h.set_quiet(False)
         h.sh("input keyevent KEYCODE_HOME >/dev/null 2>&1")
         h.sleep(0.3)
         h.sender_clear()
@@ -1204,7 +1244,7 @@ def q3(h: Harness):
         h.sender_post(
             "message_high",
             nid,
-            "[PROBE:ALLOW] Q3 force-stop normal ring",
+            "Q3 force-stop normal ring",
             "message that should ring after force-stop",
         )
         post_info = h.read_sender_line(nid, timeout=2.0)
@@ -1272,6 +1312,7 @@ def q3(h: Harness):
         h.set_method(method)
         h.sleep(0.5)
         pre_ok = precheck_muted(h, method, "update")
+        h.set_quiet(False)
         h.sender_clear()
         h.probe_clear_notifications()
         h.sleep(0.4)
@@ -1292,7 +1333,7 @@ def q3(h: Harness):
         h.sender_post(
             "message_high",
             nid,
-            "[PROBE:ALLOW] Q3 update normal ring",
+            "Q3 update normal ring",
             "message that should ring after app update",
         )
         post_info = h.read_sender_line(nid, timeout=2.0)
@@ -1361,6 +1402,7 @@ def q3(h: Harness):
         h.set_method(method)
         h.sleep(0.5)
         pre_ok = precheck_muted(h, method, "reboot")
+        h.set_quiet(False)
         st_before = h.notification_state()
         h.sh("cmd notification set_dnd off >/dev/null 2>&1") if False else None
         # keep method state; screen on unlocked with locksettings disabled persists
@@ -1412,7 +1454,7 @@ def q3(h: Harness):
         h.sender_post(
             "message_high",
             nid,
-            "[PROBE:ALLOW] Q3 reboot normal ring",
+            "Q3 reboot normal ring",
             "message that should ring after reboot",
         )
         post_info = h.read_sender_line(nid, timeout=3.0)
@@ -1772,6 +1814,197 @@ def q5(h: Harness):
     )
     h.ensure_clean()
 
+
+
+def q6(h: Harness):
+    """A and C at delays 0/1/3/5/never across screen on/off/locked, quiet and allowed."""
+    h.log("=== Q6 A/C decision delays and banners ===")
+    delays = [
+        ("0", 3.0),
+        ("1", 4.5),
+        ("3", 6.5),
+        ("5", 8.7),
+        ("never", 6.5),
+    ]
+    screens = ("on_unlocked", "off_unlocked", "off_locked")
+    methods = ("A", "C")
+    if os.environ.get("QUIET_Q6_DELAYS"):
+        wanted = set(os.environ["QUIET_Q6_DELAYS"].split(","))
+        delays = [d for d in delays if d[0] in wanted]
+    if os.environ.get("QUIET_Q6_METHODS"):
+        methods = tuple(m for m in os.environ["QUIET_Q6_METHODS"].split(",") if m)
+    if os.environ.get("QUIET_Q6_SCREENS"):
+        screens = tuple(s for s in os.environ["QUIET_Q6_SCREENS"].split(",") if s)
+    for method in methods:
+        for delay, wait_s in delays:
+            h.ensure_clean()
+            h.set_method(method, delay=delay)
+            h.sleep(0.4)
+            for screen in screens:
+                for decision in ("quiet", "allow"):
+                    st = h.screen_setup(screen)
+                    h.set_quiet(decision == "quiet")
+                    case = f"q6-{method}-d{delay}-{screen}-{decision}"
+                    h.log(f"q6 {case} screen={st}")
+                    rec = h.observe_trigger(
+                        case=case,
+                        group="q6",
+                        method=method,
+                        channel="message_high",
+                        title=f"Q6 {method} delay {delay} {decision}",
+                        text=f"delay matrix {method} delay {delay} {decision}",
+                        screen_state_name=screen,
+                        sample_screen=True,
+                        screenshot=(screen == "on_unlocked"),
+                        wait_after=wait_s,
+                        include_sysui=True,
+                    )
+                    rec["delay_label"] = delay
+                    rec["decision_label"] = decision
+                    rec["pre_screen"] = st
+                    h.flush_results()
+            h.ensure_clean()
+
+
+def q7(h: Harness):
+    """Method C: what happens to a held message if the probe dies mid-hold."""
+    h.log("=== Q7 method C mid-hold death/force-stop ===")
+    specs = [
+        ("q7-C-hold3-allow-force-stop", "allow", "3", 1.0, "force-stop"),
+        ("q7-C-hold3-quiet-force-stop", "quiet", "3", 1.0, "force-stop"),
+        ("q7-C-hold3-allow-kill9-near-return", "allow", "3", 2.7, "kill9"),
+        ("q7-C-hold3-quiet-kill9-near-return", "quiet", "3", 2.7, "kill9"),
+        ("q7-C-hold5-allow-force-stop", "allow", "5", 1.0, "force-stop"),
+    ]
+    for name, decision, delay, kill_after_s, action in specs:
+        h.ensure_clean()
+        h.screen_setup("on_unlocked")
+        h.set_method("C", delay=delay)
+        h.set_quiet(decision == "quiet")
+        h.sleep(0.5)
+        h.sender_clear()
+        h.probe_clear_notifications()
+        h.sleep(0.4)
+        h.logcat_clear()
+        h.clear_probe_events()
+        play_before, focus_before = h.audio_sections()
+        vib_before = h.vibrator_lines()
+        nid = h.next_id()
+        expr = f"message after probe death mid-hold {decision}"
+        key_hint = f"0|{SENDER_PKG}|{nid}|null|"
+        post_mono = time.monotonic()
+        post_host = h.now_ms()
+        h.sender_post("message_high", nid, f"Q7 {name}", expr)
+        post_info = h.read_sender_line(nid, timeout=2.0)
+        post_wall = post_info["wallMs"] if post_info else post_host
+        # wait until the requested point in the hold
+        while time.monotonic() - post_mono < kill_after_s:
+            time.sleep(0.03)
+        kill_wall = h.now_ms()
+        pid_before = h.sh_q(f"pidof {PROBE_PKG}") or None
+        killed9 = False
+        pid_after_am = None
+        if action == "force-stop":
+            h.sh(f"am force-stop {PROBE_PKG} >/dev/null 2>&1")
+            pid_after = h.sh_q(f"pidof {PROBE_PKG}") or None
+        else:
+            h.sh(f"am kill {PROBE_PKG} >/dev/null 2>&1")
+            h.sleep(0.06)
+            pid_after_am = h.sh_q(f"pidof {PROBE_PKG}") or None
+            if pid_after_am:
+                h.sh(f"kill -9 {pid_after_am} >/dev/null 2>&1")
+                killed9 = True
+                h.sleep(0.04)
+            pid_after = h.sh_q(f"pidof {PROBE_PKG}") or None
+        kill_done_wall = h.now_ms()
+        total_wait = 6.5 if delay == "3" else 8.7
+        while time.monotonic() - post_mono < total_wait:
+            time.sleep(0.05)
+        play_after, focus_after = h.audio_sections()
+        vib_after = h.vibrator_lines()
+        play_new = new_lines(play_before, play_after)
+        focus_new = new_lines(focus_before, focus_after)
+        vib_new = new_lines(vib_before, vib_after)
+        starts, focus_req = h.parse_audio_diff(play_new, focus_new)
+        vib_entries = h.parse_vib_diff(vib_new)
+        heads = h.heads_up_from_logcat(post_wall)
+        events_all = h.read_probe_events()
+        idx = 0
+        for i, ev in enumerate(events_all):
+            if ev.get("event") == "events_cleared":
+                idx = i + 1
+        events = events_all[idx:]
+        first_start = min(starts, key=lambda s: s["time_ms"]) if starts else None
+        first_head = min((x for x in heads if x["state"] == 1), key=lambda x: x["time_ms"], default=None)
+        hold_ev = next((e for e in events if e.get("event") == "hold"), None)
+        returned_ev = next((e for e in events if e.get("event") == "returned"), None)
+        expected_return = None
+        if hold_ev and hold_ev.get("returnAtWallMs"):
+            try:
+                expected_return = int(hold_ev["returnAtWallMs"])
+            except Exception:
+                expected_return = None
+        st_after = h.notification_state(wait_shade_id=key_hint)
+        rec = {
+            "case": name,
+            "group": "q7",
+            "method": "C",
+            "decision_label": decision,
+            "delay_label": delay,
+            "action": action,
+            "kill_after_requested_ms": int(kill_after_s * 1000),
+            "post": post_info,
+            "id": nid,
+            "key": key_hint,
+            "pid_before": pid_before,
+            "pid_after_am_kill": pid_after_am,
+            "kill9_used": killed9,
+            "pid_after_kill": pid_after,
+            "kill_wall_ms": kill_wall,
+            "kill_done_wall_ms": kill_done_wall,
+            "kill_after_actual_ms": kill_wall - post_wall,
+            "expected_return_wall_ms": expected_return,
+            "probe_events_after": events,
+            "audio_starts": starts,
+            "audio_sound_started": bool(first_start),
+            "audio_first_start": first_start,
+            "audio_delay_post_to_start_ms": (
+                first_start["time_ms"] - post_wall if first_start else None
+            ),
+            "audio_delay_from_expected_return_ms": (
+                first_start["time_ms"] - expected_return
+                if first_start and expected_return
+                else None
+            ),
+            "audio_new_lines": play_new,
+            "focus_new_lines": [l for l in focus_new if l.strip()][:20],
+            "vibration_entries": vib_entries,
+            "vibrated": bool(vib_entries),
+            "vibration_new_lines": vib_new,
+            "heads_up": heads,
+            "heads_up_shown": any(x["state"] == 1 for x in heads),
+            "heads_up_delay_from_expected_return_ms": (
+                first_head["time_ms"] - expected_return
+                if first_head and expected_return
+                else None
+            ),
+            "after": st_after,
+            "shade": {
+                "sender_in_shade": any(key_hint in k for k in st_after.get("shade_keys", [])),
+                "key_in_shade": st_after.get("key_in_shade"),
+            },
+        }
+        if returned_ev and expected_return:
+            try:
+                rec["returned_lateness_ms"] = int(returned_ev.get("latenessMs", 0))
+                rec["returned_actual_wall_ms"] = int(returned_ev.get("actualReturnAtWallMs", 0))
+                rec["returned_delay_from_expected_ms"] = (
+                    rec["returned_actual_wall_ms"] - expected_return
+                )
+            except Exception:
+                pass
+        h.record(rec)
+        h.ensure_clean()
 
 if __name__ == "__main__":
     main()
