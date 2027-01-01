@@ -2712,8 +2712,7 @@ VALUES
             raise CheckFailure("Inbox tab not found")
         inbox = self.wait_until(
             lambda candidate: candidate
-            if "This saved message is too large to read on the phone." in candidate
-            and "Too large" in candidate
+            if "Saved, too large to display." in candidate and "Too large" in candidate
             else None,
             12,
             overlay=False,
