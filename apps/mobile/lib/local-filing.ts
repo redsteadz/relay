@@ -42,6 +42,7 @@ import {
 import { localStoreSupported, openLocalStore, type LocalStore } from "./local-store/database";
 import {
   listPendingFilingCaptures,
+  NOT_FILED_IN_ARCHIVED_CATEGORY_SQL,
   recordFilingProgress,
   type PendingFiling,
 } from "./local-store/filingProgress";
@@ -207,6 +208,7 @@ async function capturesForProfile(
     `SELECT ${CAPTURE_COLUMNS}
        ${CAPTURE_JOIN}
       WHERE si.tenant_id = ?
+        AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
         AND NOT EXISTS (
           SELECT 1 FROM filing_marks fm
            WHERE fm.tenant_id = si.tenant_id
@@ -235,6 +237,7 @@ async function capturesForProfile(
           `SELECT ${CAPTURE_COLUMNS}
              ${CAPTURE_JOIN}
             WHERE si.tenant_id = ?
+              AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
               AND si.id IN (${pendingRefs.map(() => "?").join(",")})
             ORDER BY si.created_at ASC, si.id ASC`,
           [profileId, ...pendingRefs.map((entry) => entry.sourceItemId)],
@@ -371,9 +374,10 @@ async function fileProfile(
   const revisions = await listLocalFilterRevisions(database, profileId);
   const baseRules = classifiableRules(revisions);
   // The fingerprint follows the rule's own target so archiving a category does not re-open every
-  // already settled capture. Filing itself releases an archived target: existing classifications
-  // stay where they were filed, while a new capture matching such a rule lands in Unfiled rather
-  // than being filed into a category that has been archived.
+  // already settled capture. Filing itself releases an archived target: a capture already filed in
+  // an archived category is excluded from selection and left untouched, while a new capture matching
+  // such a rule lands in Unfiled rather than being filed into a category that has been archived.
+  // Only Restore (then normal filing resumes) or Delete changes a message filed there.
   const rulesKey = filingRulesKey(baseRules);
   const archivedRows = await database.getAllAsync<{ id: string }>(
     "SELECT id FROM categories WHERE tenant_id = ? AND archived_at IS NOT NULL",

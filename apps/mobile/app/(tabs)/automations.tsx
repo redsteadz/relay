@@ -153,7 +153,7 @@ export default function AutomationsScreen() {
         confirmLabel={disableTarget?.enabled === true ? "Pause rule" : "Enable rule"}
         detail={
           disableTarget?.enabled === true
-            ? "A paused rule stops deciding anything from now on. Its versions and past decisions are kept, and you can enable it again."
+            ? "While this rule is paused, messages it filed move to Unfiled unless another rule matches them. Enable it again to file them back. Messages in archived categories stay where they are."
             : "This rule starts deciding again from now on. It does not reprocess anything already handled."
         }
         loading={filters.saving}

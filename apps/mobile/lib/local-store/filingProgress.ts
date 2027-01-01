@@ -29,6 +29,26 @@ function progressStorageFailure(cause: unknown, operation: string): AppError {
 }
 
 /**
+ * True for a capture whose current classification does not point at an archived category.
+ *
+ * The filing pass never touches a message filed in an archived category until Restore or Delete.
+ * Keeping this in the selection query means such a capture is not marked as evaluated, does not
+ * consume a pending row or a model slot, and its envelope is not opened while the category is
+ * archived.
+ */
+export const NOT_FILED_IN_ARCHIVED_CATEGORY_SQL = `NOT EXISTS (
+  SELECT 1
+    FROM classifications archived_classification
+    JOIN categories archived_category
+      ON archived_category.tenant_id = archived_classification.tenant_id
+     AND archived_category.id = archived_classification.category_id
+   WHERE archived_classification.tenant_id = si.tenant_id
+     AND archived_classification.source_item_id = si.id
+     AND archived_classification.superseded_at IS NULL
+     AND archived_category.archived_at IS NOT NULL
+)`;
+
+/**
  * The captures a pass should load to resolve model clauses, at most `limit` of them.
  *
  * With a model configured this is the never-asked queue first and previously failed attempts after
@@ -60,6 +80,7 @@ export async function listPendingFilingCaptures(
           AND sd.filter_rule_id = fp.filter_rule_id
         WHERE fp.tenant_id = ?
           AND fp.rules_key = ?
+          AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
           AND (? = 1 OR sd.decision IN ('match', 'no-match'))
         ORDER BY
           CASE
