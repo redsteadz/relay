@@ -2,10 +2,16 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { accountDeletionRequestSchema } from "@relay/contracts";
 import { useEffect } from "react";
 import { Controller, useForm } from "react-hook-form";
-import { KeyboardAvoidingView, Platform, View } from "react-native";
+import { View } from "react-native";
 import { Dialog, Portal } from "react-native-paper";
 
-import { AppButton, AppText, AppTextInput, StatusMessage } from "@/components/ui";
+import {
+  AppButton,
+  AppText,
+  AppTextInput,
+  StatusMessage,
+  useKeyboardDialogLayout,
+} from "@/components/ui";
 import { reportUnexpectedUiError } from "@/lib/observability";
 import { useRelayTheme } from "@/theme";
 
@@ -27,6 +33,7 @@ export function AccountDeletionDialog({
   visible,
 }: AccountDeletionDialogProps) {
   const theme = useRelayTheme();
+  const dialogLayout = useKeyboardDialogLayout(0.85);
   const {
     control,
     handleSubmit,
@@ -47,10 +54,16 @@ export function AccountDeletionDialog({
       <Dialog
         dismissable={!deleting}
         onDismiss={onDismiss}
-        style={{ borderRadius: theme.relay.radii.lg }}
+        style={{
+          borderRadius: theme.relay.radii.lg,
+          maxHeight: dialogLayout.maxHeight,
+          ...(dialogLayout.marginBottom === undefined
+            ? {}
+            : { marginBottom: dialogLayout.marginBottom }),
+        }}
         visible={visible}
       >
-        <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        <View>
           <Dialog.Icon color={theme.relay.colors.danger} icon="delete-forever-outline" />
           <Dialog.Title style={[theme.relay.typography.heading, { textAlign: "center" }]}>
             Delete Relay account?
@@ -106,7 +119,7 @@ export function AccountDeletionDialog({
               tone="destructive"
             />
           </Dialog.Actions>
-        </KeyboardAvoidingView>
+        </View>
       </Dialog>
     </Portal>
   );

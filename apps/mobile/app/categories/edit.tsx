@@ -3,8 +3,6 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useState } from "react";
 import {
   AccessibilityInfo,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,7 +12,7 @@ import {
 import { Icon } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { AppText } from "@/components/ui";
+import { AppText, KeyboardAwareView } from "@/components/ui";
 import { BentoConfirmDialog } from "@/features/categories/components/BentoConfirmDialog";
 import {
   BentoCategoryLoadingRows,
@@ -231,10 +229,7 @@ function CategoryEditorForm({
 
   return (
     <>
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={styles.fill}
-      >
+      <KeyboardAwareView style={styles.fill}>
         <ScrollView
           contentContainerStyle={[
             styles.content,
@@ -430,7 +425,7 @@ function CategoryEditorForm({
             )}
           </View>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAwareView>
 
       {category === null ? null : (
         <BentoConfirmDialog

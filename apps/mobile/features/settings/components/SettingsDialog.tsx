@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, View } from "react-native";
+import { Modal, Pressable, StyleSheet, View } from "react-native";
 
-import { AppText } from "@/components/ui";
+import { AppText, KeyboardAwareView } from "@/components/ui";
 import { useRelayTheme } from "@/theme";
 
 type SettingsDialogProps = {
@@ -33,10 +33,7 @@ export function SettingsDialog({
       transparent
       visible={visible}
     >
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={[styles.backdrop, { backgroundColor: bento.scrim, padding: spacing.lg }]}
-      >
+      <KeyboardAwareView style={[styles.backdrop, { backgroundColor: bento.scrim }]}>
         <Pressable
           accessibilityLabel="Close dialog"
           accessibilityRole="button"
@@ -44,34 +41,37 @@ export function SettingsDialog({
           onPress={onDismiss}
           style={StyleSheet.absoluteFill}
         />
-        <View
-          accessibilityViewIsModal
-          style={[
-            styles.card,
-            {
-              backgroundColor: bento.surface,
-              borderColor: bento.line,
-              borderRadius: radii.xl,
-              borderWidth: borders.hairline,
-              gap: spacing.md,
-              maxWidth: sizes.dialogMaxWidth,
-              padding: spacing.lg,
-            },
-          ]}
-        >
-          <AppText accessibilityRole="header" style={{ color: bento.ink }} variant="messageTitle">
-            {title}
-          </AppText>
-          {children}
-          <View style={[styles.actions, { gap: spacing.sm }]}>{actions}</View>
+        <View style={[styles.center, { padding: spacing.lg }]}>
+          <View
+            accessibilityViewIsModal
+            style={[
+              styles.card,
+              {
+                backgroundColor: bento.surface,
+                borderColor: bento.line,
+                borderRadius: radii.xl,
+                borderWidth: borders.hairline,
+                gap: spacing.md,
+                maxWidth: sizes.dialogMaxWidth,
+                padding: spacing.lg,
+              },
+            ]}
+          >
+            <AppText accessibilityRole="header" style={{ color: bento.ink }} variant="messageTitle">
+              {title}
+            </AppText>
+            {children}
+            <View style={[styles.actions, { gap: spacing.sm }]}>{actions}</View>
+          </View>
         </View>
-      </KeyboardAvoidingView>
+      </KeyboardAwareView>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
   actions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end" },
-  backdrop: { alignItems: "center", flex: 1, justifyContent: "center" },
+  backdrop: { flex: 1 },
   card: { width: "100%" },
+  center: { alignItems: "center", flex: 1, justifyContent: "center" },
 });

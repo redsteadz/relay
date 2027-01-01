@@ -5,7 +5,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   ActivityIndicator,
   BackHandler,
-  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -16,7 +15,7 @@ import {
 import { Icon, Switch } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { AppText } from "@/components/ui";
+import { AppText, KeyboardAwareView } from "@/components/ui";
 import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
 import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
 import { useSelectableNotificationApps } from "@/features/device-capture/hooks/useSelectableNotificationApps";
@@ -723,10 +722,7 @@ export default function RuleEditorScreen() {
 
   return (
     <View style={[styles.root, { backgroundColor: bento.canvas, paddingTop: insets.top }]}>
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={styles.fill}
-      >
+      <KeyboardAwareView style={styles.fill}>
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={[
@@ -1065,7 +1061,7 @@ export default function RuleEditorScreen() {
             tone="blue"
           />
         </View>
-      </KeyboardAvoidingView>
+      </KeyboardAwareView>
 
       <RuleAppsSheet
         apps={appChoices}

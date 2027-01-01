@@ -17,6 +17,7 @@ export { EditorialSurface } from "./EditorialSurface";
 export type { EditorialSurfaceVariant } from "./EditorialSurface";
 export { EmptyState, FeedbackState, LoadingState } from "./FeedbackState";
 export { FilterChips } from "./FilterChips";
+export { KeyboardAwareView, useKeyboardDialogLayout, useKeyboardHeight } from "./KeyboardAware";
 export type { FilterChip } from "./FilterChips";
 export type { FeedbackKind } from "./FeedbackState";
 export { MetricRow } from "./MetricTile";

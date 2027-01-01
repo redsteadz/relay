@@ -1,15 +1,9 @@
 import type { PropsWithChildren, ReactNode } from "react";
-import {
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  View,
-  useWindowDimensions,
-} from "react-native";
+import { ScrollView, StyleSheet, View } from "react-native";
 import { Dialog, Portal } from "react-native-paper";
 
 import { ActionRow } from "./ActionRow";
+import { useKeyboardDialogLayout } from "./KeyboardAware";
 
 import { useRelayTheme } from "@/theme";
 
@@ -53,21 +47,24 @@ export function AppDialog({
   visible,
 }: AppDialogProps) {
   const theme = useRelayTheme();
-  const { height } = useWindowDimensions();
+  const dialogLayout = useKeyboardDialogLayout(MAX_HEIGHT_RATIO);
 
   return (
     <Portal>
       <Dialog
         dismissable={dismissable}
         onDismiss={onDismiss}
-        style={{ borderRadius: theme.relay.radii.lg, maxHeight: height * MAX_HEIGHT_RATIO }}
+        style={{
+          borderRadius: theme.relay.radii.lg,
+          maxHeight: dialogLayout.maxHeight,
+          ...(dialogLayout.marginBottom === undefined
+            ? {}
+            : { marginBottom: dialogLayout.marginBottom }),
+        }}
         visible={visible}
       >
         {/* Shrinkable, so the scroll area inside it has something to shrink against. */}
-        <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : undefined}
-          style={styles.body}
-        >
+        <View style={styles.body}>
           {icon === undefined ? null : <Dialog.Icon icon={icon} />}
           <Dialog.Title style={[theme.relay.typography.heading, styles.title]}>
             {title}
@@ -97,7 +94,7 @@ export function AppDialog({
           >
             <ActionRow>{actions}</ActionRow>
           </View>
-        </KeyboardAvoidingView>
+        </View>
       </Dialog>
     </Portal>
   );

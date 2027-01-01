@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, View } from "react-native";
+import { Modal, Pressable, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { KeyboardAwareView } from "@/components/ui";
 import { useRelayTheme } from "@/theme";
 
 type BentoSheetProps = {
@@ -33,10 +34,7 @@ export function BentoSheet({
       transparent
       visible={visible}
     >
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={styles.backdrop}
-      >
+      <KeyboardAwareView style={styles.backdrop}>
         <Pressable
           accessibilityLabel="Close"
           accessibilityRole="button"
@@ -74,7 +72,7 @@ export function BentoSheet({
           />
           {children}
         </View>
-      </KeyboardAvoidingView>
+      </KeyboardAwareView>
     </Modal>
   );
 }

@@ -1,11 +1,5 @@
 import type { PropsWithChildren, ReactNode } from "react";
-import {
-  KeyboardAvoidingView,
-  Platform,
-  StyleSheet,
-  useWindowDimensions,
-  View,
-} from "react-native";
+import { StyleSheet, useWindowDimensions, View } from "react-native";
 // Gesture-handler's ScrollView, not React Native's. On Android the platform ScrollView claims a
 // touch natively before gesture-handler can arbitrate for it, so a row's swipe had to wait for the
 // scroll view to decide it was not interested. This one is a native gesture handler itself and
@@ -13,7 +7,7 @@ import {
 import { ScrollView } from "react-native-gesture-handler";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-import { ScreenTopBar } from "@/components/ui";
+import { KeyboardAwareView, ScreenTopBar } from "@/components/ui";
 import { useRelayTheme } from "@/theme";
 
 import { getPageLayout } from "./page-layout";
@@ -84,10 +78,7 @@ export function ReceiptScreen({
       edges={["top", "left", "right"]}
       style={[styles.safeArea, { backgroundColor: colors.background }]}
     >
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={styles.keyboard}
-      >
+      <KeyboardAwareView style={styles.keyboard}>
         <ScreenTopBar action={action} onBack={onBack} pill={pill} title={title} />
         {sticky}
         {overlay}
@@ -102,7 +93,7 @@ export function ReceiptScreen({
         ) : (
           <View style={[contentStyle, styles.scroll]}>{children}</View>
         )}
-      </KeyboardAvoidingView>
+      </KeyboardAwareView>
     </SafeAreaView>
   );
 }
