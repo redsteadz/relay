@@ -58,6 +58,8 @@ export type DeviceSemanticResult = {
    * meaningful: an attempt that sent nothing never names an endpoint it did not contact.
    */
   disclosure?: { disclosure: SemanticDisclosure; host: string; model: string };
+  /** The endpoint answered, but below the clause's minimumConfidence. */
+  notSure?: { confidence: number };
   refusal?: DeviceSemanticRefusal;
 };
 
@@ -161,12 +163,15 @@ export async function evaluateDeviceSemanticClause(
     // Through the same threshold as a language model's answer. A decision engine is faster and
     // better shaped for the question; it is not more authoritative, and the clause's own
     // `minimumConfidence` is the reader's statement about how sure is sure enough.
+    const evaluation = {
+      confidence: answer.confidence,
+      decision: answer.matched ? ("match" as const) : ("no-match" as const),
+      rationale: "",
+    };
+    const decision = resolveSemanticDecision(clause, evaluation);
     return {
-      decision: resolveSemanticDecision(clause, {
-        confidence: answer.confidence,
-        decision: answer.matched ? "match" : "no-match",
-        rationale: "",
-      }),
+      decision,
+      ...(decision === "undecided" ? { notSure: { confidence: evaluation.confidence } } : {}),
       disclosure: sent,
     };
   }
@@ -174,8 +179,10 @@ export async function evaluateDeviceSemanticClause(
   const parsed = parseSemanticEvaluation(payload);
   if (parsed.status !== "ok") return { ...undecided("invalid-response"), disclosure: sent };
 
+  const decision = resolveSemanticDecision(clause, parsed.evaluation);
   return {
-    decision: resolveSemanticDecision(clause, parsed.evaluation),
+    decision,
+    ...(decision === "undecided" ? { notSure: { confidence: parsed.evaluation.confidence } } : {}),
     disclosure: sent,
   };
 }

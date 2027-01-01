@@ -13,6 +13,7 @@ const shared = vi.hoisted(() => {
       ) => Promise<{
         decisions: Map<string, Map<string, "match" | "no-match" | "undecided">>;
         evaluated: number;
+        notSure?: Map<string, Map<string, { confidence: number }>>;
       }>
     >;
     store: unknown;
@@ -1240,6 +1241,87 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         origin: "device",
         superseded_at: null,
       });
+    } finally {
+      close();
+    }
+  });
+
+  it("saves a model's below-threshold answer as a visible Not sure result", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => NOW,
+      );
+      shared.getArchiveEnvelopes.mockResolvedValueOnce([
+        {
+          capturedAt: Date.parse(NOW),
+          envelopeJson: JSON.stringify({
+            attributes: {},
+            body: "Your receipt for 14.20 USD is attached",
+            capturedAt: NOW,
+            id: CAPTURE,
+            occurredAt: NOW,
+            sender: "Example Bank",
+            source: {
+              applicationId: "com.example.syntheticbank",
+              externalId: "synthetic-1",
+              kind: "notification",
+            },
+            subject: "Synthetic purchase",
+            schemaVersion: 1,
+          }),
+          id: CAPTURE,
+          profileId: TENANT,
+          sourceKind: "notification",
+          status: "complete",
+        },
+      ]);
+      shared.readConfig.mockResolvedValue({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      shared.resolveAwaitingModel.mockResolvedValue({
+        decisions: new Map([[CAPTURE, new Map([[saved.rule.id, "undecided"]])]]),
+        evaluated: 1,
+        notSure: new Map([[CAPTURE, new Map([[saved.rule.id, { confidence: 0.65 }]])]]),
+      });
+
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const rows = await classificationRows(store);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: null,
+        confidence: 0.65,
+        filter_rule_id: saved.rule.id,
+        method: "semantic",
+        model: "synthetic-model",
+        origin: "device",
+        rationale: "Not sure",
+        superseded_at: null,
+      });
+      expect(
+        await store.getFirstAsync<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          [TENANT, CAPTURE],
+        ),
+      ).toEqual({ count: 0 });
+      expect(
+        await store.getFirstAsync<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM filing_marks WHERE tenant_id = ? AND source_item_id = ?",
+          [TENANT, CAPTURE],
+        ),
+      ).toEqual({ count: 1 });
+
+      shared.resolveAwaitingModel.mockClear();
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+      expect(shared.resolveAwaitingModel).not.toHaveBeenCalled();
     } finally {
       close();
     }

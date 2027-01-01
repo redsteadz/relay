@@ -20,6 +20,8 @@ import { withExclusiveTransaction } from "./transaction";
 
 export type LocalClassificationWrite = {
   categoryId: string | undefined;
+  /** Present for a semantic row that records the model's own below-threshold certainty. */
+  confidence?: number | undefined;
   filterRuleId: string;
   /** Present only for a filing decided by the phone's model. */
   model?: string | undefined;
@@ -109,7 +111,7 @@ export async function recordLocalClassifications(
             write.sourceItemId,
             write.categoryId ?? null,
             method,
-            method === "semantic" ? null : 1,
+            method === "semantic" ? (write.confidence ?? null) : 1,
             write.rationale ?? null,
             write.model ?? null,
             write.filterRuleId,

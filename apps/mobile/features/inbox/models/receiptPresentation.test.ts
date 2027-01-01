@@ -182,6 +182,24 @@ describe("receipt decision", () => {
     );
   });
 
+  it("shows a model's below-threshold answer as Not sure", () => {
+    expect(
+      receiptDecision(
+        category({
+          confidence: 0.65,
+          method: "semantic",
+          name: undefined,
+          origin: "device",
+          rationale: "Not sure",
+        }),
+        false,
+      ),
+    ).toEqual({
+      certain: false,
+      text: "Not sure · Semantic fallback · on this device · 65%",
+    });
+  });
+
   it("passes an unrecognized method through rather than dropping the line", () => {
     expect(receiptDecision(category({ method: "oracle" }), false)?.text).toContain("oracle");
   });

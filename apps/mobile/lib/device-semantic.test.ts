@@ -60,10 +60,12 @@ describe("deciding on the device", () => {
 
   // The threshold is the clause's, applied by the shared `resolveSemanticDecision`, so a confident
   // model and a hesitant one are not treated alike.
-  it("is undecided when the model is below the clause's confidence", async () => {
+  it("is undecided when the model is below the clause's confidence and keeps the confidence", async () => {
     const fetcher = vi.fn().mockResolvedValue(reply("match", 0.4));
     const result = await evaluateDeviceSemanticClause(clause(), ITEM, CONFIG, { fetcher });
     expect(result.decision).toBe("undecided");
+    expect(result.notSure).toEqual({ confidence: 0.4 });
+    expect(result.refusal).toBeUndefined();
   });
 
   it("applies the same 0.8 threshold to a decision engine's probability", async () => {
@@ -86,6 +88,7 @@ describe("deciding on the device", () => {
       fetcher: () => Promise.resolve(systemReply(0.79)),
     });
     expect(below.decision).toBe("undecided");
+    expect(below.notSure).toEqual({ confidence: 0.79 });
   });
 
   it("posts to the configured endpoint's chat-completions route", async () => {
@@ -245,6 +248,14 @@ describe("every failure leaves the capture alone", () => {
     });
     expect(result.disclosure?.host).toBe("192.168.1.10");
     expect(result.disclosure?.model).toBe("llama3.2:3b");
+  });
+
+  it("keeps a transport failure undecided without claiming the model was not sure", async () => {
+    const result = await evaluateDeviceSemanticClause(clause(), ITEM, CONFIG, {
+      fetcher: () => Promise.reject(new TypeError("Network request failed")),
+    });
+    expect(result.decision).toBe("undecided");
+    expect(result.notSure).toBeUndefined();
   });
 
   it("gives up rather than waiting indefinitely", async () => {

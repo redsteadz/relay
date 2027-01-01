@@ -50,6 +50,9 @@ export type ClassifiableCapture = Pick<
   capturedAt?: string;
 };
 
+/** Rationale written on a classification that records a model's low-confidence answer. */
+export const NOT_SURE_RATIONALE = "Not sure";
+
 /**
  * The record the evaluator reads, shaped like the envelope a rule was written against.
  *

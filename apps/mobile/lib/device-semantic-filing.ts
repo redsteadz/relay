@@ -40,6 +40,8 @@ export const DEVICE_SEMANTIC_PASS_LIMIT = 8;
 export type SemanticFilingResult = {
   /** Answers by capture, then by rule, in the shape `classificationPass` takes back. */
   decisions: Map<string, Map<string, FilterDecision>>;
+  /** Low-confidence answers the model gave, made available as a visible Not sure result. */
+  notSure: Map<string, Map<string, { confidence: number }>>;
   /** How many clauses were asked about, for a caller deciding whether anything changed. */
   evaluated: number;
 };
@@ -67,7 +69,8 @@ export async function resolveAwaitingModel(
   },
 ): Promise<SemanticFilingResult> {
   const decisions = new Map<string, Map<string, FilterDecision>>();
-  if (options.config === undefined) return { decisions, evaluated: 0 };
+  const notSure = new Map<string, Map<string, { confidence: number }>>();
+  if (options.config === undefined) return { decisions, notSure, evaluated: 0 };
 
   const byId = new Map(rules.map((rule) => [rule.id, rule]));
   const bounded = pending.slice(0, options.limit ?? DEVICE_SEMANTIC_PASS_LIMIT);
@@ -103,6 +106,12 @@ export async function resolveAwaitingModel(
       decisions.get(entry.capture.sourceItemId) ?? new Map<string, FilterDecision>();
     forCapture.set(entry.filterRuleId, result.decision);
     decisions.set(entry.capture.sourceItemId, forCapture);
+    if (result.notSure !== undefined) {
+      const unsureForCapture =
+        notSure.get(entry.capture.sourceItemId) ?? new Map<string, { confidence: number }>();
+      unsureForCapture.set(entry.filterRuleId, result.notSure);
+      notSure.set(entry.capture.sourceItemId, unsureForCapture);
+    }
 
     try {
       await recordDeviceDisclosure(options.database, options.tenantId, {
@@ -123,5 +132,5 @@ export async function resolveAwaitingModel(
     }
   }
 
-  return { decisions, evaluated };
+  return { decisions, notSure, evaluated };
 }

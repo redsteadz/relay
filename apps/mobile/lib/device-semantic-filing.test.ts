@@ -110,6 +110,22 @@ describe("resolving what the deterministic pass could not decide", () => {
     }
   });
 
+  it("returns a low-confidence answer as not sure with the model's confidence", async () => {
+    const { close, store: database } = store();
+    try {
+      const result = await resolveAwaitingModel(pendingFor(), [semanticRule()], {
+        config: CONFIG,
+        database,
+        fetcher: () => Promise.resolve(reply("match", 0.4)),
+        tenantId: TENANT,
+      });
+      expect(result.decisions.get(ITEM)?.get(RULE)).toBe("undecided");
+      expect(result.notSure.get(ITEM)?.get(RULE)).toEqual({ confidence: 0.4 });
+    } finally {
+      close();
+    }
+  });
+
   // A failure contributes `undecided`, which `classifyCapture` treats as no answer, so the capture
   // stays blocked rather than being filed on a guess.
   it("contributes undecided when the model cannot be reached", async () => {
@@ -122,6 +138,7 @@ describe("resolving what the deterministic pass could not decide", () => {
         tenantId: TENANT,
       });
       expect(result.decisions.get(ITEM)?.get(RULE)).toBe("undecided");
+      expect(result.notSure.size).toBe(0);
     } finally {
       close();
     }

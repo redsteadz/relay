@@ -1,5 +1,6 @@
 import type { EventKind } from "@relay/contracts";
 
+import { NOT_SURE_RATIONALE } from "./deviceClassification";
 import {
   formatCaptureTime,
   type InboxCategory,
@@ -141,7 +142,9 @@ export function receiptDecision(
     return unresolved ? { certain: false, text: "Unfiled · needs your review" } : undefined;
   }
   const method = METHOD_LABEL[category.method] ?? category.method;
-  const parts = [category.name ?? "Unfiled", method];
+  const name =
+    category.name ?? (category.rationale === NOT_SURE_RATIONALE ? "Not sure" : "Unfiled");
+  const parts = [name, method];
   // Who decided is part of the claim, not decoration. A device decides from what it can read; the
   // server decides from the raw payload as well, and only a server decision may ever gate a
   // provider effect. A reader is entitled to know which one they are looking at.

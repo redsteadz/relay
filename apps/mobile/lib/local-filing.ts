@@ -25,6 +25,7 @@ import { referencedFilterFields, type ClassifiableRule, type FilterDecision } fr
 import {
   classificationPass,
   classifiableRules,
+  NOT_SURE_RATIONALE,
   type AwaitingModel,
   type ClassifiableCapture,
 } from "@/features/inbox/models/deviceClassification";
@@ -454,6 +455,7 @@ async function fileProfile(
   let writes = first.writes;
   let withdrawals = first.withdrawals;
   let pending = first.pending;
+  let notSure = new Map<string, Map<string, { confidence: number }>>();
 
   const eligiblePending = pending.filter((entry) =>
     modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility),
@@ -485,6 +487,7 @@ async function fileProfile(
             semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
           }
         }
+        notSure = resolved.notSure ?? new Map();
         const full = classificationPass(profile.captures, rules, semanticDecisions);
         writes = full.writes;
         withdrawals = full.withdrawals;
@@ -499,8 +502,35 @@ async function fileProfile(
     }
   }
 
+  // A low-confidence model answer is a result, not a request to keep waiting: write it as an
+  // Unfiled semantic row with the model's confidence and the fixed "Not sure" rationale, and settle
+  // the capture so the same rule set does not ask the model again. A rule change reopens it.
+  const notSureWrites: LocalClassificationWrite[] = [];
+  if (notSure.size > 0) {
+    const remainingPending: AwaitingModel[] = [];
+    for (const entry of pending) {
+      const answer = notSure.get(entry.capture.sourceItemId)?.get(entry.filterRuleId);
+      if (answer === undefined) {
+        remainingPending.push(entry);
+        continue;
+      }
+      const key = semanticKey(entry.capture.sourceItemId, entry.filterRuleId);
+      const model = semanticModel ?? semanticModels.get(key);
+      notSureWrites.push({
+        categoryId: undefined,
+        confidence: answer.confidence,
+        filterRuleId: entry.filterRuleId,
+        method: "semantic",
+        ...(model === undefined ? {} : { model }),
+        rationale: NOT_SURE_RATIONALE,
+        sourceItemId: entry.capture.sourceItemId,
+      });
+    }
+    pending = remainingPending;
+  }
+
   let result: { changed: number; failed: number } = { changed: 0, failed: 0 };
-  if (writes.length > 0 || withdrawals.length > 0) {
+  if (writes.length > 0 || withdrawals.length > 0 || notSureWrites.length > 0) {
     const localWrites: LocalClassificationWrite[] = writes.map((write) => {
       const key = semanticKey(write.sourceItemId, write.filterRuleId);
       const semantic =
@@ -523,7 +553,7 @@ async function fileProfile(
     result = await recordLocalClassifications(
       database,
       profileId,
-      localWrites,
+      [...localWrites, ...notSureWrites],
       withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
       now,
     );
