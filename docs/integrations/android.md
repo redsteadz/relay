@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: mobile
-last_verified: 2026-12-31
+last_verified: 2027-01-02
 sources:
   - https://docs.expo.dev/modules/overview/
   - https://developer.android.com/training/package-visibility/declaring
@@ -23,9 +23,19 @@ Expo local modules provide Kotlin access unavailable in Expo Go. Relay uses a cu
 sideload APK and Continuous Native Generation.
 
 `NotificationListenerService` can observe posted notifications after user grants system listener
-access. Capture must support app allowlists, field minimization, encrypted offline queue, server
-acknowledgement, and explicit revocation. Source cancellation is irreversible from Relay's point of
-view and follows the stronger gates in [action model](../architecture/action-model.md).
+access. Capture is on for every app by default and stores only apps turned off (ADR-0027), with
+field minimization, encrypted offline archive, and explicit revocation. Source cancellation is
+irreversible from Relay's point of view and follows the stronger gates in
+[action model](../architecture/action-model.md).
+
+Every app is captured unless the person turned it off. `NotificationCaptureSettings` stores
+`disabled_packages` and the prepared tenant id; with no stored configuration capture is not paused,
+so `prepareNotificationCaptureState` persisting the active profile plus Android listener access is
+enough for capture to start. Upgrading from the old allowlist removes `allowed_packages` so every app
+turns on, while a deliberate `paused` preference stays paused. Ongoing, foreground-service, media,
+navigation and progress notifications are skipped on both capture routes so live updates do not fill
+the archive; group summaries remain captured. See
+[ADR-0027](../decisions/0027-all-apps-on.md).
 
 Relay cannot stop a notification ringing; it can only clear one that has already rung. See
 [Acting On A Notification](#acting-on-a-notification).
@@ -231,7 +241,7 @@ rather than hidden.
 no clauses, which every captured notification satisfies, and the model decides each one. The
 compiled rule carries an explicit `unscoped` flag that the contract and the Kotlin parser both check
 against `clauses.length == 0`, because an empty disjunction read as "matches everything" is
-fail-open. The capture allowlist still bounds the reach. See
+fail-open. The capture list (every app except those turned off) still bounds the reach. See
 [ADR-0020](../decisions/0020-unscoped-quiet-rules.md).
 
 **A rule that asks a model acts on a later pass.** A plan may carry a semantic clause, with or
@@ -245,18 +255,17 @@ before touching anything. The notification is found again by re-deriving capture
 notification already gone by then is recorded as `no-longer-posted` rather than claimed as quieted,
 and a model that does not answer leaves the candidate for a later pass. Where a rule has a
 deterministic part, it bounds both the rule's scope and how often a model is asked anything; an
-unscoped rule asks about every notification the allowlist captures. See
+unscoped rule asks about every notification Relay captures. See
 [ADR-0019](../decisions/0019-device-semantic-evaluation.md) and
 [ADR-0020](../decisions/0020-unscoped-quiet-rules.md).
 
-Scope is the capture allowlist intersected with the applications a rule names, or the whole
-allowlist for an unscoped rule ([ADR-0020](../decisions/0020-unscoped-quiet-rules.md)). The allowlist
-itself has two writers, not one: the manual picker on the Sources screen, and naming an application
-in a rule that is saved or authorized, which grants its capture as part of that same action rather
-than requiring the picker first
-([ADR-0023](../decisions/0023-naming-an-application-authorizes-capture.md)). A notification from an
-application outside that scope is never evaluated and never recorded, so the ledger can only ever
-hold applications the person allowed Relay to capture.
+Scope is the capture list intersected with the applications a rule names, or the whole capture list
+for an unscoped rule ([ADR-0020](../decisions/0020-unscoped-quiet-rules.md)). Every app is on that
+list by default except apps the person turned off, which is the only per-app control
+([ADR-0027](../decisions/0027-all-apps-on.md); it supersedes ADR-0023's rule-named capture gate, so
+saving or authorizing a rule no longer changes the list). A notification from a turned-off app, or
+an ongoing, media, navigation or progress notification skipped by capture policy, is never evaluated
+and never recorded, so the ledger can only ever hold applications Relay captures.
 
 The dry-run ledger is device-local, plaintext and content-free: application id, rule id, capture
 identity, verdict, time. No title, no text, no sender, and it is never uploaded. It is bounded to
@@ -267,11 +276,11 @@ only remaining evidence, so a crash between the two leaves a record of an act th
 rather than an act with no record.
 
 Three stops, all immediate. A tenant-wide kill switch stored apart from the snapshot so engaging it
-is one preference write that waits on nothing; taking an application off the capture list, which is
-the per-application control because Relay never quiets a notification it does not capture; and
+is one preference write that waits on nothing; turning an application off in the capture list, which
+is the per-application control because Relay never quiets a notification it does not capture; and
 revoking listener access, which unbinds the service. A model's answer is checked against the kill
-switch and the capture list as they are when it arrives, so an application taken off the list while
-a model was thinking is not acted on. A matched rule that is not acted on is recorded as `declined`,
+switch and the capture list as they are when it arrives, so an application turned off while a model
+was thinking is not acted on. A matched rule that is not acted on is recorded as `declined`,
 so a stop is distinguishable from the rule having stopped matching. Editing a rule writes a new
 revision with authorization withdrawn, because the evidence a person reviewed was evidence about the
 rule as it was written then.

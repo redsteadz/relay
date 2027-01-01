@@ -148,7 +148,7 @@ function currentCaptureGeneration(): number {
 
 const unsupported: DeviceCapabilities = {
   buildVariant,
-  notificationAllowedPackages: [],
+  notificationDisabledPackages: [],
   notificationCapturePaused: true,
   notificationListener: false,
   // A runtime with no listener has no authorization to hold, and reports itself maximally stopped
@@ -205,16 +205,16 @@ const RelayDeviceIngress = {
   },
   async configureNotificationCapture(
     tenantId: string,
-    allowedPackages: string[],
+    disabledPackages: string[],
     paused: boolean,
   ): Promise<void> {
     if (demoModeEnabled()) {
-      return demoDeviceIngress.configureNotificationCapture(tenantId, allowedPackages, paused);
+      return demoDeviceIngress.configureNotificationCapture(tenantId, disabledPackages, paused);
     }
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return;
     await NativeRelayDeviceIngress.configureNotificationCapture(
       tenantId,
-      allowedPackages,
+      disabledPackages,
       paused,
       currentCaptureGeneration(),
     );
@@ -725,6 +725,11 @@ const RelayDeviceIngress = {
   ): Promise<void> {
     if (demoModeEnabled()) {
       preparedCaptureGeneration = generation;
+      await demoDeviceIngress.prepareNotificationCaptureState(
+        tenantId,
+        cleanupTenantId,
+        generation,
+      );
       return;
     }
     if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return;

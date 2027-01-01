@@ -22,7 +22,9 @@ vi.mock("@/lib/observability", () => ({
 import {
   demoDeviceIngress,
   demoPostNotification,
+  NOTIFICATION_FLAG_FOREGROUND_SERVICE,
   NOTIFICATION_FLAG_GROUP_SUMMARY,
+  NOTIFICATION_FLAG_ONGOING_EVENT,
   type DemoPostedNotification,
 } from "./device-ingress";
 import { demoDatabase } from "./store";
@@ -44,16 +46,35 @@ function posted(overrides: Partial<DemoPostedNotification> = {}): DemoPostedNoti
 
 beforeEach(async () => {
   await demoDatabase.reset();
-  await demoDeviceIngress.configureNotificationCapture(TENANT, ["com.example.bank"], false);
+  await demoDeviceIngress.configureNotificationCapture(TENANT, [], false);
 });
 
 describe("demo listener decisions", () => {
-  it("captures an allowlisted notification", async () => {
+  it("captures every app unless it is turned off", async () => {
+    expect((await demoPostNotification(posted(), NOW)).decision).toBe("capture");
+    expect(
+      (await demoPostNotification(posted({ packageName: "com.example.chat" }), NOW)).decision,
+    ).toBe("capture");
+  });
+
+  it("captures nothing for an app turned off", async () => {
+    await demoDeviceIngress.configureNotificationCapture(TENANT, ["com.example.chat"], false);
+    expect((await demoPostNotification(posted(), NOW)).decision).toBe("capture");
+    expect(
+      (await demoPostNotification(posted({ packageName: "com.example.chat" }), NOW)).decision,
+    ).toBe("package-turned-off");
+  });
+
+  it("starts capture once a tenant is prepared with all apps on", async () => {
+    demoDatabase.replace("capture_settings", []);
+    expect((await demoPostNotification(posted(), NOW)).decision).toBe("not-configured");
+
+    await demoDeviceIngress.prepareNotificationCaptureState(TENANT, undefined, 1);
     expect((await demoPostNotification(posted(), NOW)).decision).toBe("capture");
   });
 
   it("applies the service gates before the policy", async () => {
-    await demoDeviceIngress.configureNotificationCapture(TENANT, ["com.example.bank"], true);
+    await demoDeviceIngress.configureNotificationCapture(TENANT, [], true);
     expect((await demoPostNotification(posted(), NOW)).decision).toBe("paused");
 
     demoDatabase.rows("capture_settings")[0].notification_listener = false;
@@ -65,7 +86,7 @@ describe("demo listener decisions", () => {
     expect((await demoPostNotification(posted(), NOW)).decision).toBe("not-configured");
   });
 
-  it("refuses Relay's own notifications, group summaries and apps not allowed", async () => {
+  it("refuses Relay's own notifications and group summaries", async () => {
     expect(
       (await demoPostNotification(posted({ packageName: "com.redsteadz.relay" }), NOW)).decision,
     ).toBe("own-notification");
@@ -73,10 +94,33 @@ describe("demo listener decisions", () => {
       (await demoPostNotification(posted({ flags: NOTIFICATION_FLAG_GROUP_SUMMARY | 0x10 }), NOW))
         .decision,
     ).toBe("group-summary");
-    expect(
-      (await demoPostNotification(posted({ packageName: "com.example.chat" }), NOW)).decision,
-    ).toBe("package-not-allowed");
     expect(await demoDeviceIngress.getReadyCaptures(TENANT, NOW)).toHaveLength(0);
+  });
+
+  it("skips ongoing, foreground-service, media, navigation and progress notifications", async () => {
+    const skipped: Array<[Partial<DemoPostedNotification>, string]> = [
+      [{ flags: NOTIFICATION_FLAG_ONGOING_EVENT }, "ongoing"],
+      [{ flags: NOTIFICATION_FLAG_FOREGROUND_SERVICE }, "foreground-service"],
+      [{ category: "transport" }, "media"],
+      [{ template: "android.app.Notification$MediaStyle" }, "media"],
+      [{ category: "navigation" }, "navigation"],
+      [{ category: "progress" }, "progress"],
+      [{ progressMax: 100 }, "progress"],
+      [{ progressIndeterminate: true }, "progress"],
+    ];
+    for (const [overrides, decision] of skipped) {
+      expect(
+        (
+          await demoPostNotification(
+            posted({ ...overrides, key: decision + JSON.stringify(overrides) }),
+            NOW,
+          )
+        ).decision,
+      ).toBe(decision);
+    }
+    expect(await demoDeviceIngress.getReadyCaptures(TENANT, NOW)).toHaveLength(0);
+
+    expect((await demoPostNotification(posted({ key: "ordinary" }), NOW)).decision).toBe("capture");
   });
 });
 

@@ -5,19 +5,12 @@ export type NotificationAppChoice = {
   packageName: string;
 };
 
-export function parseNotificationAllowlist(value: string): string[] {
-  return [
-    ...new Set(
-      value
-        .split(/[\s,]+/)
-        .map((item) => item.trim())
-        .filter(Boolean),
-    ),
-  ];
-}
-
-export function isValidNotificationAllowlist(packages: string[]): boolean {
-  return packages.length > 0 && packages.every((name) => ANDROID_PACKAGE_NAME.test(name));
+/**
+ * Every app is captured unless it was turned off (ADR-0027), so an empty list is valid and means
+ * all apps are on. Every entry that is present must still be a valid Android package name.
+ */
+export function isValidNotificationDisabledPackages(packages: readonly string[]): boolean {
+  return packages.every((name) => ANDROID_PACKAGE_NAME.test(name));
 }
 
 export function normalizeNotificationAppChoices(
@@ -61,42 +54,4 @@ export function toggleNotificationAppSelection(
   return packages.includes(packageName)
     ? packages.filter((selected) => selected !== packageName)
     : [...packages, packageName];
-}
-
-/**
- * The allowlist after naming an application grants it capture (ADR-0023).
- *
- * Returns `undefined` when every named application is already allowed, so a caller can skip the
- * device write entirely rather than reconfigure capture with an identical list.
- */
-export function nextNotificationAllowlist(
-  current: readonly string[],
-  namedApplicationIds: readonly string[],
-): string[] | undefined {
-  const merged = new Set(current);
-  let changed = false;
-  for (const id of namedApplicationIds) {
-    if (!merged.has(id)) {
-      merged.add(id);
-      changed = true;
-    }
-  }
-  return changed ? [...merged] : undefined;
-}
-
-/**
- * Whether capture should stay paused after a named application is granted (ADR-0023).
- *
- * `RelayDeviceIngressModule.getCapabilities` reports an empty allowlist and `paused: true` from
- * the exact same null read when capture has never been configured on this device -- there is no
- * path that writes an empty allowlist deliberately, so an empty `previouslyAllowed` is never a
- * person's own choice to represent. A non-empty one is always either an active setup or a pause
- * someone chose on purpose, and that choice is left alone: naming an application grants it
- * capture, it does not override a pause.
- */
-export function nextNotificationCapturePaused(
-  previouslyAllowed: readonly string[],
-  currentlyPaused: boolean,
-): boolean {
-  return previouslyAllowed.length === 0 ? false : currentlyPaused;
 }

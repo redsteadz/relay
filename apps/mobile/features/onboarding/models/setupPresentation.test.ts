@@ -14,7 +14,7 @@ import {
 function capabilities(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabilities {
   return {
     buildVariant: "development",
-    notificationAllowedPackages: [],
+    notificationDisabledPackages: [],
     notificationCapturePaused: true,
     notificationListener: false,
     notificationSilenceKillSwitch: false,
@@ -58,10 +58,9 @@ describe("notification permission", () => {
   });
 
   it("does not ask for an app list", () => {
-    // ADR-0023: naming an application in a rule is what authorizes it. An empty allowlist is not a
-    // missing step.
+    // ADR-0027: every app is on by default. An empty turned-off list is the normal starting state.
     const granted = notificationPermission(
-      capabilities({ notificationAllowedPackages: [], notificationListener: true }),
+      capabilities({ notificationDisabledPackages: [], notificationListener: true }),
       false,
     );
     expect(setupComplete(granted)).toBe(true);

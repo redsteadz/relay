@@ -65,7 +65,7 @@ class QuietLossesTest {
   fun setUp() {
     installFakeAndroidKeyStore()
     context = RuntimeEnvironment.getApplication()
-    NotificationCaptureSettings(context).write(tenant, setOf(packageName), false)
+    NotificationCaptureSettings(context).write(tenant, emptySet(), false)
     Settings.Secure.putString(
       context.contentResolver,
       "enabled_notification_listeners",
@@ -265,7 +265,7 @@ class QuietLossesTest {
   }
 
   @Test
-  fun `a quiet rule leaves an ongoing notification alone`() {
+  fun `an ongoing notification is skipped before capture and quieting`() {
     val notification = realBuilderNotification(ongoing = true)
     val service = Robolectric
       .buildService(RelayNotificationListenerService::class.java)
@@ -275,9 +275,9 @@ class QuietLossesTest {
     service.onNotificationPosted(postedNotification(System.currentTimeMillis(), notification))
 
     CaptureQueueStore(context).use { store ->
-      assertEquals(1, store.archiveCount(tenant))
+      assertEquals(0, store.archiveCount(tenant))
       assertTrue(
-        "An ongoing notification must still not be quieted",
+        "An ongoing notification must never be quieted",
         store.silenceOutcomes(tenant, 10).isEmpty()
       )
     }

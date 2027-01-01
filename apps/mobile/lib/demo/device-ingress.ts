@@ -47,7 +47,7 @@ import { demoDatabase } from "./store";
 import type { DemoRow } from "./types";
 
 export type DemoNativeCapabilities = {
-  notificationAllowedPackages: string[];
+  notificationDisabledPackages: string[];
   notificationCapturePaused: boolean;
   notificationListener: boolean;
   notificationSilenceKillSwitch: boolean;
@@ -77,14 +77,7 @@ const INSTALLED_APPS: readonly SelectableNotificationApp[] = [
 ];
 
 const DEFAULT_SETTINGS: DemoRow = {
-  notification_allowed_packages: [
-    "com.amazon.mShop.android.shopping",
-    "com.google.android.calendar",
-    "com.microsoft.office.outlook",
-    "com.revolut.revolut",
-    "com.Slack",
-    "com.ubercab.eats",
-  ],
+  notification_disabled_packages: [],
   notification_capture_paused: false,
   notification_listener: true,
   notification_silence_kill_switch: false,
@@ -130,7 +123,7 @@ export async function demoCapabilities(): Promise<DemoNativeCapabilities> {
   const current = settings();
   const snapshot = silenceSnapshot();
   return {
-    notificationAllowedPackages: stringList(current.notification_allowed_packages),
+    notificationDisabledPackages: stringList(current.notification_disabled_packages),
     notificationCapturePaused: current.notification_capture_paused === true,
     notificationListener: current.notification_listener === true,
     notificationSilenceKillSwitch:
@@ -158,21 +151,33 @@ export async function demoSelectableApps(): Promise<SelectableNotificationApp[]>
 }
 
 /**
- * Stores what the listener may capture, and for whom.
+ * Stores which apps are turned off, and for whom (ADR-0027).
  *
- * The native listener reads its tenant from this configuration rather than from the signed-in
- * session, so the tenant is kept alongside the allowlist here too.
+ * Every app is on unless it is in the disabled list. The native listener reads its tenant from
+ * this configuration rather than from the signed-in session, so the tenant is kept here too.
  */
 export async function demoConfigureNotificationCapture(
-  allowedPackages: readonly string[],
+  disabledPackages: readonly string[],
   paused: boolean,
   tenantId?: string,
 ): Promise<void> {
   await demoDatabase.ready();
   const current = settings();
-  current.notification_allowed_packages = [...allowedPackages];
+  current.notification_disabled_packages = [...disabledPackages];
   current.notification_capture_paused = paused;
   if (tenantId !== undefined) current.tenant_id = tenantId;
+  demoDatabase.touch();
+}
+
+/** Remembers the prepared profile so capture can start once listener access is granted. */
+export async function demoPrepareNotificationCaptureState(
+  tenantId: string | undefined,
+): Promise<void> {
+  if (tenantId === undefined || tenantId.length === 0) return;
+  await demoDatabase.ready();
+  const current = settings();
+  if (current.tenant_id === tenantId) return;
+  current.tenant_id = tenantId;
   demoDatabase.touch();
 }
 
@@ -270,6 +275,9 @@ export function demoSmsSenderChoice(): { label: string; sender: string } {
 
 /** Android's `Notification.FLAG_GROUP_SUMMARY`. */
 export const NOTIFICATION_FLAG_GROUP_SUMMARY = 0x200;
+/** Android's `Notification.FLAG_ONGOING_EVENT` and `Notification.FLAG_FOREGROUND_SERVICE`. */
+export const NOTIFICATION_FLAG_ONGOING_EVENT = 0x2;
+export const NOTIFICATION_FLAG_FOREGROUND_SERVICE = 0x40;
 
 /** The package Relay itself posts from. The native listener never captures its own notifications. */
 const RELAY_PACKAGE = buildConstants.app.androidApplicationId;
@@ -283,6 +291,7 @@ const READY_LIMIT = 50;
 
 /** What a listener sees of one posted notification: the fields the native factory reads. */
 export type DemoPostedNotification = {
+  category?: string | undefined;
   flags?: number | undefined;
   key: string;
   /** The structured `MessagingStyle` sender, when the posting app supplied one. */
@@ -290,6 +299,10 @@ export type DemoPostedNotification = {
   packageName: string;
   /** `StatusBarNotification.postTime`, in epoch milliseconds. */
   postedAt: number;
+  progressIndeterminate?: boolean | undefined;
+  progressMax?: number | undefined;
+  /** The template class Android puts in `EXTRA_TEMPLATE` (a media style, for example). */
+  template?: string | undefined;
   text?: string | undefined;
   title?: string | undefined;
 };
@@ -306,7 +319,12 @@ export type DemoCaptureDecision =
   | "paused"
   | "own-notification"
   | "group-summary"
-  | "package-not-allowed"
+  | "package-turned-off"
+  | "ongoing"
+  | "foreground-service"
+  | "media"
+  | "navigation"
+  | "progress"
   | "capture";
 
 function visible(value: string | undefined): value is string {
@@ -395,7 +413,8 @@ function retain(tenantId: string, envelopeId: string, content: DemoRetainedConte
  * Hears one notification, as the native listener service would.
  *
  * The gates run in the service's order: listener access, a stored configuration naming the tenant,
- * the pause flag, then the policy -- Relay's own package, group summaries, and the allowlist. A
+ * the pause flag, then the policy -- Relay's own package, group summaries, apps turned off, and
+ * ongoing, foreground-service, media, navigation and progress notifications (ADR-0027). A
  * notification that passes is queued, and a copy of what it said is kept for the inbox.
  */
 export async function demoPostNotification(
@@ -412,8 +431,27 @@ export async function demoPostNotification(
   if (((notification.flags ?? 0) & NOTIFICATION_FLAG_GROUP_SUMMARY) !== 0) {
     return { decision: "group-summary" };
   }
-  if (!stringList(current.notification_allowed_packages).includes(notification.packageName)) {
-    return { decision: "package-not-allowed" };
+  if (stringList(current.notification_disabled_packages).includes(notification.packageName)) {
+    return { decision: "package-turned-off" };
+  }
+  const flags = notification.flags ?? 0;
+  if ((flags & NOTIFICATION_FLAG_ONGOING_EVENT) !== 0) return { decision: "ongoing" };
+  if ((flags & NOTIFICATION_FLAG_FOREGROUND_SERVICE) !== 0) {
+    return { decision: "foreground-service" };
+  }
+  if (
+    notification.category === "transport" ||
+    notification.template?.includes("MediaStyle") === true
+  ) {
+    return { decision: "media" };
+  }
+  if (notification.category === "navigation") return { decision: "navigation" };
+  if (
+    notification.category === "progress" ||
+    (notification.progressMax ?? 0) > 0 ||
+    notification.progressIndeterminate === true
+  ) {
+    return { decision: "progress" };
   }
 
   const captured = notificationEnvelope(notification, now);
@@ -645,8 +683,8 @@ export async function demoClearAllCaptureData(): Promise<string[]> {
   demoDatabase.replace("retained_content", []);
   demoDatabase.replace("silence_outcome", []);
   delete current.tenant_id;
-  current.notification_allowed_packages = [];
-  current.notification_capture_paused = true;
+  current.notification_disabled_packages = [];
+  current.notification_capture_paused = false;
   current.notification_silence_snapshot = null;
   current.notification_silence_kill_switch = false;
   current.sms_allowed_senders = [];
@@ -669,7 +707,7 @@ export type DemoDeviceIngress = {
   clearAllCaptureData(): Promise<string[]>;
   configureNotificationCapture(
     tenantId: string,
-    allowedPackages: string[],
+    disabledPackages: string[],
     paused: boolean,
   ): Promise<void>;
   configureSmsCapture(tenantId: string, allowedSenders: string[], paused: boolean): Promise<void>;
@@ -737,8 +775,8 @@ export const demoDeviceIngress: DemoDeviceIngress = {
   acknowledgeCapture: demoAcknowledgeCapture,
   clearCaptureQueue: demoClearCaptureQueue,
   clearAllCaptureData: demoClearAllCaptureData,
-  configureNotificationCapture: (tenantId, allowedPackages, paused) =>
-    demoConfigureNotificationCapture(allowedPackages, paused, tenantId),
+  configureNotificationCapture: (tenantId, disabledPackages, paused) =>
+    demoConfigureNotificationCapture(disabledPackages, paused, tenantId),
   // SMS settings are not tenant-scoped here: the demo has one account.
   configureSmsCapture: (_, allowedSenders, paused) =>
     demoConfigureSmsCapture(allowedSenders, paused),
@@ -776,7 +814,7 @@ export const demoDeviceIngress: DemoDeviceIngress = {
   openNotificationAccessSettings: () => Promise.resolve(),
   setNotificationSilenceKillSwitch: (_, engaged) => demoSetSilenceKillSwitch(engaged),
   pickSmsSender: () => Promise.resolve(demoSmsSenderChoice()),
-  prepareNotificationCaptureState: () => Promise.resolve(),
+  prepareNotificationCaptureState: (tenantId) => demoPrepareNotificationCaptureState(tenantId),
   requestSmsPermissions: demoGrantSmsPermission,
   setCapturePreviewSecure: () => Promise.resolve(),
   // Nothing is read from an SMS inbox in a demo; generated captures arrive through the studio.

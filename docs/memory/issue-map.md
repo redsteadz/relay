@@ -91,7 +91,7 @@ on a later pass rather than as the notification arrives.
 - [#38 Authorized quiet rules](https://github.com/redsteadz/relay/issues/38) owns the gates.
   Two of its original acceptance criteria were **dropped**: the explicit application predicate by
   [ADR-0020](../decisions/0020-unscoped-quiet-rules.md), and the mandatory completed dry run by
-  [ADR-0021](../decisions/0021-direct-quiet-authorization.md). The capture allowlist (also the
+  [ADR-0021](../decisions/0021-direct-quiet-authorization.md). The capture list (every app except those turned off; also the
   per-application control), the kill switch, the verdict ledger and the audit record all stand. The issue
   text and the code disagree until both criteria are struck.
 - [#158 Dismissal across the reworked surfaces](https://github.com/redsteadz/relay/issues/158) owns

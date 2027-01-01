@@ -25,7 +25,7 @@ produces a model call per capture on the filing path, and has since semantic fil
 cost argument does not distinguish quieting from filing; it describes both.
 
 Nor was the scope claim accurate. `onNotificationPosted` returns before `actIfAuthorized` unless
-`capturable()` passes, so quieting only ever sees notifications inside the capture allowlist — the
+`capturable()` passes, so quieting only ever sees notifications inside the capture list ([ADR-0027](0027-all-apps-on.md)) — the
 same set filing works on. "Every notification from every app" was never the exposure; "every
 notification Relay already captures" was.
 
@@ -46,7 +46,7 @@ notification satisfies. The model then decides each one through the deferred pat
 
 Everything that made the capability safe except the predicate itself:
 
-- the capture allowlist, which still decides which applications are seen at all, and is the
+- the capture list (every app except those turned off), which still decides which applications are seen at all, and is the
   per-application control: an application taken off it is neither captured nor quieted;
 - a server-clocked 72-hour dry run that must observe something before it can complete;
 - a reviewed match/miss history, and an explicit enable transition with an audit record;
@@ -54,7 +54,7 @@ Everything that made the capability safe except the predicate itself:
 - `snooze` as the default action, which Android reverses on its own.
 
 > **Corrected 2026-10-31 ([#252](https://github.com/redsteadz/relay/issues/252)).** This list
-> named a separate per-application pause. Nothing ever set it, and the capture allowlist already
+> named a separate per-application pause. Nothing ever set it, and the capture list already
 > does that job, including for an answer a model gives after the application left the list.
 
 None of these depended on an application being named, which is what makes dropping it a narrowing of
@@ -87,7 +87,7 @@ The device-evaluability refusals are unchanged: negation, `sender`, `body`, `cat
   case the feature exists for and the one that prompted this.
 - **The dry-run ledger of an unscoped rule spans every application Relay captures for that tenant.**
   ADR-0017 said the ledger "cannot become a log of every app a person uses"; for a tenant who writes
-  an unscoped rule, within the capture allowlist, it now can. The allowlist is the reader's own
+  an unscoped rule, within the capture list, it now can. The list is the reader's own
   choice, Relay already stores those captures, and the ledger holds no title, text or sender — so it
   adds no category of data the device did not already hold. It is still a real change and is recorded
   rather than glossed.

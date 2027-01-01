@@ -144,8 +144,8 @@ class RelayDeviceIngressModule : Module() {
 
       mapOf(
         "notificationListener" to listenerEnabled,
-        "notificationCapturePaused" to (capture?.paused ?: true),
-        "notificationAllowedPackages" to (capture?.allowedPackages?.sorted() ?: emptyList<String>()),
+        "notificationCapturePaused" to (capture?.paused ?: false),
+        "notificationDisabledPackages" to (capture?.disabledPackages?.sorted() ?: emptyList<String>()),
         "notificationSilenceMode" to silence.mode,
         "notificationSilenceKillSwitch" to silence.killSwitchEngaged,
         "notificationSilenceRevision" to silenceSettings.revision().toDouble(),
@@ -339,7 +339,8 @@ class RelayDeviceIngressModule : Module() {
           val filterRuleId = pending["filterRuleId"] as String
           val snapshot = NotificationSilenceSettings(context).read(tenantId)
           val stillCaptured =
-            NotificationCaptureSettings(context).read()?.captures(tenantId, applicationId) == true
+            NotificationCaptureSettings(context).read()
+              ?.captures(tenantId, applicationId, context.packageName) == true
           val outcome =
             NotificationSilencePolicy.resolve(
               snapshot,
@@ -394,10 +395,10 @@ class RelayDeviceIngressModule : Module() {
     }
 
     AsyncFunction("configureNotificationCapture") {
-      tenantId: String, allowedPackages: List<String>, paused: Boolean, generation: Double ->
+      tenantId: String, disabledPackages: List<String>, paused: Boolean, generation: Double ->
       val context = requireNotNull(appContext.reactContext).applicationContext
-      val normalized = allowedPackages.map { it.trim() }.filter { it.isNotBlank() }.toSet()
-      require(context.packageName !in normalized) { "relay_package_not_allowed" }
+      val normalized = disabledPackages.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+      require(context.packageName !in normalized) { "relay_package_not_disabled" }
       synchronized(NotificationCaptureStateLock) {
         requirePreparedCaptureTenant(tenantId, generation)
         NotificationCaptureSettings(context).write(tenantId, normalized, paused)
@@ -409,6 +410,7 @@ class RelayDeviceIngressModule : Module() {
       require(tenantId == null || tenantId.isNotBlank()) { "tenant_required" }
       require(cleanupTenantId == null || cleanupTenantId.isNotBlank()) { "cleanup_tenant_required" }
       require(generation.isFinite() && generation >= 0) { "generation_invalid" }
+      val context = requireNotNull(appContext.reactContext).applicationContext
       synchronized(NotificationCaptureStateLock) {
         val preparationGeneration = generation.toLong()
         if (preparationGeneration < NotificationCaptureStateLock.latestPreparationGeneration) {
@@ -426,8 +428,12 @@ class RelayDeviceIngressModule : Module() {
           }
           throw error
         }
-        // Signing out or switching accounts never deletes or hides captures. Previous tenant ids
-        // stay in place in the archive, local store and per-tenant settings; nothing is cleared.
+        // Capture starts once notification access is granted, without a separate settings write
+        // (ADR-0027), so the prepared profile is persisted for the listener that runs with the app
+        // dead. Signing out or switching accounts never deletes or hides captures.
+        if (tenantId != null) {
+          NotificationCaptureSettings(context).rememberTenant(tenantId)
+        }
         NotificationCaptureStateLock.preparedTenantId = tenantId
       }
       RelayNotificationListenerService.retryPendingCaptures()

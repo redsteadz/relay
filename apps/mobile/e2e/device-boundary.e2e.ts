@@ -365,7 +365,7 @@ describe("device boundary", () => {
     step("capture configured");
     await demoDeviceIngress.configureNotificationCapture(
       tenantId,
-      [...fixture.allowedPackages],
+      [...fixture.disabledPackages],
       false,
     );
     network.online = false;
@@ -384,7 +384,7 @@ describe("device boundary", () => {
     const ids = queued.map((entry) => entry.envelope.id).sort();
     check(
       ids.join() === [envelopeId("purchase"), envelopeId("parcel")].sort().join(),
-      "The queue does not hold exactly the allowed captures",
+      "The queue does not hold exactly the captured messages",
     );
   });
 
@@ -679,7 +679,7 @@ describe("device boundary", () => {
     step("pause");
     await demoDeviceIngress.configureNotificationCapture(
       tenantId,
-      [...fixture.allowedPackages],
+      [...fixture.disabledPackages],
       true,
     );
     step("sync");

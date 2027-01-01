@@ -18,7 +18,7 @@ Usage: scripts/emulator/device.sh <command> [args]
   advance <N><s|m|h|d>
   airplane <on|off|status>
   listener <grant|revoke|status>
-  seed-capture [package ...]           seed synthetic local tenant for the fixture app
+  seed-capture [package ...]           seed synthetic local tenant with all apps on
   notify [--id N] [--title TEXT] [--text TEXT] [--big-text TEXT] [--long CHARS]
          [--lines "one\ntwo"] [--summary TEXT] [--sub-text TEXT] [--ongoing]
   clear-notifications [--id N]
@@ -142,10 +142,6 @@ case "$command" in
     ;;
 
   seed-capture)
-    packages=("$@")
-    if [[ ${#packages[@]} -eq 0 ]]; then
-      packages=("$RELAY_FIXTURE_PACKAGE")
-    fi
     if ! adbd shell pm path "$RELAY_APP_PACKAGE" >/dev/null 2>&1; then
       emulator_die "$RELAY_APP_PACKAGE is not installed"
     fi
@@ -156,11 +152,8 @@ case "$command" in
       printf '%s\n' "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"
       printf '%s\n' '<map>'
       printf '    <string name="tenant_id">%s</string>\n' "$RELAY_SYNTHETIC_TENANT"
-      printf '%s\n' '    <set name="allowed_packages">'
-      for package in "${packages[@]}"; do
-        printf '        <string>%s</string>\n' "$package"
-      done
-      printf '%s\n' '    </set>'
+      # ADR-0027: every app is on by default, so the disabled list is empty.
+      printf '%s\n' '    <set name="disabled_packages" />'
       printf '%s\n' '    <boolean name="paused" value="false" />'
       printf '%s\n' '</map>'
     } > "$xml_file"
@@ -176,7 +169,7 @@ case "$command" in
       adbd shell rm -f /data/local/tmp/relay-notification-capture.xml >/dev/null 2>&1 || true
     fi
     [[ "$prefs_given" == "1" ]] || emulator_die "could not write capture preferences"
-    echo "seeded synthetic capture tenant for: ${packages[*]}"
+    echo "seeded synthetic capture tenant (all apps on)"
     ;;
 
   notify)

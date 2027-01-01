@@ -130,11 +130,6 @@ export function savedNotificationAppsNotice(
 ): string | undefined {
   if (!savedApps || capabilities === undefined) return undefined;
   if (capabilities.platform !== "android" || !capabilities.notificationListener) return undefined;
-  if (
-    !capabilities.notificationCapturePaused ||
-    capabilities.notificationAllowedPackages.length === 0
-  ) {
-    return undefined;
-  }
+  if (!capabilities.notificationCapturePaused) return undefined;
   return "Apps saved. Saving is still paused. Turn on the switch below and confirm consent to start saving.";
 }

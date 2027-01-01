@@ -16,10 +16,8 @@ import type { NotificationSilenceAction } from "@relay/contracts";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { authorizeNamedApplications } from "@/features/device-capture/hooks/authorizeNamedApplications";
 import RelayDeviceIngress, { SILENCE_OUTCOME_LIMIT } from "@/modules/relay-device-ingress";
 import { reviewableRules } from "@/lib/notification-silence";
-import { namedApplications } from "../models/silencePresentation";
 import {
   completeDryRun,
   setKillSwitch,
@@ -146,12 +144,6 @@ export function useNotificationSilence(
         return;
       }
       await setRuleDismissal(client as SupabaseClient, filterRuleId, true, action);
-      // Authorizing a rule that names an application grants that application's capture as part of
-      // this same action, for a rule saved before ADR-0023 (a save already grants it going
-      // forward). The device write follows the database write, per this file's own ordering rule
-      // above.
-      const named = namedApplications(statuses.filter((status) => status.rule.id === filterRuleId));
-      await authorizeNamedApplications(tenantId, named);
     },
     onSuccess: refreshAll,
   });

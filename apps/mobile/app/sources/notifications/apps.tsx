@@ -6,7 +6,7 @@ import { useDeviceCaptureCapabilities } from "@/features/device-capture/hooks/us
 import { useSelectableNotificationApps } from "@/features/device-capture/hooks/useSelectableNotificationApps";
 import { useTransactionalSelection } from "@/features/device-capture/hooks/useTransactionalSelection";
 import {
-  isValidNotificationAllowlist,
+  isValidNotificationDisabledPackages,
   normalizeNotificationAppChoices,
 } from "@/lib/notification-capture";
 import { logMobileError } from "@/lib/observability";
@@ -17,7 +17,7 @@ export default function NotificationAppSelectorScreen() {
   const capture = useDeviceCaptureCapabilities();
   const available = capture.capabilities?.platform === "android";
   const appList = useSelectableNotificationApps(available);
-  const savedPackages = capture.capabilities?.notificationAllowedPackages ?? [];
+  const savedPackages = capture.capabilities?.notificationDisabledPackages ?? [];
   const selection = useTransactionalSelection(savedPackages);
   const [query, setQuery] = useState("");
   const [saving, setSaving] = useState(false);
@@ -54,9 +54,9 @@ export default function NotificationAppSelectorScreen() {
     if (
       capture.mode.tenantId === undefined ||
       capture.capabilities === undefined ||
-      !isValidNotificationAllowlist(selection.draft)
+      !isValidNotificationDisabledPackages(selection.draft)
     ) {
-      setSaveError("Choose at least one launchable app before saving.");
+      setSaveError("Could not save which apps are turned off.");
       return;
     }
     setSaving(true);
@@ -75,7 +75,7 @@ export default function NotificationAppSelectorScreen() {
         integration: "relay-device-ingress",
         operation: "saveNotificationControls",
       });
-      setSaveError("Could not save the notification app allowlist.");
+      setSaveError("Could not save which apps are turned off.");
     } finally {
       setSaving(false);
     }
@@ -83,7 +83,7 @@ export default function NotificationAppSelectorScreen() {
 
   return (
     <SourceSelectorScreen
-      confirmDisabled={!selection.changed || !isValidNotificationAllowlist(selection.draft)}
+      confirmDisabled={!selection.changed || !isValidNotificationDisabledPackages(selection.draft)}
       confirmLabel="Save apps"
       confirmLoading={saving}
       detail="Choose launchable Android apps. The complete installed-app list stays on this device."

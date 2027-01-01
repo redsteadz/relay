@@ -154,8 +154,7 @@ describe("demo Relay API", () => {
     await demoDatabase.reset();
     const capabilities = await demoCapabilities();
     expect(capabilities.notificationCapturePaused).toBe(false);
-    expect(capabilities.notificationAllowedPackages).not.toContain("com.whatsapp");
-    expect(capabilities.notificationAllowedPackages.length).toBeGreaterThan(0);
+    expect(capabilities.notificationDisabledPackages).toEqual([]);
   });
 
   it("refuses a route it does not implement", async () => {

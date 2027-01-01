@@ -11,7 +11,6 @@ import org.junit.Test
 class GroupSummaryLossTest {
   private val relay = "com.redsteadz.relay"
   private val gmail = "com.google.android.gm"
-  private val allowed = setOf(gmail)
 
   @Test
   fun `a group summary from an allowed application is stored`() {
@@ -20,8 +19,8 @@ class GroupSummaryLossTest {
       NotificationCapturePolicy.decide(
         gmail,
         relay,
-        Notification.FLAG_GROUP_SUMMARY,
-        allowed
+        NotificationCaptureFacts(flags = Notification.FLAG_GROUP_SUMMARY),
+        emptySet()
       )
     )
   }

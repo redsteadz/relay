@@ -3,7 +3,7 @@ import { requireOptionalNativeModule } from "expo";
 import type { NotificationSilenceMode } from "@relay/contracts";
 
 export type NativeDeviceCapabilities = {
-  notificationAllowedPackages: string[];
+  notificationDisabledPackages: string[];
   notificationCapturePaused: boolean;
   notificationListener: boolean;
   notificationSilenceKillSwitch: boolean;
@@ -218,7 +218,7 @@ type RelayDeviceIngressNativeModule = {
   openNotificationAccessSettings(): Promise<void>;
   configureNotificationCapture(
     tenantId: string,
-    allowedPackages: string[],
+    disabledPackages: string[],
     paused: boolean,
     generation: number,
   ): Promise<void>;

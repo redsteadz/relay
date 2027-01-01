@@ -37,11 +37,6 @@ vi.mock("@/features/silence/api/silence", async (importOriginal) => ({
   readDismissalSettings: () => Promise.resolve(false),
 }));
 
-const authorizeNamedApplications = vi.hoisted(() => vi.fn(() => Promise.resolve()));
-vi.mock("@/features/device-capture/hooks/authorizeNamedApplications", () => ({
-  authorizeNamedApplications,
-}));
-
 const saveFilterRule = vi.hoisted(() => vi.fn());
 vi.mock("../api/filters", () => ({ listFilterRevisions: vi.fn(), saveFilterRule }));
 
@@ -133,13 +128,11 @@ describe("saving a rule from Rules", () => {
     // The server still authorizes v1; the phone no longer acts on it.
     expect(published()).toHaveLength(1);
     expect(published()[0]?.rules).toStrictEqual([]);
-    expect(authorizeNamedApplications).not.toHaveBeenCalled();
   });
 
   it("does not touch the device's quiet rules for a new rule", async () => {
     await saveRuleRevision(client, TENANT, "token", request({}));
     expect(configureNotificationSilence).not.toHaveBeenCalled();
     expect(saveFilterRule).toHaveBeenCalledOnce();
-    expect(authorizeNamedApplications).toHaveBeenCalledWith(TENANT, ["com.android.shell"]);
   });
 });

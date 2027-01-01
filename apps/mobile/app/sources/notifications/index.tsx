@@ -57,7 +57,7 @@ export default function NotificationSourceScreen() {
     }
   }, [capabilities]);
   const savedNotice = savedNotificationAppsNotice(appsJustSaved, capabilities);
-  const allowedCount = capabilities?.notificationAllowedPackages.length ?? 0;
+  const disabledCount = capabilities?.notificationDisabledPackages.length ?? 0;
   const unsupported = capabilities !== undefined && capabilities.platform !== "android";
   const capturing =
     capabilities?.notificationListener === true && !capabilities.notificationCapturePaused;
@@ -124,11 +124,6 @@ export default function NotificationSourceScreen() {
           }}
           value={capturing}
         />
-        {allowedCount === 0 && !unsupported ? (
-          <AppText tone="muted" variant="caption">
-            No apps yet. Name an app in a rule, or choose apps below.
-          </AppText>
-        ) : null}
         <AppButton
           label="Open Android access settings"
           onPress={() => void controller.openSystemSettings()}
@@ -138,7 +133,9 @@ export default function NotificationSourceScreen() {
 
       <ReceiptStage label="Allowlist" ordinal={2}>
         <AppText tone="muted" variant="mono">
-          {`${String(allowedCount)} ${allowedCount === 1 ? "app" : "apps"} · title and visible text only`}
+          {disabledCount === 0
+            ? "All apps on · title and visible text only"
+            : `${String(disabledCount)} ${disabledCount === 1 ? "app" : "apps"} off · all other apps on`}
         </AppText>
         <AppText tone="muted" variant="caption">
           Installed app labels and the full launchable-app list remain on this device.

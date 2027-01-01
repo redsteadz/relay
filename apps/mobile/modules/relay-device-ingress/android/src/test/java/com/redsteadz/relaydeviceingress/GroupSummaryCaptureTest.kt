@@ -36,7 +36,7 @@ class GroupSummaryCaptureTest {
       it.writableDatabase.execSQL("DROP TRIGGER IF EXISTS reject_archive_insert")
       it.clearTenant(tenant)
     }
-    NotificationCaptureSettings(context).write(tenant, setOf(packageName), false)
+    NotificationCaptureSettings(context).write(tenant, emptySet(), false)
     Settings.Secure.putString(
       context.contentResolver,
       "enabled_notification_listeners",

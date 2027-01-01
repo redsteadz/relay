@@ -418,7 +418,7 @@ class RelayNotificationListenerService : NotificationListenerService() {
     NotificationDebugDiagnostics.event("configuration found=${configuration != null}")
     if (configuration == null) return null
     NotificationDebugDiagnostics.event(
-      "capture paused=${configuration.paused} allowlistSize=${configuration.allowedPackages.size}"
+      "capture paused=${configuration.paused} disabledSize=${configuration.disabledPackages.size}"
     )
     return if (configuration.paused) null else configuration
   }
@@ -437,18 +437,38 @@ class RelayNotificationListenerService : NotificationListenerService() {
       NotificationCapturePolicy.decide(
         notification.packageName,
         packageName,
-        notification.notification.flags,
-        configuration.allowedPackages
+        NotificationCapturePolicy.facts(notification.notification),
+        configuration.disabledPackages
       )
     when (decision) {
       NotificationCaptureDecision.OWN_NOTIFICATION ->
         NotificationDebugDiagnostics.event("skipped relay's own notification")
-      NotificationCaptureDecision.PACKAGE_NOT_ALLOWED,
-      NotificationCaptureDecision.CAPTURE ->
+      NotificationCaptureDecision.PACKAGE_TURNED_OFF ->
         NotificationDebugDiagnostics.event(
-          "package allowed=${decision == NotificationCaptureDecision.CAPTURE}" +
-            " package=${notification.packageName}"
+          "package turned off package=${notification.packageName}"
         )
+      NotificationCaptureDecision.ONGOING ->
+        NotificationDebugDiagnostics.event(
+          "skipped ongoing notification package=${notification.packageName}"
+        )
+      NotificationCaptureDecision.FOREGROUND_SERVICE ->
+        NotificationDebugDiagnostics.event(
+          "skipped foreground service notification package=${notification.packageName}"
+        )
+      NotificationCaptureDecision.MEDIA ->
+        NotificationDebugDiagnostics.event(
+          "skipped media notification package=${notification.packageName}"
+        )
+      NotificationCaptureDecision.NAVIGATION ->
+        NotificationDebugDiagnostics.event(
+          "skipped navigation notification package=${notification.packageName}"
+        )
+      NotificationCaptureDecision.PROGRESS ->
+        NotificationDebugDiagnostics.event(
+          "skipped progress notification package=${notification.packageName}"
+        )
+      NotificationCaptureDecision.CAPTURE ->
+        NotificationDebugDiagnostics.event("package captured package=${notification.packageName}")
     }
     return decision == NotificationCaptureDecision.CAPTURE
   }

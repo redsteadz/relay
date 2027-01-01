@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { isValidNotificationAllowlist } from "@/lib/notification-capture";
+import { isValidNotificationDisabledPackages } from "@/lib/notification-capture";
 import { logMobileError, runInBackground } from "@/lib/observability";
 import RelayDeviceIngress from "@/modules/relay-device-ingress";
 
@@ -19,14 +19,14 @@ export function useNotificationCaptureController() {
     if (
       capture.mode.tenantId === undefined ||
       capabilities === undefined ||
-      !isValidNotificationAllowlist(capabilities.notificationAllowedPackages)
+      !isValidNotificationDisabledPackages(capabilities.notificationDisabledPackages)
     ) {
-      setMessage("Choose at least one app before updating notification capture.");
+      setMessage("Could not read which apps are turned off.");
       return false;
     }
     await RelayDeviceIngress.configureNotificationCapture(
       capture.mode.tenantId,
-      capabilities.notificationAllowedPackages,
+      capabilities.notificationDisabledPackages,
       paused,
     );
     await capture.refresh();
@@ -55,7 +55,8 @@ export function useNotificationCaptureController() {
     setMessage(undefined);
     try {
       if (intent === "authorize") {
-        if (!(await configure(true))) return;
+        // Never configured is not a pause (ADR-0027): granting Android listener access in settings
+        // is enough for capture to start with every app on, so no settings write is needed here.
         setConsentVisible(false);
         await RelayDeviceIngress.openNotificationAccessSettings();
         return;

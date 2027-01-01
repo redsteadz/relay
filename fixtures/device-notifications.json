@@ -1,5 +1,5 @@
 {
-  "allowedPackages": ["com.example.bank", "com.example.parcels"],
+  "disabledPackages": ["com.example.chat"],
   "rules": {
     "purchase": {
       "categorySlug": "transaction",
@@ -31,7 +31,7 @@
       "title": "Harbour parcel on its way"
     },
     "chat": {
-      "expect": "package-not-allowed",
+      "expect": "package-turned-off",
       "key": "0|com.example.chat|12|null|10233",
       "packageName": "com.example.chat",
       "postedSecondsAgo": 70,

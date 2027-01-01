@@ -13,7 +13,7 @@ import {
 
 const base: DeviceCapabilities = {
   buildVariant: "development",
-  notificationAllowedPackages: ["com.example.app"],
+  notificationDisabledPackages: ["com.example.app"],
   notificationCapturePaused: true,
   notificationListener: false,
   notificationSilenceKillSwitch: true,
@@ -113,8 +113,5 @@ describe("saved notification apps notice", () => {
       savedNotificationAppsNotice(true, { ...granted, notificationCapturePaused: false }),
     ).toBeUndefined();
     expect(savedNotificationAppsNotice(true, base)).toBeUndefined();
-    expect(
-      savedNotificationAppsNotice(true, { ...granted, notificationAllowedPackages: [] }),
-    ).toBeUndefined();
   });
 });

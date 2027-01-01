@@ -143,6 +143,11 @@ issue numbers to be attached.
      into the permanent archive and quiet history once, and a reopen adds nothing.
    - `ArchiveV5UpgradeTest.kt`: a version 5 archive gains the group metadata columns and keeps its
      rows readable.
+   - `NotificationCaptureUpgradeTest.kt`: an old `allowed_packages` capture configuration upgrades
+     to every app on (old allowlist removed, new apps captured), a deliberate pause stays paused, a
+     never-configured phone captures once listener access is granted and the tenant is prepared, a
+     turned-off app is skipped, and ongoing, foreground-service, media, navigation and progress
+     notifications are skipped while an ordinary message is archived.
    - `ArchiveReadTest.kt`: archive pages walk every profile without a prepared tenant; an oversized
      row is reported as `too-large`, separate from `unreadable`, without stopping its page or being
      deleted; derived-only placeholders list without overwriting a real capture; quiet comes only

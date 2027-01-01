@@ -267,9 +267,9 @@ internal object NotificationSilencePolicy {
    * never evaluated and never recorded.
    *
    * An unscoped rule covers everything, so a tenant who writes one does get a ledger spanning every
-   * application Relay captures for them. That is narrower than it sounds: the capture allowlist
-   * already decided which applications those are, Relay already stores their captures, and the
-   * ledger holds no title, text or sender. It adds no category of data about them that the device
+   * application Relay captures for them. That is narrower than it sounds: the capture list (every
+   * app except those turned off) already decided which applications those are, Relay already
+   * stores their captures, and the ledger holds no title, text or sender. It adds no category of data about them that the device
    * did not already hold (ADR-0020).
    */
   fun inScope(snapshot: SilenceSnapshot, packageName: String): Boolean {

@@ -132,9 +132,9 @@ The verdict is recorded **before** the notification is touched. Afterwards the r
 remaining evidence that Relay did anything, so a crash between the two must leave a record of an act
 that did not happen rather than an act with no record.
 
-Scope is the capture allowlist intersected with the applications a rule names. A notification no rule
-names is never evaluated and never recorded, so the ledger cannot become a log of every app a person
-uses.
+Scope is the capture list (every app except those turned off; [ADR-0027](0027-all-apps-on.md))
+intersected with the applications a rule names. A notification no rule names is never evaluated and
+never recorded, so the ledger cannot become a log of every app a person uses.
 
 ### What this does not relax
 

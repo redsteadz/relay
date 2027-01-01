@@ -1,10 +1,13 @@
 ---
-status: accepted
+status: superseded
 date: 2026-10-30
 owners: maintainers
+superseded_by: 0027-all-apps-on
 ---
 
 # ADR-0023: Naming An Application In A Rule Authorizes Its Capture
+
+Superseded by [ADR-0027](0027-all-apps-on.md). Historical context remains below.
 
 ## Context
 

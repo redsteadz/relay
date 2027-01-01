@@ -7,8 +7,8 @@ import type { DeviceCapabilities } from "@/modules/relay-device-ingress";
  * reads, beside the control that grants it. The line is the disclosure: it sits next to the action
  * rather than behind it, so the person reads what they are allowing before they allow it.
  *
- * App selection is not a row. Naming an application in a rule is what lets Relay read it
- * (ADR-0023), so the only thing onboarding needs is the system access the listener itself requires.
+ * App selection is not a row. Every app is on unless turned off later (ADR-0027), so the only
+ * thing onboarding needs is the system access the listener itself requires.
  */
 
 export type PermissionState = "checking" | "needed" | "granted" | "restricted" | "unavailable";
@@ -47,7 +47,7 @@ export function notificationPermission(
           ? "granted"
           : "needed";
   return {
-    detail: "Only from apps your rules name. Encrypted on this phone.",
+    detail: "All apps except ones you turn off. Encrypted on this phone.",
     icon: "bell-outline",
     id: "notifications",
     state,

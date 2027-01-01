@@ -473,7 +473,7 @@ class NotificationSilencePolicyTest {
     )
   }
 
-  // Scope is what the ledger records. An unscoped rule covers everything the capture allowlist
+  // Scope is what the ledger records. An unscoped rule covers everything the capture list
   // already admits -- which is the cost of the feature, and is why the row says so.
   @Test
   fun `an unscoped rule puts every application in scope`() {

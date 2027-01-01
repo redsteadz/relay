@@ -95,7 +95,7 @@ class ClearAllCaptureDataTest {
   @Test
   fun `settings clearAll forgets preferences written by either profile`() {
     val capture = NotificationCaptureSettings(context)
-    capture.write(profileA, setOf("com.example.syntheticchat"), false)
+    capture.write(profileA, emptySet(), false)
     capture.clearAll()
     assertNull(capture.read())
 
