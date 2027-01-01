@@ -555,6 +555,21 @@ async function fileProfile(
   );
   if (profile.captures.length === 0) return { changed: 0, failed: 0 };
 
+  // Deleting a rule removes every revision from filter_rules, while pausing or editing keeps them.
+  // A message a deleted rule filed stays filed unless a live rule matches it; pausing still
+  // withdraws as before.
+  const knownRuleIds = new Set(revisions.map((revision) => revision.id));
+  const preservedFilingIds = new Set<string>();
+  for (const [sourceItemId, existing] of profile.rawClassifications) {
+    if (
+      existing.categoryId !== null &&
+      existing.filterRuleId !== null &&
+      !knownRuleIds.has(existing.filterRuleId)
+    ) {
+      preservedFilingIds.add(sourceItemId);
+    }
+  }
+
   const saved = hasSemanticRules ? await listSemanticDecisions(database, profileId) : [];
   const remembered = rememberedDecisions(saved);
   let semanticDecisions = new Map(remembered.decisions);
@@ -567,7 +582,9 @@ async function fileProfile(
     semanticDecisions.size > 0 ? semanticDecisions : undefined,
   );
   let writes = first.writes;
-  let withdrawals = first.withdrawals;
+  let withdrawals = first.withdrawals.filter(
+    (withdrawal) => !preservedFilingIds.has(withdrawal.sourceItemId),
+  );
   let pending = first.pending;
   let filed = first.filed;
   let notSureEntries = first.notSure;
@@ -634,7 +651,9 @@ async function fileProfile(
           }
           const full = classificationPass(profile.captures, rules, semanticDecisions);
           writes = full.writes;
-          withdrawals = full.withdrawals;
+          withdrawals = full.withdrawals.filter(
+            (withdrawal) => !preservedFilingIds.has(withdrawal.sourceItemId),
+          );
           pending = full.pending;
           filed = full.filed;
           notSureEntries = full.notSure;
@@ -659,7 +678,13 @@ async function fileProfile(
   const notSureWritten = new Set<string>();
   for (const entry of notSureEntries) {
     const sourceItemId = entry.capture.sourceItemId;
-    if (filed.has(sourceItemId) || notSureWritten.has(sourceItemId)) continue;
+    if (
+      filed.has(sourceItemId) ||
+      notSureWritten.has(sourceItemId) ||
+      preservedFilingIds.has(sourceItemId)
+    ) {
+      continue;
+    }
     const key = semanticKey(sourceItemId, entry.filterRuleId);
     const confidence = notSureConfidence.get(key);
     if (confidence === undefined) continue;

@@ -5,6 +5,7 @@ import {
   deviceSemanticRefusalExplanation,
   evaluateDeviceSemanticClause,
 } from "@/lib/device-semantic";
+import { logMobileError } from "@/lib/observability";
 
 import type { RulePreviewMessage } from "../api/ruleMessages";
 import { previewFilterOutcomes } from "./filterPresentation";
@@ -22,6 +23,11 @@ type Evaluator = (
   config: DeviceSemanticConfig,
 ) => Promise<DeviceSemanticResult>;
 
+export type RuleTryListener = (
+  message: RulePreviewMessage,
+  result: DeviceSemanticResult,
+) => Promise<void> | void;
+
 /**
  * Runs the current rule against the messages on screen without saving or filing anything.
  *
@@ -33,6 +39,7 @@ export async function tryRuleOnMessages(
   messages: readonly RulePreviewMessage[],
   config: DeviceSemanticConfig | undefined,
   evaluate: Evaluator = evaluateDeviceSemanticClause,
+  options: { onEvaluated?: RuleTryListener } = {},
 ): Promise<RuleTryResult> {
   const outcomes = previewFilterOutcomes(plan, messages);
   const clause = plan.semantic;
@@ -53,6 +60,20 @@ export async function tryRuleOnMessages(
       const message = messages[index];
       if (message === undefined) return;
       const result = await evaluate(clause, message.item, config);
+      // A Try request leaves the phone just like a filing request, so it is recorded even when the
+      // model fails or is unsure. A recording failure must not turn a completed Try into an error.
+      if (options.onEvaluated !== undefined) {
+        try {
+          await options.onEvaluated(message, result);
+        } catch (error: unknown) {
+          logMobileError("filters.rule_try_result_unrecorded", error, {
+            code: "RULE_TRY_RESULT_UNRECORDED",
+            integration: "device-semantic",
+            metadata: { disclosed: result.disclosure !== undefined },
+            operation: "recordDeviceDisclosure",
+          });
+        }
+      }
       if (result.decision === "match") {
         matchedIds.add(outcome.id);
         return;
