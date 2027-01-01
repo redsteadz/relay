@@ -86,6 +86,21 @@ function normalizeText(value: string): string {
   return value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
 }
 
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && text[cursor] === "\\"; cursor -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function hasClosingQuote(text: string, start: number, quote: '"' | "'"): boolean {
+  for (let index = start + 1; index < text.length; index += 1) {
+    if (text[index] === quote && !isEscaped(text, index)) return true;
+  }
+  return false;
+}
+
 function splitClauses(intent: string): string[] {
   const clauses: string[] = [];
   let quote: '"' | "'" | undefined;
@@ -93,7 +108,7 @@ function splitClauses(intent: string): string[] {
   let index = 0;
   while (index < intent.length) {
     const character = intent[index];
-    if (quote !== undefined && character === quote && intent[index - 1] !== "\\") {
+    if (quote !== undefined && character === quote && !isEscaped(intent, index)) {
       quote = undefined;
       index += 1;
       continue;
@@ -101,8 +116,9 @@ function splitClauses(intent: string): string[] {
     if (
       quote === undefined &&
       (character === '"' || character === "'") &&
+      !isEscaped(intent, index) &&
       (index === 0 || /[\s,(]/u.test(intent[index - 1] ?? "")) &&
-      intent.indexOf(character, index + 1) !== -1
+      hasClosingQuote(intent, index, character)
     ) {
       quote = character;
       index += 1;
@@ -121,6 +137,35 @@ function splitClauses(intent: string): string[] {
   }
   clauses.push(intent.slice(start).trim());
   return clauses.filter((clause) => clause.length > 0);
+}
+
+/**
+ * The inside of a clause that is one quoted string, or undefined when the clause is not that.
+ *
+ * The rule builder stores its sentence as one double-quoted clause so the sentence is invisible to
+ * clause splitting and field parsing. Escapes are the ones the builder writes: backslash before a
+ * backslash or the enclosing quote. A quote that closes before the end means the clause is not one
+ * quoted string, so callers keep treating it as an ordinary unquoted clause.
+ */
+function readWholeQuotedClause(clause: string): string | undefined {
+  const quote = clause[0];
+  if ((quote !== '"' && quote !== "'") || clause.length < 2) return undefined;
+  let decoded = "";
+  for (let index = 1; index < clause.length; index += 1) {
+    const character = clause[index];
+    if (character === "\\") {
+      const next = clause[index + 1];
+      if (next === undefined) return undefined;
+      decoded += next;
+      index += 1;
+      continue;
+    }
+    if (character === quote) {
+      return index === clause.length - 1 ? decoded : undefined;
+    }
+    decoded += character;
+  }
+  return undefined;
 }
 
 function readValue(raw: string): string | undefined {
@@ -170,7 +215,8 @@ function canonicalValue(
 }
 
 type ParsedClause =
-  { predicate: FilterPredicate } | { unsupported: FilterUnsupportedClause; field?: FilterField };
+  | { predicate: FilterPredicate }
+  | { unsupported: FilterUnsupportedClause; field?: FilterField; quoted?: boolean };
 
 function unsupported(
   text: string,
@@ -187,6 +233,14 @@ function parseClause(
   clause: string,
   categories: readonly FilterCategoryDescriptor[],
 ): ParsedClause {
+  const quoted = readWholeQuotedClause(clause);
+  if (quoted !== undefined && quoted.trim().length > 0) {
+    return {
+      quoted: true,
+      unsupported: { text: quoted.slice(0, 1000), reason: "semantic-required" },
+    };
+  }
+
   const sourceMatch = /^from\s+(gmail|sms|emails?|notifications?)$/iu.exec(clause);
   if (sourceMatch?.[1] !== undefined) {
     return {
@@ -272,7 +326,11 @@ function allowedFieldsFor(
 ): FilterField[] {
   const fields = new Set<FilterField>();
   for (const clause of parsed) {
-    if ("unsupported" in clause && clause.unsupported.reason === "semantic-required") {
+    if (
+      "unsupported" in clause &&
+      clause.unsupported.reason === "semantic-required" &&
+      clause.quoted !== true
+    ) {
       if (clause.field !== undefined) fields.add(clause.field);
       else {
         const text = normalizeText(clause.unsupported.text);

@@ -38,7 +38,7 @@ describe("rule builder apps and sentence", () => {
     };
     const intent = ruleIntentFromAppsAndSentence(condition);
     expect(intent).toBe(
-      "app in com.example.mail, com.example.chat and messages from my boss about deadlines",
+      'app in com.example.mail, com.example.chat and "messages from my boss about deadlines"',
     );
 
     const { plan } = compileFilterPlan(intent);
@@ -57,7 +57,7 @@ describe("rule builder apps and sentence", () => {
       applicationIds: [" com.example.mail ", "com.example.mail", ""],
       sentence: "  delivery updates  ",
     });
-    expect(draft.intent).toBe("app in com.example.mail and delivery updates");
+    expect(draft.intent).toBe('app in com.example.mail and "delivery updates"');
     expect(draft.name).toBe("Delivery updates");
     expect(draft.enabled).toBe(true);
     expect(draft.categoryId).toBeUndefined();
@@ -69,7 +69,7 @@ describe("rule builder apps and sentence", () => {
       categoryId: null,
       creationKey: "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
       enabled: true,
-      intent: "app in com.example.mail and delivery updates",
+      intent: 'app in com.example.mail and "delivery updates"',
       name: "Delivery updates",
     });
   });
@@ -203,6 +203,80 @@ describe("rule builder apps and sentence", () => {
     expect(outcomes.map((outcome) => outcome.decision)).toEqual(["undecided", "no-match"]);
   });
 
+  it.each([
+    "a job offer",
+    "someone asks me to call them back",
+    "a client wants me to send a file",
+    "my boss and my manager ask me to call",
+    "message is urgent",
+    "subject contains invoice",
+    "title is about rent",
+    "use of my card abroad",
+    "a parcel delivery post",
+    "from sms",
+    "a job offer or an interview",
+    "category is Work",
+    "dad's messages and mum's",
+  ])("keeps %j as one model question through the builder and compiler", (sentence) => {
+    const intent = ruleIntentFromAppsAndSentence({
+      applicationIds: ["com.whatsapp"],
+      sentence,
+    });
+    const { plan, unsupportedClauses } = compileFilterPlan(intent);
+
+    expect(plan.deterministic).toEqual({
+      field: "source.applicationId",
+      operator: "in",
+      value: ["com.whatsapp"],
+    });
+    expect(plan.semantic?.question).toBe(`Does this item satisfy: ${sentence}`);
+    expect(unsupportedClauses).toEqual([{ text: sentence, reason: "semantic-required" }]);
+    expect(ruleConditionFromRevision({ intent })).toEqual({
+      applicationIds: ["com.whatsapp"],
+      kind: "apps",
+      sentence,
+    });
+    expect(
+      previewFilterOutcomes(plan, [
+        {
+          id: "whatsapp-lunch",
+          item: {
+            attributes: {},
+            body: "see you at 1",
+            sender: "x",
+            source: { applicationId: "com.whatsapp", kind: "notification" },
+            subject: "lunch",
+          },
+          label: "Lunch",
+          synthetic: false,
+        },
+      ]),
+    ).toEqual([expect.objectContaining({ decision: "undecided" })]);
+  });
+
+  it("escapes inner quotes and backslashes in the sentence and reads them back unchanged", () => {
+    const sentence = 'ask about "urgent" and C:\\tmp\\files';
+    const intent = ruleIntentFromAppsAndSentence({
+      applicationIds: ["com.example.mail"],
+      sentence,
+    });
+    expect(intent).toBe(
+      'app in com.example.mail and "ask about \\"urgent\\" and C:\\\\tmp\\\\files"',
+    );
+    const { plan } = compileFilterPlan(intent);
+    expect(plan.deterministic).toEqual({
+      field: "source.applicationId",
+      operator: "in",
+      value: ["com.example.mail"],
+    });
+    expect(plan.semantic?.question).toBe(`Does this item satisfy: ${sentence}`);
+    expect(ruleConditionFromRevision({ intent })).toEqual({
+      applicationIds: ["com.example.mail"],
+      kind: "apps",
+      sentence,
+    });
+  });
+
   it("opens an older app-and-sentence rule in the builder", () => {
     expect(
       ruleConditionFromRevision({ intent: "app is com.example.bank and asks about receipts" }),
@@ -220,6 +294,36 @@ describe("rule builder apps and sentence", () => {
       kind: "apps",
       sentence: "asks about receipts",
     });
+  });
+
+  it("keeps the same plan when a rule is renamed or paused", () => {
+    const saved = ruleDraftFromAppsAndSentence({
+      applicationIds: ["com.example.mail"],
+      sentence: "message is urgent and someone asks me to call them back",
+    });
+    const revision = revisionFor(saved.intent);
+    const opened = editableRuleFromRevision(revision);
+    const original = compileFilterPlan(saved.intent).plan;
+    expect(compileFilterPlan(opened.draft.intent).plan).toEqual(original);
+    expect(original.deterministic).toEqual({
+      field: "source.applicationId",
+      operator: "in",
+      value: ["com.example.mail"],
+    });
+    expect(original.semantic?.question).toBe(
+      "Does this item satisfy: message is urgent and someone asks me to call them back",
+    );
+
+    const olderIntent = "app is com.example.bank and looks urgent";
+    const olderPlan = compileFilterPlan(olderIntent).plan;
+    const olderOpened = editableRuleFromRevision(revisionFor(olderIntent));
+    expect(olderOpened.condition).toEqual({
+      applicationIds: ["com.example.bank"],
+      kind: "apps",
+      sentence: "looks urgent",
+    });
+    expect(olderOpened.draft.intent).toBe(olderIntent);
+    expect(compileFilterPlan(olderOpened.draft.intent).plan).toEqual(olderPlan);
   });
 
   it("opens an older rule that does not fit with its text unchanged", () => {
@@ -243,6 +347,12 @@ describe("rule builder apps and sentence", () => {
       "app is com.example.bank",
       "app in com.example.a, com.example.b",
       "  app in com.example.a, com.example.b and trailing space preserved? ",
+      "app is com.example.bank and message is urgent",
+      "app is com.example.bank and subject contains invoice",
+      "app is com.example.bank and title is about rent",
+      "app is com.example.bank and from sms",
+      "app is com.example.bank and category is Work",
+      "app is com.example.bank and someone asks me to call them back",
     ]) {
       expect(ruleConditionFromRevision({ intent })).toEqual({ intent, kind: "text" });
     }

@@ -2,16 +2,20 @@
  * The rule builder's two inputs: chosen apps and one sentence.
  *
  * The stored rule format already holds both without a schema change. An intent beginning
- * `app in com.example.one, com.example.two and <sentence>` compiles into a deterministic
- * `source.applicationId` predicate for the selected apps and a semantic question for the sentence,
- * which is exactly what the old free-text editor could produce. These pure functions write that
- * intent and read it back for editing.
+ * `app in com.example.one, com.example.two and "<sentence>"` compiles into a deterministic
+ * `source.applicationId` predicate for the selected apps and a semantic question for the sentence.
+ * The sentence is one quoted clause, with inner quotes and backslashes escaped, so the compiler
+ * never splits it on "and", never reads field words in it as predicates and never drops words such
+ * as "call" or "send" as action language. These pure functions write that intent and read it back
+ * for editing.
  *
- * A rule whose intent does not have that shape is not guessed at. It opens as its stored text
- * unchanged, so an older rule can still be edited without losing words to the builder's parser.
+ * Older unquoted rules keep their compiled meaning. One fits the builder only when its text after
+ * the app part compiles as a model question and nothing else; otherwise it opens as its stored text
+ * unchanged, so no older rule loses words or changes meaning through the builder.
  */
 
 import type { FilterRuleVersion } from "@relay/contracts";
+import { compileFilterPlan } from "@relay/domain";
 
 import { filterDraftFor, type FilterDraft } from "./filterPresentation";
 
@@ -52,6 +56,32 @@ function normalizeApplicationIds(applicationIds: readonly string[]): string[] {
   return unique;
 }
 
+/** One quoted clause, matching the compiler's decoding of escaped backslashes and quotes. */
+function quoteSentence(sentence: string): string {
+  return `"${sentence.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"')}"`;
+}
+
+function unquoteSentence(clause: string): string | undefined {
+  const quote = clause[0];
+  if ((quote !== '"' && quote !== "'") || clause.length < 2) return undefined;
+  let decoded = "";
+  for (let index = 1; index < clause.length; index += 1) {
+    const character = clause[index];
+    if (character === "\\") {
+      const next = clause[index + 1];
+      if (next === undefined) return undefined;
+      decoded += next;
+      index += 1;
+      continue;
+    }
+    if (character === quote) {
+      return index === clause.length - 1 ? decoded : undefined;
+    }
+    decoded += character;
+  }
+  return undefined;
+}
+
 function validateParts(condition: RuleBuilderCondition): ValidRuleParts {
   const applicationIds = normalizeApplicationIds(condition.applicationIds);
   if (applicationIds.length === 0) return { message: "Choose at least one app.", ok: false };
@@ -65,7 +95,7 @@ function validateParts(condition: RuleBuilderCondition): ValidRuleParts {
   }
   const sentence = condition.sentence.trim();
   if (sentence.length === 0) return { message: "Type what should match.", ok: false };
-  const intent = `app in ${applicationIds.join(", ")} and ${sentence}`;
+  const intent = `app in ${applicationIds.join(", ")} and ${quoteSentence(sentence)}`;
   if (intent.length > RULE_BUILDER_MAX_INTENT_LENGTH) {
     return { message: "Keep the sentence shorter.", ok: false };
   }
@@ -120,6 +150,43 @@ function unquoteValue(value: string): string {
   return trimmed;
 }
 
+function applicationPredicate(
+  operator: "is" | "in",
+  applicationIds: readonly string[],
+): Record<string, unknown> | undefined {
+  if (operator === "is") {
+    return applicationIds.length === 1
+      ? { field: "source.applicationId", operator: "equals", value: applicationIds[0] }
+      : undefined;
+  }
+  return { field: "source.applicationId", operator: "in", value: [...applicationIds] };
+}
+
+function isPureModelQuestion(
+  intent: string,
+  expectedPredicate: Record<string, unknown> | undefined,
+  sentence: string,
+): boolean {
+  if (expectedPredicate === undefined) return false;
+  let compilation;
+  try {
+    compilation = compileFilterPlan(intent);
+  } catch {
+    return false;
+  }
+  if (JSON.stringify(compilation.plan.deterministic) !== JSON.stringify(expectedPredicate)) {
+    return false;
+  }
+  if (compilation.plan.semantic === undefined) return false;
+  // The text after the app part must compile to model questions only: no dropped action words, no
+  // invalid field value and no clause parsed as a literal predicate.
+  return (
+    compilation.unsupportedClauses.length > 0 &&
+    compilation.unsupportedClauses.every((clause) => clause.reason === "semantic-required") &&
+    sentence.length > 0
+  );
+}
+
 function parseApplicationClause(intent: string): RuleBuilderCondition | undefined {
   const match = /^(?:app|application)\s+(is|in)\s+/iu.exec(intent);
   if (match === null) return undefined;
@@ -127,10 +194,10 @@ function parseApplicationClause(intent: string): RuleBuilderCondition | undefine
   const separator = intent.indexOf(" and ", clauseStart);
   if (separator === -1) return undefined;
   const right = intent.slice(clauseStart, separator);
-  const sentence = intent.slice(separator + " and ".length);
-  if (sentence.length === 0 || sentence !== sentence.trim()) return undefined;
+  const rawSentence = intent.slice(separator + " and ".length);
+  if (rawSentence.length === 0 || rawSentence !== rawSentence.trim()) return undefined;
 
-  const operator = match[1]?.toLocaleLowerCase("en-US");
+  const operator = match[1]?.toLocaleLowerCase("en-US") === "is" ? "is" : "in";
   const values = operator === "is" ? [right] : right.split(",");
   const applicationIds = values.map(unquoteValue).filter((value) => value.length > 0);
   if (applicationIds.length === 0 || applicationIds.length !== values.length) return undefined;
@@ -138,18 +205,33 @@ function parseApplicationClause(intent: string): RuleBuilderCondition | undefine
   if (new Set(applicationIds).size !== applicationIds.length) return undefined;
   if (applicationIds.length > RULE_BUILDER_MAX_APPS) return undefined;
 
-  const validated = validateParts({ applicationIds, sentence });
+  const quotedSentence = unquoteSentence(rawSentence);
+  if (quotedSentence !== undefined) {
+    if (quotedSentence.length === 0 || quotedSentence !== quotedSentence.trim()) return undefined;
+    const validated = validateParts({ applicationIds, sentence: quotedSentence });
+    if (!validated.ok) return undefined;
+    return { applicationIds: validated.applicationIds, sentence: quotedSentence };
+  }
+
+  // An older unquoted rule fits only if everything after the app part is one or more model
+  // questions and the app part compiles exactly as written. A literal field predicate, a dropped
+  // action word or an invalid value keeps the rule in its text editor.
+  if (!isPureModelQuestion(intent, applicationPredicate(operator, applicationIds), rawSentence)) {
+    return undefined;
+  }
+  const validated = validateParts({ applicationIds, sentence: rawSentence });
   if (!validated.ok) return undefined;
-  return { applicationIds: validated.applicationIds, sentence };
+  return { applicationIds: validated.applicationIds, sentence: rawSentence };
 }
 
 /**
  * The builder inputs for a stored revision, or its text unchanged when it does not fit.
  *
  * A revision fits when its intent starts with an app clause naming one to 32 apps and continues
- * with a sentence. `app is X and ...`, `app in X, Y and ...` and the `application` spelling all
- * read as the builder's shape; anything else returns `kind: "text"` with the stored intent intact,
- * including its spacing.
+ * with either one quoted sentence or an older unquoted suffix that compiles only as a model
+ * question. `app is X and ...`, `app in X, Y and ...` and the `application` spelling all read as the
+ * builder's shape; anything else, including an older literal field rule, returns `kind: "text"` with
+ * the stored intent intact, including its spacing.
  */
 export function ruleConditionFromRevision(
   revision: Pick<FilterRuleVersion, "intent">,
@@ -196,15 +278,18 @@ export type EditableRule = {
 export function editableRuleFromRevision(revision: FilterRuleVersion): EditableRule {
   const condition = ruleConditionFromRevision(revision);
   if (condition.kind === "text") return { condition, draft: filterDraftFor(revision) };
+  const draft = ruleDraftFromAppsAndSentence({
+    applicationIds: condition.applicationIds,
+    categoryId: revision.categoryId,
+    enabled: revision.enabled,
+    name: revision.name,
+    sentence: condition.sentence,
+    series: { expectedVersion: revision.version, seriesId: revision.seriesId },
+  });
   return {
     condition,
-    draft: ruleDraftFromAppsAndSentence({
-      applicationIds: condition.applicationIds,
-      categoryId: revision.categoryId,
-      enabled: revision.enabled,
-      name: revision.name,
-      sentence: condition.sentence,
-      series: { expectedVersion: revision.version, seriesId: revision.seriesId },
-    }),
+    // Keeping the stored intent means a rename or pause saves an identical plan, including for an
+    // older unquoted rule that fits the builder. Changing the apps or sentence recomposes it.
+    draft: { ...draft, intent: revision.intent },
   };
 }

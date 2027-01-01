@@ -16,6 +16,7 @@ import {
   compileNotificationSilenceRule,
   evaluateFilter,
   extractSourceEvents,
+  filterItem,
   normalizeCategoryName,
   normalizeSourceFacts,
   sourceEventSetFingerprint,
@@ -193,6 +194,65 @@ describe("compileFilterPlan", () => {
 
     expect(result.plan.deterministic).toEqual(deterministic);
     expect(result.unsupportedClauses).toEqual([]);
+  });
+
+  it.each([
+    "a job offer",
+    "someone asks me to call them back",
+    "a client wants me to send a file",
+    "my boss and my manager ask me to call",
+    "message is urgent",
+    "subject contains invoice",
+    "title is about rent",
+    "use of my card abroad",
+    "a parcel delivery post",
+    "from sms",
+    "a job offer or an interview",
+    "category is Work",
+    "dad's messages and mum's",
+  ])("treats a fully quoted builder clause %j as one model question", (sentence) => {
+    const result = compileFilterPlan(`app in com.whatsapp and "${sentence}"`);
+
+    expect(result.plan.deterministic).toEqual({
+      field: "source.applicationId",
+      operator: "in",
+      value: ["com.whatsapp"],
+    });
+    expect(result.plan.semantic).toEqual({
+      allowedFields: ["subject", "body"],
+      minimumConfidence: 0.8,
+      question: `Does this item satisfy: ${sentence}`,
+    });
+    expect(result.unsupportedClauses).toEqual([{ text: sentence, reason: "semantic-required" }]);
+    expect(
+      evaluateFilter(
+        result.plan,
+        filterItem({
+          body: "see you at 1",
+          sender: "x",
+          source: { applicationId: "com.whatsapp", kind: "notification" },
+          subject: "lunch",
+        }),
+      ),
+    ).toBe("undecided");
+  });
+
+  it("decodes escaped quotes and backslashes in a fully quoted clause without splitting on and", () => {
+    const result = compileFilterPlan(
+      'app in com.whatsapp and "ask about \\"urgent\\" and C:\\\\tmp"',
+    );
+
+    expect(result.plan.deterministic).toEqual({
+      field: "source.applicationId",
+      operator: "in",
+      value: ["com.whatsapp"],
+    });
+    expect(result.plan.semantic?.question).toBe(
+      'Does this item satisfy: ask about "urgent" and C:\\tmp',
+    );
+    expect(result.unsupportedClauses).toEqual([
+      { text: 'ask about "urgent" and C:\\tmp', reason: "semantic-required" },
+    ]);
   });
 
   it("does not treat apostrophes as quoted clause delimiters", () => {

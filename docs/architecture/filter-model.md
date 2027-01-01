@@ -22,11 +22,14 @@ undecided and cannot trigger automatic effects.
 ## Apps and a sentence
 
 The rule builder writes apps and one sentence as the intent
-`app in com.example.one, com.example.two and <sentence>`. The compiler already reads that as a
-deterministic `source.applicationId` predicate for the chosen apps and a semantic question for the
-sentence, so the stored rule format does not change. `ruleBuilder.ts` in the mobile app composes
-that intent from selected apps and a sentence and recovers both for editing; a stored intent without
-that shape opens as its text unchanged.
+`app in com.example.one, com.example.two and "<sentence>"`, escaping inner quotes and backslashes.
+The compiler reads a fully quoted clause as one semantic question: it never splits on "and", never
+matches field words inside it and never drops action words such as "call" or "send". The deterministic
+side is still a `source.applicationId` predicate for the chosen apps, so the stored rule format does
+not change. `ruleBuilder.ts` in the mobile app composes that intent from selected apps and a
+sentence and recovers both for editing. An older unquoted rule fits the builder only when the text
+after its app part compiles as a model question and nothing else; any other stored intent opens as
+its text unchanged.
 
 Before a person taps Try, the builder reads recent archived messages from the chosen apps through
 the local archive, with no model call. Evaluating the sentence against those messages happens after
