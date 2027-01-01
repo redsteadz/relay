@@ -114,12 +114,13 @@ echo "model_result=$(head -1 "$out/model/RESULT" 2>/dev/null)" >> "$SUMMARY"
 
 downgrade_status="not-run"
 if [[ "$run_downgrade" == "1" ]]; then
-  if [[ "$model_status" != "0" ]]; then
-    echo "downgrade_status=not-run reason=model-group-failed" >> "$SUMMARY"
-  elif [[ ! -f "$out/model/model-ledger.json" ]]; then
+  if [[ ! -f "$out/model/model-ledger.json" ]]; then
     echo "downgrade_status=not-run reason=missing-model-ledger" >> "$SUMMARY"
     downgrade_status=1
   else
+    if [[ "$model_status" != "0" ]]; then
+      echo "downgrade_note=model-group-had-failures rollback-still-run" >> "$SUMMARY"
+    fi
     echo "[gate] installing previous APK over model run data" | tee -a "$SUMMARY"
     cp "$out/model/model-ledger.json" "$out/rollback/model-ledger.json"
     install_status=0
