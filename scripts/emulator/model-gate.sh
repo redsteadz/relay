@@ -142,6 +142,7 @@ if [[ "$run_downgrade" == "1" ]]; then
     fi
   fi
 else
+  downgrade_status="skipped"
   echo "downgrade_status=skipped reason=no-downgrade-flag" >> "$SUMMARY"
 fi
 
