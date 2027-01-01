@@ -334,7 +334,7 @@ class ModelRunner(InboxRunner):
     def ensure_rules(self) -> tuple[str, str]:
         alpha = self.rule_id(ALPHA_RULE)
         if not alpha:
-            alpha = self.create_rule(ALPHA_RULE, ALPHA_INTENT, "Bills")
+            alpha = self.create_rule(ALPHA_RULE, ALPHA_INTENT, "Promotions")
         beta = self.rule_id(BETA_RULE)
         if not beta:
             beta = self.create_rule(BETA_RULE, BETA_INTENT, "Deliveries")
