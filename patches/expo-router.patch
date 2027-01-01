@@ -61,3 +61,24 @@ index c080a5853fa71f2708c6ed0f15092b6f43231f76..e5ad0cd5d40c94da9251ac0c7b5fd6d8
      (0, react_1.useEffect)(() => {
          const listener = (url) => {
              if (!enabled) {
+diff --git a/build/react-navigation/bottom-tabs/views/TabBarIcon.js b/build/react-navigation/bottom-tabs/views/TabBarIcon.js
+--- a/build/react-navigation/bottom-tabs/views/TabBarIcon.js
++++ b/build/react-navigation/bottom-tabs/views/TabBarIcon.js
+@@ -30,7 +30,7 @@
+                     ? styles.wrapperUikitCompact
+                     : styles.wrapperUikit,
+             style,
+-        ], children: [(0, jsx_runtime_1.jsx)(react_native_1.View, { style: [
++        ], children: [(0, jsx_runtime_1.jsx)(react_native_1.View, { collapsable: false, style: [
+                     styles.icon,
+                     {
+                         opacity: activeOpacity,
+@@ -41,7 +41,7 @@
+                     focused: true,
+                     size: iconSize,
+                     color: activeTintColor,
+-                }) }), (0, jsx_runtime_1.jsx)(react_native_1.View, { style: [styles.icon, { opacity: inactiveOpacity }], children: renderIcon({
++                }) }), (0, jsx_runtime_1.jsx)(react_native_1.View, { collapsable: false, style: [styles.icon, { opacity: inactiveOpacity }], children: renderIcon({
+                     focused: false,
+                     size: iconSize,
+                     color: inactiveTintColor,
