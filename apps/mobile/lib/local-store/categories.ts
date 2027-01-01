@@ -284,22 +284,49 @@ export async function updateLocalCategory(
       sort_order: input.sortOrder ?? current.sort_order,
     };
 
-    await database.runAsync(
-      `UPDATE categories
-          SET name = ?, normalized_name = ?, description = ?, quiet_by_default = ?,
-              sort_order = ?, archived_at = ?
-        WHERE tenant_id = ? AND id = ?`,
-      [
-        next.name,
-        next.normalized_name,
-        next.description,
-        next.quiet_by_default,
-        next.sort_order,
-        next.archived_at,
-        tenantId,
-        id,
-      ],
-    );
+    const restored = current.archived_at !== null && next.archived_at === null;
+    await withExclusiveTransaction(database, async (transaction) => {
+      await transaction.runAsync(
+        `UPDATE categories
+            SET name = ?, normalized_name = ?, description = ?, quiet_by_default = ?,
+                sort_order = ?, archived_at = ?
+          WHERE tenant_id = ? AND id = ?`,
+        [
+          next.name,
+          next.normalized_name,
+          next.description,
+          next.quiet_by_default,
+          next.sort_order,
+          next.archived_at,
+          tenantId,
+          id,
+        ],
+      );
+      if (restored) {
+        // Messages that matched this category while it was archived went to Unfiled and were
+        // marked as evaluated under the unchanged rules key. Restoring drops only those marks,
+        // for this profile and this category's rules, so the next pass files them normally; a
+        // capture filed elsewhere or by another rule keeps its mark and stays untouched.
+        await transaction.runAsync(
+          `DELETE FROM filing_marks
+            WHERE tenant_id = ?
+              AND profile_id = ?
+              AND EXISTS (
+                SELECT 1
+                  FROM classifications current_classification
+                  JOIN filter_rules fr
+                    ON fr.tenant_id = current_classification.tenant_id
+                   AND fr.id = current_classification.filter_rule_id
+                 WHERE current_classification.tenant_id = filing_marks.tenant_id
+                   AND current_classification.source_item_id = filing_marks.source_item_id
+                   AND current_classification.superseded_at IS NULL
+                   AND current_classification.category_id IS NULL
+                   AND fr.category_id = ?
+              )`,
+          [tenantId, tenantId, id],
+        );
+      }
+    });
     return rowToCategory(next, "updateLocalCategory");
   } catch (error: unknown) {
     if (error instanceof CategoryError) throw error;

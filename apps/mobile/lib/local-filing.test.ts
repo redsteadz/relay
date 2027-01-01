@@ -285,7 +285,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       await updateLocalCategory(store, TENANT, work.id, { archived: false }, () => NOW);
       const third = captureId(3);
       await insertCapture(store, {}, third, "2027-01-03T00:00:00.000Z");
-      expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+      expect(await runLocalFilingPass()).toMatchObject({ changed: 2, failed: 0 });
       rows = await store.getAllAsync(
         `SELECT category_id, filter_rule_id, source_item_id
            FROM classifications
@@ -295,7 +295,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       );
       expect(rows).toEqual([
         { category_id: work.id, filter_rule_id: saved.rule.id, source_item_id: CAPTURE },
-        { category_id: null, filter_rule_id: saved.rule.id, source_item_id: second },
+        { category_id: work.id, filter_rule_id: saved.rule.id, source_item_id: second },
         { category_id: work.id, filter_rule_id: saved.rule.id, source_item_id: third },
       ]);
     } finally {
@@ -353,10 +353,17 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
 
       await updateLocalCategory(store, TENANT, work.id, { archived: false }, () => NOW);
       await insertCapture(store, {}, restored, "2027-01-03T00:00:00.000Z");
-      expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+      expect(await runLocalFilingPass()).toMatchObject({ changed: 2, failed: 0 });
       const restoredRows = await rowsFor(restored);
       expect(restoredRows).toHaveLength(1);
       expect(restoredRows[0]).toMatchObject({
+        category_id: work.id,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+      const refiledRows = await rowsFor(later);
+      expect(refiledRows).toHaveLength(2);
+      expect(refiledRows[1]).toMatchObject({
         category_id: work.id,
         filter_rule_id: saved.rule.id,
         superseded_at: null,
@@ -496,6 +503,203 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         superseded_at: null,
       });
       expect(before[0]).toMatchObject({ category_id: trips.id, superseded_at: null });
+    } finally {
+      close();
+    }
+  });
+
+  it("files an archived-window match to its category on the first pass after restore", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const trips = await createLocalCategory(store, TENANT, { slug: "trips", name: "Trips" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Trips rule", intent: "sender contains bank", categoryId: trips.id },
+        () => NOW,
+      );
+      await updateLocalCategory(store, TENANT, trips.id, { archived: true }, () => NOW);
+
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      let rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: null,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+
+      await updateLocalCategory(store, TENANT, trips.id, { archived: false }, () => NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.superseded_at).not.toBeNull();
+      expect(rows[1]).toMatchObject({
+        category_id: trips.id,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+    } finally {
+      close();
+    }
+  });
+
+  it("files an archived-window match under the renamed rule on the first pass after restore", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const trips = await createLocalCategory(store, TENANT, { slug: "trips", name: "Trips" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Trips rule", intent: "sender contains bank", categoryId: trips.id },
+        () => NOW,
+      );
+      await updateLocalCategory(store, TENANT, trips.id, { archived: true }, () => NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const renamed = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Trips archive rule",
+          intent: "sender contains bank",
+          categoryId: trips.id,
+          expectedVersion: 1,
+          seriesId: saved.rule.seriesId,
+        },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      let rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows.at(-1)).toMatchObject({
+        category_id: null,
+        filter_rule_id: renamed.rule.id,
+        superseded_at: null,
+      });
+
+      await updateLocalCategory(store, TENANT, trips.id, { archived: false }, () => NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows.at(-1)).toMatchObject({
+        category_id: trips.id,
+        filter_rule_id: renamed.rule.id,
+        superseded_at: null,
+      });
+      expect(rows.filter((row) => row.superseded_at === null)).toHaveLength(1);
+    } finally {
+      close();
+    }
+  });
+
+  it("leaves filing marks of other captures untouched when restoring a category", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const trips = await createLocalCategory(store, TENANT, { slug: "trips", name: "Trips" });
+      const work = await createLocalCategory(store, TENANT, { slug: "work", name: "Work" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Trips rule", intent: "sender contains bank", categoryId: trips.id },
+        () => NOW,
+      );
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Work rule", intent: "sender contains work", categoryId: work.id },
+        () => NOW,
+      );
+      await updateLocalCategory(store, TENANT, trips.id, { archived: true }, () => NOW);
+      await insertCapture(store, { sender: "Example Bank" }, captureId(1), NOW);
+      await insertCapture(store, { sender: "Work Alerts" }, captureId(2), NOW);
+      await insertCapture(store, { sender: "Nobody" }, captureId(3), NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 2, failed: 0, profiles: 1 });
+
+      const marks = () =>
+        store.getAllAsync<{ source_item_id: string }>(
+          `SELECT source_item_id FROM filing_marks
+            WHERE tenant_id = ?
+            ORDER BY source_item_id ASC`,
+          [TENANT],
+        );
+      const before = await marks();
+      expect(before.map((row) => row.source_item_id)).toEqual([
+        captureId(1),
+        captureId(2),
+        captureId(3),
+      ]);
+
+      await updateLocalCategory(store, TENANT, trips.id, { archived: false }, () => NOW);
+      expect(await marks()).toEqual(before.slice(1));
+
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const after = await marks();
+      expect(after.map((row) => row.source_item_id)).toEqual([
+        captureId(1),
+        captureId(2),
+        captureId(3),
+      ]);
+      const filed = await store.getAllAsync<{
+        category_id: string | null;
+        source_item_id: string;
+        superseded_at: string | null;
+      }>(
+        `SELECT source_item_id, category_id, superseded_at
+           FROM classifications
+          WHERE tenant_id = ? AND superseded_at IS NULL
+          ORDER BY source_item_id ASC`,
+        [TENANT],
+      );
+      expect(filed).toEqual([
+        { category_id: trips.id, source_item_id: captureId(1), superseded_at: null },
+        { category_id: work.id, source_item_id: captureId(2), superseded_at: null },
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps an archived-window match Unfiled after restore while its rule is paused", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const trips = await createLocalCategory(store, TENANT, { slug: "trips", name: "Trips" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Trips rule", intent: "sender contains bank", categoryId: trips.id },
+        () => NOW,
+      );
+      await updateLocalCategory(store, TENANT, trips.id, { archived: true }, () => NOW);
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Trips rule",
+          intent: "sender contains bank",
+          categoryId: trips.id,
+          enabled: false,
+          expectedVersion: 1,
+          seriesId: saved.rule.seriesId,
+        },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+
+      await updateLocalCategory(store, TENANT, trips.id, { archived: false }, () => NOW);
+      await runLocalFilingPass();
+      const current = await store.getAllAsync<{ category_id: string | null }>(
+        `SELECT category_id FROM classifications
+          WHERE tenant_id = ? AND source_item_id = ? AND superseded_at IS NULL`,
+        [TENANT, CAPTURE],
+      );
+      expect(current.every((row) => row.category_id === null)).toBe(true);
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
     } finally {
       close();
     }

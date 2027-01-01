@@ -70,6 +70,7 @@ const MODEL_ASK_BATCH = 8;
 type CaptureRow = {
   application_id: string | null;
   archive_id: string;
+  class_category_id: string | null;
   class_method: string | null;
   class_origin: string | null;
   class_rule_id: string | null;
@@ -91,6 +92,7 @@ const CAPTURE_COLUMNS = `si.id,
        si.created_at,
        c.origin AS class_origin,
        c.filter_rule_id AS class_rule_id,
+       c.category_id AS class_category_id,
        c.method AS class_method`;
 
 const CAPTURE_JOIN = `FROM source_items si
@@ -270,8 +272,10 @@ async function capturesForProfile(
 
   const captures = rows.map((row) => {
     archiveBySource.set(row.id, row.archive_id);
+    // An Unfiled device row still keeps its deciding rule id. Treat it as no filed decision so a
+    // rule whose category was restored writes over it; if nothing matches, the row is left as is.
     const existing =
-      row.class_origin === null
+      row.class_origin === null || (row.class_origin === "device" && row.class_category_id === null)
         ? undefined
         : {
             confidence: undefined,

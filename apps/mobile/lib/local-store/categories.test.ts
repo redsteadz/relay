@@ -391,6 +391,72 @@ describe.skipIf(sqlite === undefined)("local category storage", () => {
     }
   });
 
+  it("drops only this profile's unfiled marks for rules targeting the restored category", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const trips = await createLocalCategory(store, TENANT, { slug: "trips", name: "Trips" });
+      const keep = await createLocalCategory(store, TENANT, { slug: "keep", name: "Keep" });
+      const createdAt = "2027-01-01T09:00:00.000Z";
+      await updateLocalCategory(store, TENANT, trips.id, { archived: true }, () => ARCHIVED_AT);
+
+      for (const [tenant, id, series, categoryId, profile] of [
+        [TENANT, "rule-trips", "series-trips", trips.id, TENANT],
+        [TENANT, "rule-keep", "series-keep", keep.id, TENANT],
+        [OTHER_TENANT, "rule-other", "series-other", trips.id, OTHER_TENANT],
+      ] as const) {
+        await store.runAsync(
+          `INSERT INTO filter_rules
+             (tenant_id, id, series_id, version, name, intent, plan, category_id, created_at, profile_id)
+           VALUES (?, ?, ?, 1, 'Rule', 'rule', '{}', ?, ?, ?)`,
+          [tenant, id, series, categoryId, createdAt, profile],
+        );
+      }
+      for (const [tenant, id, sourceItemId, categoryId, ruleId, supersededAt, profile] of [
+        [TENANT, "c-unfiled", "capture-unfiled", null, "rule-trips", null, TENANT],
+        [TENANT, "c-keep", "capture-keep", null, "rule-keep", null, TENANT],
+        [TENANT, "c-filed", "capture-filed", trips.id, "rule-trips", null, TENANT],
+        [TENANT, "c-old", "capture-old", null, "rule-trips", ARCHIVED_AT, TENANT],
+        [OTHER_TENANT, "c-other", "capture-other", null, "rule-other", null, OTHER_TENANT],
+      ] as const) {
+        await store.runAsync(
+          `INSERT INTO classifications
+             (tenant_id, id, source_item_id, category_id, method, origin, filter_rule_id,
+              superseded_at, created_at, profile_id)
+           VALUES (?, ?, ?, ?, 'deterministic', 'device', ?, ?, ?, ?)`,
+          [tenant, id, sourceItemId, categoryId, ruleId, supersededAt, createdAt, profile],
+        );
+        await store.runAsync(
+          `INSERT INTO filing_marks
+             (tenant_id, source_item_id, rules_key, marked_at, profile_id)
+           VALUES (?, ?, 'rules-key', ?, ?)`,
+          [tenant, sourceItemId, createdAt, profile],
+        );
+      }
+
+      await updateLocalCategory(
+        store,
+        TENANT,
+        trips.id,
+        { archived: false },
+        () => "2027-01-01T11:00:00.000Z",
+      );
+
+      const marks = await store.getAllAsync<{ source_item_id: string; tenant_id: string }>(
+        `SELECT source_item_id, tenant_id FROM filing_marks
+          ORDER BY source_item_id ASC`,
+        [],
+      );
+      expect(marks).toEqual([
+        { source_item_id: "capture-filed", tenant_id: TENANT },
+        { source_item_id: "capture-keep", tenant_id: TENANT },
+        { source_item_id: "capture-old", tenant_id: TENANT },
+        { source_item_id: "capture-other", tenant_id: OTHER_TENANT },
+      ]);
+    } finally {
+      close();
+    }
+  });
+
   it("adds the built-ins again after all data is cleared", async () => {
     const { close, store } = localStoreDouble();
     try {
