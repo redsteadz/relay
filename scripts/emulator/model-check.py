@@ -647,7 +647,7 @@ class ModelRunner(InboxRunner):
             expect_key="fake-jev-key",
             question_modes=[
                 {"contains": "travel refund", "mode": "not-sure"},
-                {"contains": "urgent parcel", "mode": "match"},
+                {"contains": "parcel delivery", "mode": "match"},
             ],
         )
         before_count = len(self.log_entries())
@@ -670,7 +670,7 @@ class ModelRunner(InboxRunner):
             f"question: {alpha_question[:140]!r}",
         )
         self.check(
-            "Does this message match the rule" in beta_question and "urgent parcel" in beta_question,
+            "Does this message match the rule" in beta_question and "parcel delivery" in beta_question,
             "second rule question wording",
             f"question: {beta_question[:140]!r}",
         )
@@ -889,7 +889,7 @@ class ModelRunner(InboxRunner):
             expect_key="fake-jev-key",
             question_modes=[
                 {"contains": "travel refund", "mode": "not-sure"},
-                {"contains": "urgent parcel", "mode": "match"},
+                {"contains": "parcel delivery", "mode": "match"},
             ],
         )
         self.relaunch_inbox()
@@ -901,6 +901,21 @@ class ModelRunner(InboxRunner):
         )
         self.write_model_ledger()
         self.pass_check("model-fake complete", "all fake endpoint checks finished")
+
+    def wait_external_ready(self, host: str = "openrouter.ai", timeout: float = 90) -> bool:
+        """Wait until the emulator can resolve the host and open a TCP connection to it."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            out = self.adb_quiet(
+                "shell",
+                f"(ping -c 1 -W 3 {host} >/dev/null 2>&1 && "
+                f"nc -w 5 {host} 443 </dev/null >/dev/null 2>&1 && echo ready) || true",
+                timeout=20,
+            )
+            if "ready" in out:
+                return True
+            time.sleep(2)
+        return False
 
     def group_model_real(self) -> None:
         if not self.live_key:
@@ -928,35 +943,72 @@ class ModelRunner(InboxRunner):
         self.snapshot("real-model-configured")
         self.write_model_ledger()
 
+        # The emulator's DNS can be slow to settle after boot; wait for the host to resolve and
+        # accept TCP before spending real model calls on a request that would time out at 8 s.
+        self.check(
+            self.wait_external_ready("openrouter.ai", timeout=90),
+            "emulator network reaches openrouter.ai",
+            "resolved openrouter.ai and opened TCP 443 before the real calls",
+        )
+
+        def transient_only(archive_id: str) -> bool:
+            rows = self.disclosures_for_source(archive_id)
+            return bool(rows) and all(
+                row["failure"] in ("timed-out", "endpoint-unreachable") for row in rows
+            )
+
         # Two synthetic messages: a parcel delivery (match) and a lunch invite (no match).
         self.set_clock(local_pkt(2027, 1, 2, 13, 5))
         parcel_archive = self.post_and_record(2101, "Delivery update", LIVE_PARCEL_MESSAGE)
         self.write_model_ledger()
-        self.relaunch_inbox()
         beta_id = self.rule_id(BETA_RULE)
-        rule, slug, _, _ = self.wait_classification(parcel_archive, timeout=60)
+        rule = slug = ""
+        for attempt in range(1, 4):
+            self.wait_external_ready("openrouter.ai", timeout=60)
+            self.relaunch_inbox()
+            rule, slug, _, _ = self.wait_classification(parcel_archive, timeout=45)
+            if rule:
+                break
+            if attempt < 3 and transient_only(parcel_archive):
+                self.log(f"RETRY parcel classification after transient failure (attempt {attempt})")
+                time.sleep(3)
+                continue
+            break
         self.require(
             rule == beta_id and slug == "delivery",
             "real Jev files a matching message",
-            f"parcel message filed by Beta into {slug!r} (rule {rule!r})",
+            f"parcel message filed by Beta into {slug!r} (rule {rule!r}); "
+            f"disclosures: {[(r['decision'], r['failure']) for r in self.disclosures_for_source(parcel_archive)]}",
         )
         self.set_clock(local_pkt(2027, 1, 2, 13, 8))
         lunch_archive = self.post_and_record(2102, "Lunch", LIVE_LUNCH_MESSAGE, sender="Team")
-        self.relaunch_inbox()
+        self.write_model_ledger()
 
         # The no-match message has no classification; wait for its two semantic decisions.
-        deadline = time.time() + 60
         decisions = ""
-        while time.time() < deadline:
-            decisions = self.db(
-                "SELECT sd.decision || '~' || sd.model || '~' || COALESCE(sd.filter_rule_id, '') "
-                "FROM semantic_decisions sd JOIN source_items si "
-                "ON si.tenant_id = sd.tenant_id AND si.id = sd.source_item_id "
-                f"WHERE si.archive_id = '{lunch_archive}' ORDER BY sd.filter_rule_id;"
-            )
-            if len(decisions.splitlines()) >= 2 and "no-match" in decisions:
+        for attempt in range(1, 4):
+            self.wait_external_ready("openrouter.ai", timeout=60)
+            self.relaunch_inbox()
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                decisions = self.db(
+                    "SELECT sd.decision || '~' || sd.model || '~' || COALESCE(sd.filter_rule_id, '') "
+                    "FROM semantic_decisions sd JOIN source_items si "
+                    "ON si.tenant_id = sd.tenant_id AND si.id = sd.source_item_id "
+                    f"WHERE si.archive_id = '{lunch_archive}' ORDER BY sd.filter_rule_id;"
+                )
+                if len(decisions.splitlines()) >= 2 and "no-match" in decisions:
+                    break
+                if len(decisions.splitlines()) >= 2 and not transient_only(lunch_archive):
+                    break
+                time.sleep(1.0)
+            if decisions.count("no-match") >= 2:
                 break
-            time.sleep(1.0)
+            if attempt < 3 and transient_only(lunch_archive):
+                self.log(f"RETRY lunch classification after transient failure (attempt {attempt})")
+                time.sleep(3)
+                continue
+            break
         self.check(
             decisions.count("no-match") >= 2,
             "real Jev rejects a non-matching message",
@@ -999,7 +1051,7 @@ class ModelRunner(InboxRunner):
         self.save_model_dialog()
         self.set_control(mode="match", expect_key="fake-jev-key", question_modes=[
             {"contains": "travel refund", "mode": "not-sure"},
-            {"contains": "urgent parcel", "mode": "match"},
+            {"contains": "parcel delivery", "mode": "match"},
         ])
         self.write_model_ledger()
         self.pass_check("model-real complete", "real Jev run finished and model restored to the fake endpoint")
