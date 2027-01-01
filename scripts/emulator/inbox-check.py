@@ -2345,6 +2345,7 @@ VALUES
         expected_source = f"{FIXTURE_LABEL}, 5 today, needs you"
         results: list[tuple[int, str, str]] = []
         database_events: list[str] = []
+        retry_notes: list[str] = []
         for trial in range(1, trials + 1):
             self.current_group = f"today-probe-{trial}"
             self.set_clock(local_pkt(2027, 1, 1, 12, trial))
@@ -2395,7 +2396,7 @@ VALUES
                                 self.activity_exit_info(), encoding="utf-8"
                             )
                             break
-                        if "Couldn't open today." in xml:
+                        if "Couldn't open today." in xml or "Try again" in xml:
                             outcome = "error"
                             break
                         last_counts = self.today_tile_counts(xml)
@@ -2417,7 +2418,7 @@ VALUES
                         pass
                     elif settled:
                         outcome = "pass"
-                    elif "Couldn't open today." in xml:
+                    elif "Couldn't open today." in xml or "Try again" in xml:
                         outcome = "error"
                     elif last_counts != (None, None, None):
                         outcome = "wrong-numbers"
@@ -2428,7 +2429,7 @@ VALUES
                     else:
                         outcome = "miss"
                         detail = "Today content did not appear within 15s"
-            if outcome in ("error", "error-recovered", "error-stuck"):
+            if outcome == "error":
                 try:
                     png = evidence / f"trial-{trial}-error.png"
                     with png.open("wb") as handle:
@@ -2454,18 +2455,39 @@ VALUES
                     "\n".join(db_lines) + "\n", encoding="utf-8"
                 )
             database_events.extend(events)
-            if outcome == "error":
+            if outcome == "error" or archive_events:
+                # On any archive error or Try again screen, tap Try again once before closing
+                # the app and keep the log, UI tree and screen after the tap. A hit still fails.
+                pre_retry_xml = self.dump_xml()
+                retry_tapped = self.tap_text("Try again", pre_retry_xml) or self.tap_desc(
+                    "Try again", pre_retry_xml
+                )
                 recovered = False
-                retry_xml = self.dump_xml()
-                if self.tap_text("Try again", retry_xml) or self.tap_desc("Try again", retry_xml):
+                retry_xml = pre_retry_xml
+                if retry_tapped:
                     deadline = time.time() + 15
                     while time.time() < deadline:
                         retry_xml = self.dump_xml()
                         counts = self.today_tile_counts(retry_xml)
-                        if counts == expected_counts and "Top sources" in retry_xml and expected_source in retry_xml:
+                        if (
+                            counts == expected_counts
+                            and "Top sources" in retry_xml
+                            and expected_source in retry_xml
+                        ):
                             recovered = True
                             break
                         time.sleep(0.7)
+                try:
+                    png = evidence / f"trial-{trial}-after-retry.png"
+                    with png.open("wb") as handle:
+                        subprocess.run(
+                            ["adb", "-s", SERIAL, "exec-out", "screencap", "-p"],
+                            stdout=handle,
+                            stderr=subprocess.DEVNULL,
+                            timeout=60,
+                        )
+                except Exception:
+                    pass
                 full_after = self.full_logcat()
                 (evidence / f"trial-{trial}-after-retry-full.log").write_text(
                     full_after, encoding="utf-8"
@@ -2473,23 +2495,31 @@ VALUES
                 (evidence / f"trial-{trial}-after-retry-ui.xml").write_text(
                     retry_xml, encoding="utf-8"
                 )
-                outcome = "error-recovered" if recovered else "error-stuck"
-                detail = (
-                    "Today showed Couldn't open today; database events: "
-                    + (", ".join(events) if events else "(none found)")
-                    + f"; Try again {'recovered' if recovered else 'did not recover'}"
+                retry_word = (
+                    "recovered"
+                    if recovered
+                    else ("did not recover" if retry_tapped else "not found")
                 )
+                retry_notes.append(f"{trial}: tapped={retry_tapped} outcome={retry_word}")
+                if outcome == "error":
+                    outcome = "error-recovered" if recovered else "error-stuck"
+                    detail = (
+                        "Today showed Couldn't open today; database events: "
+                        + (", ".join(events) if events else "(none found)")
+                        + f"; Try again {retry_word}"
+                    )
+                elif outcome == "pass":
+                    outcome = "archive-error"
+                    detail = (
+                        "Today showed real counts but the full log had archive read error(s): "
+                        + ", ".join(archive_events)
+                        + f"; Try again {retry_word}"
+                    )
             elif outcome == "pass":
                 alive = self.adb_quiet("shell", f"pidof {PACKAGE}").strip()
                 if not alive:
                     outcome = "dead-after-open"
                     detail = "Today showed numbers but the Relay process exited"
-                elif archive_events:
-                    outcome = "archive-error"
-                    detail = (
-                        "Today showed real counts but the full log had archive read error(s): "
-                        + ", ".join(archive_events)
-                    )
             self.log(f"TODAYPROBE {trial}/{trials}: {outcome}: {detail}")
             results.append((trial, outcome, detail))
         self.current_group = "today-probe"
@@ -2513,6 +2543,9 @@ VALUES
             + "\n"
             + "database events: "
             + (", ".join(sorted(set(database_events))) if database_events else "none")
+            + "\n"
+            + "retries: "
+            + ("; ".join(retry_notes) if retry_notes else "none")
             + "\n"
         )
         (self.out / "today-probe-summary.txt").write_text(summary, encoding="utf-8")
