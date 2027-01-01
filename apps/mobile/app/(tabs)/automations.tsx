@@ -154,7 +154,7 @@ export default function AutomationsScreen() {
         detail={
           disableTarget?.enabled === true
             ? "While this rule is paused, messages it filed move to Unfiled unless another rule matches them. Enable it again to file them back. Messages in archived categories stay where they are."
-            : "This rule starts deciding again from now on. It does not reprocess anything already handled."
+            : "This rule starts filing again, including saved messages that match it, unless another rule matches them first. Messages in archived categories stay where they are."
         }
         loading={filters.saving}
         onCancel={() => setDisableTarget(undefined)}
