@@ -21,6 +21,8 @@ export {
 } from "./categories";
 export {
   deviceDisclosures,
+  latestDeviceFailure,
+  latestDeviceFailuresByRule,
   recordDeviceDisclosure,
   type DeviceDisclosureRecord,
   type StoredDeviceDisclosure,

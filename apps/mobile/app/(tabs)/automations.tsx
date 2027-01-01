@@ -15,9 +15,11 @@ import {
   StatusMessage,
 } from "@/components/ui";
 import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
+import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
 import { RuleRow } from "@/features/filters/components/RuleRow";
 import { useFilterRules } from "@/features/filters/hooks/useFilterRules";
 import { filterDraftFor, filterSaveRequest } from "@/features/filters/models/filterPresentation";
+import { useRuleModelErrors } from "@/features/privacy/hooks/useDeviceModelErrors";
 import { useAuth } from "@/lib/auth-context";
 import { reportUnexpectedUiError } from "@/lib/observability";
 
@@ -38,8 +40,10 @@ function reportRuleUiFailure(error: unknown, operation: string): void {
  */
 export default function AutomationsScreen() {
   const { client, session } = useAuth();
+  const mode = useDeviceCaptureMode();
   const filters = useFilterRules(client, session?.user.id, session?.access_token);
   const categories = useCategoryManagement(client, session?.user.id);
+  const modelErrors = useRuleModelErrors(mode.tenantId);
   const [disableTarget, setDisableTarget] = useState<FilterRuleVersion>();
 
   // Resolved once for the whole list rather than per row: a rule names a category by id, and a row
@@ -140,6 +144,7 @@ export default function AutomationsScreen() {
           }
           history={filters.historyFor(rule.seriesId)}
           key={rule.seriesId}
+          modelError={modelErrors.get(rule.id)}
           onOpen={() => {
             filters.clearSaveError();
             router.push({ params: { seriesId: rule.seriesId }, pathname: "/rules/editor" });

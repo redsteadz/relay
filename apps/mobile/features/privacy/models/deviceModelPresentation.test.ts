@@ -8,6 +8,7 @@ import {
   deviceModelFormError,
   deviceModelKeyError,
   deviceModelSummary,
+  deviceModelTestConfigFrom,
   DEVICE_MODEL_PRESETS,
   type DeviceModelFormValues,
 } from "./deviceModelPresentation";
@@ -150,6 +151,37 @@ describe("choosing the kind of model", () => {
       expect(["openai", "system-one"]).toContain(preset.protocol);
     }
     expect(DEVICE_MODEL_PRESETS.some((preset) => preset.protocol === "system-one")).toBe(true);
+  });
+
+  it("offers Jev through OpenRouter and names the host of the other Jev preset", () => {
+    const hosted = DEVICE_MODEL_PRESETS.find((preset) => preset.id === "jev");
+    const openRouter = DEVICE_MODEL_PRESETS.find((preset) => preset.id === "jev-openrouter");
+    expect(hosted?.label).toContain("thejevai.com");
+    expect(hosted?.baseUrl).toBe("https://thejevai.com/v1");
+    expect(openRouter?.label).toBe("Jev via OpenRouter");
+    expect(openRouter?.baseUrl).toBe("https://openrouter.ai/api/v1");
+    expect(openRouter?.model).toBe("jev-latest");
+    expect(openRouter?.protocol).toBe("system-one");
+  });
+
+  it("keeps the saved key when testing a form left blank", () => {
+    const saved = {
+      apiKey: "saved-key",
+      baseUrl: "https://openrouter.ai/api/v1",
+      model: "jev-latest",
+      protocol: "system-one" as const,
+      responseFormat: "json-object" as const,
+    };
+    expect(
+      deviceModelTestConfigFrom(values({ apiKey: "", baseUrl: saved.baseUrl }), saved).apiKey,
+    ).toBe("saved-key");
+    expect(
+      deviceModelTestConfigFrom(values({ apiKey: "typed-key", baseUrl: saved.baseUrl }), saved)
+        .apiKey,
+    ).toBe("typed-key");
+    expect(
+      deviceModelTestConfigFrom(values({ apiKey: "", baseUrl: saved.baseUrl }), undefined).apiKey,
+    ).toBeUndefined();
   });
 
   it("carries the chosen protocol into what is stored", () => {

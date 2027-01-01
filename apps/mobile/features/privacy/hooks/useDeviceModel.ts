@@ -5,12 +5,15 @@ import type { DeviceSemanticConfig } from "@relay/contracts";
 import {
   clearDeviceSemanticConfig,
   readDeviceSemanticConfig,
+  setDeviceSemanticExistingAgreement,
   writeDeviceSemanticConfig,
 } from "@/lib/device-semantic-config";
+import { testDeviceSemanticModel, type DeviceModelTestResult } from "@/lib/device-model-test";
 import { reportUnexpectedUiError } from "@/lib/observability";
 
 import {
   deviceModelConfigFrom,
+  deviceModelTestConfigFrom,
   type DeviceModelFormValues,
 } from "../models/deviceModelPresentation";
 
@@ -25,7 +28,9 @@ export function useDeviceModel(tenantId: string | undefined) {
   const [config, setConfig] = useState<DeviceSemanticConfig>();
   const [loading, setLoading] = useState(tenantId !== undefined);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
+  const [agreementError, setAgreementError] = useState<unknown>(null);
 
   const refresh = useCallback(async () => {
     if (tenantId === undefined) {
@@ -77,6 +82,57 @@ export function useDeviceModel(tenantId: string | undefined) {
     [config?.apiKey, tenantId],
   );
 
+  /**
+   * Sends one synthetic request from the form, without saving or touching a capture.
+   *
+   * Uses the form values rather than the stored config so a reader can check a change before
+   * committing it, while a blank key still tests the key already saved on this phone.
+   */
+  const test = useCallback(
+    async (values: DeviceModelFormValues): Promise<DeviceModelTestResult> => {
+      setTesting(true);
+      try {
+        return await testDeviceSemanticModel(deviceModelTestConfigFrom(values, config));
+      } finally {
+        setTesting(false);
+      }
+    },
+    [config],
+  );
+
+  /**
+   * Agrees to check, or stops checking, captures saved before this model was set up.
+   *
+   * The backend never sends older captures without this, so a rule that asks a model leaves them
+   * waiting until the reader chooses to include them.
+   */
+  const setExistingAgreement = useCallback(
+    async (allowed: boolean): Promise<boolean> => {
+      if (tenantId === undefined) return false;
+      setSaving(true);
+      setAgreementError(null);
+      try {
+        const next = await setDeviceSemanticExistingAgreement(tenantId, allowed);
+        if (next !== undefined) {
+          setConfig(next);
+          return true;
+        }
+        return false;
+      } catch (error: unknown) {
+        reportUnexpectedUiError(error, "ui.device_model_agreement_failed", {
+          code: "DEVICE_MODEL_AGREEMENT_FAILED",
+          integration: "device-semantic",
+          operation: "setDeviceSemanticExistingAgreement",
+        });
+        setAgreementError(error);
+        return false;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [tenantId],
+  );
+
   /** Forgets this device's endpoint. The server's credential is separate and is untouched. */
   const remove = useCallback(async () => {
     if (tenantId === undefined) return;
@@ -89,5 +145,17 @@ export function useDeviceModel(tenantId: string | undefined) {
     }
   }, [tenantId]);
 
-  return { config, loading, refresh, remove, save, saveError, saving };
+  return {
+    agreementError,
+    config,
+    loading,
+    refresh,
+    remove,
+    save,
+    saveError,
+    saving,
+    setExistingAgreement,
+    test,
+    testing,
+  };
 }

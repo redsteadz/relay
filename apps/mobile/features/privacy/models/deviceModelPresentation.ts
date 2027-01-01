@@ -55,9 +55,17 @@ export const DEVICE_MODEL_PRESETS: readonly {
     responseFormat: "json-object",
   },
   {
+    baseUrl: "https://openrouter.ai/api/v1",
+    id: "jev-openrouter",
+    label: "Jev via OpenRouter",
+    model: "jev-latest",
+    protocol: "system-one",
+    responseFormat: "json-object",
+  },
+  {
     baseUrl: "https://thejevai.com/v1",
     id: "jev",
-    label: "Jev (hosted)",
+    label: "Jev (thejevai.com)",
     model: "jev-latest",
     protocol: "system-one",
     responseFormat: "json-object",
@@ -178,6 +186,23 @@ export function deviceModelConfigFrom(values: DeviceModelFormValues): DeviceSema
     model: values.model.trim(),
     protocol: values.protocol,
     responseFormat: values.responseFormat,
+  });
+}
+
+/**
+ * The config to test from the form, keeping the saved key when the field is left blank.
+ *
+ * Matches what saving would store: a blank key on an edit means "keep the saved one", so testing
+ * with no key would report a failure that saving would not have produced.
+ */
+export function deviceModelTestConfigFrom(
+  values: DeviceModelFormValues,
+  saved: DeviceSemanticConfig | undefined,
+): DeviceSemanticConfig {
+  const typed = values.apiKey.trim();
+  return deviceModelConfigFrom({
+    ...values,
+    apiKey: typed === "" ? (saved?.apiKey ?? "") : values.apiKey,
   });
 }
 

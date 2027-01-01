@@ -28,6 +28,8 @@ import {
 } from "@/features/filters/models/filterPresentation";
 import { ReceiptStage } from "@/features/inbox/components/ReceiptStage";
 import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
+import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
+import { useRuleModelErrors } from "@/features/privacy/hooks/useDeviceModelErrors";
 import { useAuth } from "@/lib/auth-context";
 import { reportUnexpectedUiError } from "@/lib/observability";
 import { useRelayTheme } from "@/theme";
@@ -49,8 +51,10 @@ export default function RuleEditorScreen() {
   const theme = useRelayTheme();
   const { seriesId } = useLocalSearchParams<{ seriesId?: string }>();
   const { client, session } = useAuth();
+  const mode = useDeviceCaptureMode();
   const filters = useFilterRules(client, session?.user.id, session?.access_token);
   const categories = useCategoryManagement(client, session?.user.id);
+  const modelErrors = useRuleModelErrors(mode.tenantId);
 
   const existing =
     seriesId === undefined ? undefined : filters.rules.find((rule) => rule.seriesId === seriesId);
@@ -121,6 +125,12 @@ export default function RuleEditorScreen() {
           ? "V1 · NEW SERIES"
           : `V${String(existing.version)} → V${String(nextVersion)}`}
       </AppText>
+
+      {existing === undefined || modelErrors.get(existing.id) === undefined ? null : (
+        <StatusMessage tone="warning">
+          {`Last model error: ${modelErrors.get(existing.id) ?? ""}`}
+        </StatusMessage>
+      )}
 
       <ReceiptStage label="What it is called" ordinal={1}>
         <AppTextInput

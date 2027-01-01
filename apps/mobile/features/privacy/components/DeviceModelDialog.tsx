@@ -4,6 +4,7 @@ import { StyleSheet, View } from "react-native";
 import { Chip } from "react-native-paper";
 
 import { AppButton, AppDialog, AppText, AppTextInput, StatusMessage } from "@/components/ui";
+import type { DeviceModelTestResult } from "@/lib/device-model-test";
 import { useRelayTheme } from "@/theme";
 
 import {
@@ -15,6 +16,11 @@ import {
   DEVICE_MODEL_PROTOCOLS,
   type DeviceModelFormValues,
 } from "../models/deviceModelPresentation";
+import {
+  MODEL_TESTING_MESSAGE,
+  MODEL_TEST_UNEXPECTED_MESSAGE,
+  modelTestOutcome,
+} from "../models/modelTestPresentation";
 
 /** A local server widely implements the JSON-object form and widely does not implement the strict one. */
 const RESPONSE_FORMATS: readonly { label: string; value: SemanticResponseFormat }[] = [
@@ -29,6 +35,7 @@ type DeviceModelDialogProps = {
   errorMessage?: string | undefined;
   onDismiss: () => void;
   onSave: (values: DeviceModelFormValues) => Promise<void>;
+  onTest?: (values: DeviceModelFormValues) => Promise<DeviceModelTestResult>;
   saving: boolean;
   visible: boolean;
 };
@@ -39,31 +46,75 @@ export function DeviceModelDialog({
   errorMessage,
   onDismiss,
   onSave,
+  onTest,
   saving,
   visible,
 }: DeviceModelDialogProps) {
   const theme = useRelayTheme();
   const [values, setValues] = useState<DeviceModelFormValues>(defaults);
   const [attempted, setAttempted] = useState(false);
+  const [testPending, setTestPending] = useState(false);
+  const [testResult, setTestResult] = useState<DeviceModelTestResult>();
+  const [testError, setTestError] = useState<string>();
 
   useEffect(() => {
     if (visible) {
       setValues(defaults);
       setAttempted(false);
+      setTestPending(false);
+      setTestResult(undefined);
+      setTestError(undefined);
     }
   }, [defaults, visible]);
 
   const baseUrlError = attempted ? deviceModelBaseUrlError(values.baseUrl) : undefined;
   const modelError = attempted ? deviceModelError(values.model) : undefined;
   const keyError = attempted ? deviceModelKeyError(values.apiKey) : undefined;
+  const outcome = testResult === undefined ? undefined : modelTestOutcome(testResult);
+
+  function changeValues(next: DeviceModelFormValues) {
+    setValues(next);
+    setTestResult(undefined);
+    setTestError(undefined);
+  }
+
+  async function runTest() {
+    if (onTest === undefined || testPending) return;
+    setAttempted(true);
+    if (deviceModelFormError(values) !== undefined) return;
+    setTestPending(true);
+    setTestResult(undefined);
+    setTestError(undefined);
+    try {
+      setTestResult(await onTest(values));
+    } catch {
+      setTestError(MODEL_TEST_UNEXPECTED_MESSAGE);
+    } finally {
+      setTestPending(false);
+    }
+  }
 
   return (
     <AppDialog
       actions={
         <>
-          <AppButton disabled={saving} label="Cancel" onPress={onDismiss} tone="secondary" />
+          {onTest === undefined ? null : (
+            <AppButton
+              disabled={saving || testPending}
+              label={testPending ? "Testing..." : "Test"}
+              loading={testPending}
+              onPress={() => void runTest()}
+              tone="secondary"
+            />
+          )}
           <AppButton
-            disabled={saving}
+            disabled={saving || testPending}
+            label="Cancel"
+            onPress={onDismiss}
+            tone="secondary"
+          />
+          <AppButton
+            disabled={saving || testPending}
             label={saving ? "Saving..." : "Save"}
             loading={saving}
             onPress={() => {
@@ -91,7 +142,7 @@ export function DeviceModelDialog({
               compact
               key={preset.id}
               onPress={() => {
-                setValues({
+                changeValues({
                   apiKey: values.apiKey,
                   baseUrl: preset.baseUrl,
                   model: preset.model,
@@ -115,7 +166,7 @@ export function DeviceModelDialog({
             <Chip
               compact
               key={protocol.value}
-              onPress={() => setValues({ ...values, protocol: protocol.value })}
+              onPress={() => changeValues({ ...values, protocol: protocol.value })}
               selected={values.protocol === protocol.value}
             >
               {protocol.label}
@@ -130,7 +181,7 @@ export function DeviceModelDialog({
           autoCapitalize="none"
           errorMessage={baseUrlError}
           label="Where it answers"
-          onChangeText={(baseUrl) => setValues({ ...values, baseUrl })}
+          onChangeText={(baseUrl) => changeValues({ ...values, baseUrl })}
           placeholder="http://192.168.1.10:11434/v1"
           value={values.baseUrl}
         />
@@ -138,7 +189,7 @@ export function DeviceModelDialog({
           autoCapitalize="none"
           errorMessage={modelError}
           label="Model"
-          onChangeText={(model) => setValues({ ...values, model })}
+          onChangeText={(model) => changeValues({ ...values, model })}
           placeholder="llama3.2:3b"
           value={values.model}
         />
@@ -146,7 +197,7 @@ export function DeviceModelDialog({
           autoCapitalize="none"
           errorMessage={keyError}
           label={configured ? "Key (leave blank to keep the saved one)" : "Key (optional)"}
-          onChangeText={(apiKey) => setValues({ ...values, apiKey })}
+          onChangeText={(apiKey) => changeValues({ ...values, apiKey })}
           secureTextEntry
           value={values.apiKey}
         />
@@ -164,7 +215,7 @@ export function DeviceModelDialog({
               <Chip
                 compact
                 key={format.value}
-                onPress={() => setValues({ ...values, responseFormat: format.value })}
+                onPress={() => changeValues({ ...values, responseFormat: format.value })}
                 selected={values.responseFormat === format.value}
               >
                 {format.label}
@@ -176,6 +227,15 @@ export function DeviceModelDialog({
         {errorMessage === undefined ? null : (
           <StatusMessage tone="error">{errorMessage}</StatusMessage>
         )}
+        {testPending ? (
+          <AppText accessibilityLiveRegion="polite" tone="muted" variant="caption">
+            {MODEL_TESTING_MESSAGE}
+          </AppText>
+        ) : null}
+        {outcome === undefined ? null : (
+          <StatusMessage tone={outcome.tone}>{outcome.message}</StatusMessage>
+        )}
+        {testError === undefined ? null : <StatusMessage tone="error">{testError}</StatusMessage>}
       </View>
     </AppDialog>
   );

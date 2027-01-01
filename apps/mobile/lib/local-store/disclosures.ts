@@ -1,7 +1,7 @@
 import { SEMANTIC_DISCLOSURE_PURPOSE, type SemanticDisclosure } from "@relay/contracts";
 
 import type { DeviceSemanticResult } from "../device-semantic";
-import type { LocalStore } from "./database";
+import type { LocalStore, SqlParameter } from "./database";
 
 /**
  * What this device sent to a model, and where it went.
@@ -107,6 +107,9 @@ export type StoredDeviceDisclosure = {
   source_item_id: string;
 };
 
+const DISCLOSURE_COLUMNS = `id, source_item_id, filter_rule_id, provider, model, disclosed_fields,
+            redactions, purpose, decision, disclosed, failure_reason, endpoint_host, created_at`;
+
 /** The device's own disclosure history, newest first, for the privacy screen to show beside the server's. */
 export async function deviceDisclosures(
   database: LocalStore,
@@ -114,12 +117,76 @@ export async function deviceDisclosures(
   limit = 100,
 ): Promise<StoredDeviceDisclosure[]> {
   return database.getAllAsync<StoredDeviceDisclosure>(
-    `SELECT id, source_item_id, filter_rule_id, provider, model, disclosed_fields, redactions,
-            purpose, decision, disclosed, failure_reason, endpoint_host, created_at
+    `SELECT ${DISCLOSURE_COLUMNS}
        FROM ai_disclosures
       WHERE tenant_id = ?
       ORDER BY created_at DESC
       LIMIT ?`,
     [tenantId, Math.max(1, Math.min(limit, 500))],
+  );
+}
+
+/**
+ * The most recent failed attempt for one tenant, optionally for one rule and since a moment.
+ *
+ * Model failures need a home in the interface: a rule that keeps waiting for a model is
+ * indistinguishable from one the model rejected, so the last fixed failure explanation is what
+ * Settings and the rule show. Successes are not returned here; the history screen shows those.
+ */
+export async function latestDeviceFailure(
+  database: LocalStore,
+  tenantId: string,
+  options: { filterRuleId?: string | undefined; since?: string | undefined } = {},
+): Promise<StoredDeviceDisclosure | undefined> {
+  const params: SqlParameter[] = [tenantId];
+  let filter = "tenant_id = ? AND failure_reason IS NOT NULL";
+  if (options.filterRuleId !== undefined) {
+    filter += " AND filter_rule_id = ?";
+    params.push(options.filterRuleId);
+  }
+  if (options.since !== undefined) {
+    filter += " AND created_at >= ?";
+    params.push(options.since);
+  }
+  const row = await database.getFirstAsync<StoredDeviceDisclosure>(
+    `SELECT ${DISCLOSURE_COLUMNS}
+       FROM ai_disclosures
+      WHERE ${filter}
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 1`,
+    params,
+  );
+  return row ?? undefined;
+}
+
+/** The last failed attempt for each rule, keyed by rule revision id, for the Rules list. */
+export async function latestDeviceFailuresByRule(
+  database: LocalStore,
+  tenantId: string,
+): Promise<Map<string, StoredDeviceDisclosure>> {
+  const rows = await database.getAllAsync<StoredDeviceDisclosure>(
+    `SELECT ${DISCLOSURE_COLUMNS}
+       FROM ai_disclosures d
+      WHERE d.tenant_id = ?
+        AND d.failure_reason IS NOT NULL
+        AND d.filter_rule_id IS NOT NULL
+        AND d.rowid = (
+          SELECT x.rowid
+            FROM ai_disclosures x
+           WHERE x.tenant_id = d.tenant_id
+             AND x.filter_rule_id = d.filter_rule_id
+             AND x.failure_reason IS NOT NULL
+           ORDER BY x.created_at DESC, x.rowid DESC
+           LIMIT 1
+        )`,
+    [tenantId],
+  );
+  return new Map(
+    rows
+      .filter(
+        (row): row is StoredDeviceDisclosure & { filter_rule_id: string } =>
+          row.filter_rule_id !== null,
+      )
+      .map((row) => [row.filter_rule_id, row]),
   );
 }

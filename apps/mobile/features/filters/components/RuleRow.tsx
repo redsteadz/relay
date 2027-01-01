@@ -27,6 +27,7 @@ export function RuleRow({
   busy,
   categoryName,
   history,
+  modelError,
   onOpen,
   onToggleEnabled,
   revision,
@@ -35,6 +36,8 @@ export function RuleRow({
   /** Where a matching capture is filed, when the screen could resolve the name. */
   categoryName?: string | undefined;
   history: readonly FilterRuleVersion[];
+  /** The last failed model attempt for this rule, when there has been one. */
+  modelError?: string | undefined;
   onOpen: () => void;
   onToggleEnabled: () => void;
   revision: FilterRuleVersion;
@@ -114,6 +117,16 @@ export function RuleRow({
         {sentence.semantic === undefined ? null : (
           <AppText numberOfLines={2} tone="muted" variant="caption">
             {sentence.semantic}
+          </AppText>
+        )}
+
+        {modelError === undefined ? null : (
+          <AppText
+            accessibilityLiveRegion="polite"
+            style={{ color: colors.danger }}
+            variant="caption"
+          >
+            {`Model error: ${modelError}`}
           </AppText>
         )}
 

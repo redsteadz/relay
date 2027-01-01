@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import type { DeviceSemanticResult } from "../device-semantic";
 import type { LocalStore } from "./database";
-import { deviceDisclosures, recordDeviceDisclosure } from "./disclosures";
+import {
+  deviceDisclosures,
+  latestDeviceFailure,
+  latestDeviceFailuresByRule,
+  recordDeviceDisclosure,
+} from "./disclosures";
 import { loadNodeSqlite, nodeSqliteLocalStore } from "./node-sqlite";
 
 const sqlite = await loadNodeSqlite();
@@ -175,6 +180,90 @@ describe("recording what the device disclosed", () => {
       const [row] = await deviceDisclosures(database, TENANT);
       expect(row?.filter_rule_id).toBeNull();
       expect(row?.decision).toBe("no-match");
+    } finally {
+      close();
+    }
+  });
+
+  it("finds the last failure only, not a later success", async () => {
+    const { close, store: database } = store();
+    try {
+      await recordDeviceDisclosure(
+        database,
+        TENANT,
+        {
+          filterRuleId: RULE,
+          id: "d1",
+          result: { ...answered("match"), decision: "undecided", refusal: "rejected" },
+          sourceItemId: ITEM,
+        },
+        "2027-01-01T10:00:00.000Z",
+      );
+      expect((await latestDeviceFailure(database, TENANT))?.failure_reason).toBe("rejected");
+
+      await recordDeviceDisclosure(
+        database,
+        TENANT,
+        { filterRuleId: RULE, id: "d2", result: answered("match"), sourceItemId: ITEM },
+        "2027-01-01T10:05:00.000Z",
+      );
+      expect((await latestDeviceFailure(database, TENANT))?.failure_reason).toBe("rejected");
+      expect(await latestDeviceFailure(database, "70000000-0000-4000-8000-0000000000f2")).toBe(
+        undefined,
+      );
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps one last failure per rule and honours the since bound", async () => {
+    const { close, store: database } = store();
+    const otherRule = "70300000-0000-4000-8000-000000000002";
+    try {
+      await recordDeviceDisclosure(
+        database,
+        TENANT,
+        {
+          filterRuleId: RULE,
+          id: "d1",
+          result: { ...answered("match"), decision: "undecided", refusal: "timed-out" },
+          sourceItemId: ITEM,
+        },
+        "2027-01-01T09:00:00.000Z",
+      );
+      await recordDeviceDisclosure(
+        database,
+        TENANT,
+        {
+          filterRuleId: RULE,
+          id: "d2",
+          result: { ...answered("match"), decision: "undecided", refusal: "rejected" },
+          sourceItemId: ITEM,
+        },
+        "2027-01-01T11:00:00.000Z",
+      );
+      await recordDeviceDisclosure(
+        database,
+        TENANT,
+        {
+          filterRuleId: otherRule,
+          id: "d3",
+          result: { ...answered("match"), decision: "undecided", refusal: "endpoint-unreachable" },
+          sourceItemId: ITEM,
+        },
+        "2027-01-01T10:00:00.000Z",
+      );
+
+      const byRule = await latestDeviceFailuresByRule(database, TENANT);
+      expect(byRule.get(RULE)?.id).toBe("d2");
+      expect(byRule.get(otherRule)?.failure_reason).toBe("endpoint-unreachable");
+      expect((await latestDeviceFailure(database, TENANT, { filterRuleId: RULE }))?.id).toBe("d2");
+      expect(
+        (await latestDeviceFailure(database, TENANT, {
+          filterRuleId: otherRule,
+          since: "2027-01-01T10:30:00.000Z",
+        })) ?? undefined,
+      ).toBeUndefined();
     } finally {
       close();
     }

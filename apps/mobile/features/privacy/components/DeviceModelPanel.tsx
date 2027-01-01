@@ -63,6 +63,7 @@ export function DeviceModelPanel({ tenantId }: { tenantId: string | undefined })
           await model.save(values);
           setEditing(false);
         }}
+        onTest={model.test}
         saving={model.saving}
         visible={editing}
       />
