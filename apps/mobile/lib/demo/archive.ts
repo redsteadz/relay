@@ -13,6 +13,7 @@ import type {
   ArchiveAppTotal,
   ArchiveCategoryTotal,
   ArchiveInboxItem,
+  ArchiveInboxMessageMetadata,
   ArchiveInboxPage,
   ArchiveInboxQuery,
   ArchiveInboxTotals,
@@ -148,7 +149,7 @@ function seeds(now: Date): RowSeed[] {
       id: "demo-lufthansa-checkin",
       appLabel: "Lufthansa",
       applicationId: "com.lufthansa.android",
-      capturedAt: todayAt(now, 10, 20),
+      capturedAt: yesterdayAt(now, 21, 50),
       category: "travel",
       preview: "Check-in is open for your flight to Karachi.",
       title: "Check-in is open",
@@ -468,6 +469,34 @@ function matches(item: ArchiveInboxItem, query: ArchiveInboxQuery): boolean {
     if (!terms.every((term) => item.searchText.includes(term))) return false;
   }
   return true;
+}
+
+/**
+ * Every visible synthetic message in a capture window, one row per message, matching the shape of
+ * `listArchiveInboxMessageMetadata`. Repeats stay separate rows here so Today counts each message.
+ */
+export function demoArchiveInboxMessageMetadata(
+  options: { fromCapturedAt?: number; toCapturedAt?: number; sourceKind?: string } = {},
+  now: Date = new Date(),
+): ArchiveInboxMessageMetadata[] {
+  return demoArchiveItems(now)
+    .filter(
+      (item) =>
+        !item.hidden &&
+        (options.fromCapturedAt === undefined || item.capturedAt >= options.fromCapturedAt) &&
+        (options.toCapturedAt === undefined || item.capturedAt < options.toCapturedAt) &&
+        (options.sourceKind === undefined || item.sourceKind === options.sourceKind),
+    )
+    .map((item) => ({
+      id: item.id,
+      profileId: item.profileId,
+      sourceKind: item.sourceKind,
+      capturedAt: item.capturedAt,
+      status: item.status,
+      quiet: item.quiet,
+      needsYou: item.needsYou,
+      ...(item.repeatKey === undefined ? {} : { repeatKey: item.repeatKey }),
+    }));
 }
 
 /** One page of the synthetic archive, answered with the same shape as `listArchiveInbox`. */

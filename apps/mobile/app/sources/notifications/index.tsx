@@ -1,5 +1,5 @@
-import { useRouter } from "expo-router";
-import { useState } from "react";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { useEffect, useState } from "react";
 
 import { ReceiptScreen } from "@/components/ReceiptScreen";
 import {
@@ -19,6 +19,7 @@ import {
   captureSwitchCopy,
   notificationControlIntent,
   notificationStatus,
+  savedNotificationAppsNotice,
 } from "@/features/device-capture/models/capturePresentation";
 import { notificationDisclosure } from "@/features/device-capture/models/sourceCatalog";
 import {
@@ -39,10 +40,23 @@ import { ReceiptStage } from "@/features/inbox/components/ReceiptStage";
  */
 export default function NotificationSourceScreen() {
   const router = useRouter();
+  const { appsSaved } = useLocalSearchParams<{ appsSaved?: string }>();
   const controller = useNotificationCaptureController();
   const [disclosureVisible, setDisclosureVisible] = useState(false);
+  const [appsJustSaved, setAppsJustSaved] = useState(false);
   const disclosure = notificationDisclosure(controller.mode.developmentLocal);
   const capabilities = controller.capabilities;
+  useEffect(() => {
+    if (appsSaved !== "1") return;
+    setAppsJustSaved(true);
+    router.setParams({ appsSaved: "" });
+  }, [appsSaved, router]);
+  useEffect(() => {
+    if (capabilities !== undefined && !capabilities.notificationCapturePaused) {
+      setAppsJustSaved(false);
+    }
+  }, [capabilities]);
+  const savedNotice = savedNotificationAppsNotice(appsJustSaved, capabilities);
   const allowedCount = capabilities?.notificationAllowedPackages.length ?? 0;
   const unsupported = capabilities !== undefined && capabilities.platform !== "android";
   const capturing =
@@ -93,6 +107,9 @@ export default function NotificationSourceScreen() {
         >
           {controller.message}
         </StatusMessage>
+      )}
+      {savedNotice === undefined ? null : (
+        <StatusMessage tone="warning">{savedNotice}</StatusMessage>
       )}
 
       <ReceiptStage label="Capture" ordinal={1}>

@@ -51,6 +51,7 @@ const {
   getArchiveInboxItem,
   listArchiveInbox,
   listArchiveInboxCopies,
+  listArchiveInboxMessageMetadata,
   listArchiveTotals,
   removeArchiveInboxItem,
   restoreArchiveInboxItem,
@@ -337,6 +338,33 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(archiveOnly?.quiet).toBe(false);
       expect(archiveOnly?.needsYou).toBe(false);
       expect(archiveOnly?.derived).toBeNull();
+    } finally {
+      close();
+    }
+  });
+
+  it("lists each message once without grouping and skips removed rows and other days", async () => {
+    const base = Date.parse("2026-09-27T10:00:00Z");
+    native.rows = [
+      ...Array.from({ length: 13 }, (_, index) =>
+        item(`repeat-${String(index)}`, base + 13_000 - index * 100, { repeatKey: "same" }),
+      ),
+      item("oversized", base + 500, { status: "too-large" }),
+      item("outside", base - 86_400_000),
+    ];
+    const { close } = localStore();
+    try {
+      await removeArchiveInboxItem(TENANT, "repeat-0");
+      const rows = await listArchiveInboxMessageMetadata({
+        fromCapturedAt: base,
+        toCapturedAt: base + 86_400_000,
+      });
+      expect(rows).toHaveLength(13);
+      expect(rows.filter((row) => row.repeatKey === "same")).toHaveLength(12);
+      expect(rows.find((row) => row.id === "oversized")?.status).toBe("too-large");
+      expect(rows.some((row) => row.id === "repeat-0")).toBe(false);
+      expect(rows.some((row) => row.id === "outside")).toBe(false);
+      expect(native.getArchivePage).not.toHaveBeenCalled();
     } finally {
       close();
     }

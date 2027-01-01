@@ -68,7 +68,7 @@ export default function NotificationAppSelectorScreen() {
         capture.capabilities.notificationCapturePaused,
       );
       selection.confirm();
-      router.back();
+      router.dismissTo({ pathname: "/sources/notifications", params: { appsSaved: "1" } });
     } catch (error: unknown) {
       logMobileError("capture.notification_controls_save_failed", error, {
         code: "NOTIFICATION_CONTROLS_SAVE_FAILED",

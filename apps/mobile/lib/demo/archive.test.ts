@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { demoArchiveInboxPage, demoArchiveItems } from "./archive";
+import {
+  demoArchiveInboxMessageMetadata,
+  demoArchiveInboxPage,
+  demoArchiveItems,
+  demoArchiveTotals,
+} from "./archive";
 
 const NOW = new Date(2026, 11, 29, 13, 0, 0);
 const STORAGE = {
@@ -27,8 +32,8 @@ describe("demo archive", () => {
     const needs = demoArchiveInboxPage({ list: "needs-you" }, STORAGE, NOW);
     expect(needs.items.map((row) => row.id)).toEqual([
       "demo-sam-dinner",
-      "demo-lufthansa-checkin",
       "demo-monzo-due",
+      "demo-lufthansa-checkin",
     ]);
     const quiet = demoArchiveInboxPage({ list: "quiet" }, STORAGE, NOW);
     expect(quiet.items.map((row) => row.id)).toEqual([
@@ -68,6 +73,33 @@ describe("demo archive", () => {
     );
     expect(fromToday.items.every((row) => row.id.startsWith("demo-"))).toBe(true);
     expect(fromToday.items.some((row) => row.id === "demo-unreadable")).toBe(false);
+  });
+
+  it("lists today's twelve captured messages with the oversized one counted", () => {
+    const today = demoArchiveInboxMessageMetadata(
+      {
+        fromCapturedAt: new Date(2026, 11, 29, 0, 0).getTime(),
+        toCapturedAt: new Date(2026, 11, 30, 0, 0).getTime(),
+      },
+      NOW,
+    );
+    expect(today).toHaveLength(12);
+    expect(today.filter((row) => row.status === "too-large")).toHaveLength(1);
+    expect(today.filter((row) => row.needsYou)).toHaveLength(2);
+    expect(
+      today.filter((row) => row.status === "complete" && !row.needsYou && !row.quiet),
+    ).toHaveLength(6);
+    const totals = demoArchiveTotals(
+      {
+        fromCapturedAt: new Date(2026, 11, 29, 0, 0).getTime(),
+        toCapturedAt: new Date(2026, 11, 30, 0, 0).getTime(),
+      },
+      NOW,
+    );
+    expect(totals.apps.reduce((sum, app) => sum + app.count, 0)).toBe(12);
+    expect(
+      totals.apps.find((app) => app.applicationId === "com.amazon.mShop.android.shopping")?.count,
+    ).toBe(5);
   });
 
   it("pages with a cursor and includes every archive row status", () => {
