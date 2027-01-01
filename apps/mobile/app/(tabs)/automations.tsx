@@ -66,11 +66,15 @@ export default function AutomationsScreen() {
   // that cannot say where a capture lands is much less useful.
   const namedCategories = useMemo(() => {
     const named = new Map<string, { name: string; slug: string }>();
-    for (const category of [...categories.activeCustom, ...categories.systemCategories]) {
+    for (const category of [
+      ...categories.activeCustom,
+      ...categories.archivedCustom,
+      ...categories.systemCategories,
+    ]) {
       named.set(category.id, { name: category.name, slug: category.slug });
     }
     return named;
-  }, [categories.activeCustom, categories.systemCategories]);
+  }, [categories.activeCustom, categories.archivedCustom, categories.systemCategories]);
 
   const active = filters.rules.filter((rule) => rule.enabled).length;
   const countLabel = filters.isLoading
@@ -282,8 +286,8 @@ export default function AutomationsScreen() {
         confirmLabel={disableTarget?.enabled === true ? "Pause rule" : "Enable rule"}
         detail={
           disableTarget?.enabled === true
-            ? "A paused rule stops deciding anything from now on. Its versions and past decisions are kept, and you can enable it again."
-            : "This rule starts deciding again from now on. It does not reprocess anything already handled."
+            ? "While this rule is paused, messages it filed move to Unfiled unless another rule matches them. Enable it again to file them back. Messages in archived categories stay where they are."
+            : "This rule starts filing again, including saved messages that match it, unless another rule matches them first. Messages in archived categories stay where they are."
         }
         errorMessage={disableError}
         loading={filters.saving}
