@@ -13,6 +13,7 @@ import { CategoryError, type CategoryFailure } from "../category-errors";
 import { logMobileError } from "../observability";
 
 import type { LocalStore } from "./database";
+import { withExclusiveTransaction } from "./transaction";
 
 /**
  * Categories on the phone.
@@ -130,7 +131,7 @@ export async function ensureBuiltInCategories(
     const missing = BUILT_IN_CATEGORIES.filter((category) => !existing.has(category.slug));
     if (missing.length === 0) return;
 
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const category of missing) {
         await transaction.runAsync(
           `INSERT OR IGNORE INTO categories
@@ -338,7 +339,7 @@ export async function reorderLocalCategories(
       }
     }
 
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const [index, id] of orderedIds.entries()) {
         await transaction.runAsync(
           "UPDATE categories SET sort_order = ? WHERE tenant_id = ? AND id = ?",
@@ -375,7 +376,7 @@ export async function deleteLocalCategory(
       throw categoryFailure("protected-system-category", "deleteLocalCategory");
     }
 
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       await transaction.runAsync("DELETE FROM categories WHERE tenant_id = ? AND id = ?", [
         tenantId,
         id,

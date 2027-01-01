@@ -1865,12 +1865,73 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
               {
                 name: "Error",
                 code: "ERR_SQLITE",
-                message: "database is locked (code 5 SQLITE_BUSY)",
+                message: "SQLITE_BUSY (code 5)",
               },
             ],
           },
         }),
       );
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps raw message text, paths and identifiers out of the cause log", async () => {
+    const { close } = localStore();
+    const secret =
+      "cannot read /data/user/0/com.redsteadz.relay/files/SQLite/relay-local.db " +
+      "for item 123e4567-e89b-12d3-a456-426614174000: private message text";
+    const cause = Object.assign(new Error(secret), { code: "ERR_SQLITE" });
+    native.getArchiveInboxMetadataPage.mockRejectedValueOnce(cause);
+    try {
+      await expect(listArchiveInbox({ list: "needs-you", limit: 200 })).rejects.toMatchObject({
+        code: "ARCHIVE_INBOX_READ_FAILED",
+      });
+      const logged = JSON.stringify(
+        (logMobileError as unknown as { mock: { calls: unknown[][] } }).mock.calls.at(-1),
+      );
+      expect(logged).not.toContain("/data/user/0");
+      expect(logged).not.toContain("relay-local.db");
+      expect(logged).not.toContain("123e4567-e89b-12d3-a456-426614174000");
+      expect(logged).not.toContain("private message text");
+      expect(logMobileError).toHaveBeenCalledWith(
+        "database.archive_inbox_read_failed",
+        expect.objectContaining({ code: "ARCHIVE_INBOX_READ_FAILED" }),
+        expect.objectContaining({
+          metadata: {
+            cause: [{ name: "Error", code: "ERR_SQLITE" }],
+          },
+        }),
+      );
+    } finally {
+      close();
+    }
+  });
+
+  it("logs only the numeric SQLite result code when the message has no token", async () => {
+    const { close } = localStore();
+    const cause = Object.assign(new Error("failed for secret-id-42 (code 2067)"), {
+      code: "ERR_SQLITE",
+    });
+    native.getArchiveInboxMetadataPage.mockRejectedValueOnce(cause);
+    try {
+      await expect(listArchiveInbox({ list: "needs-you", limit: 200 })).rejects.toMatchObject({
+        code: "ARCHIVE_INBOX_READ_FAILED",
+      });
+      expect(logMobileError).toHaveBeenCalledWith(
+        "database.archive_inbox_read_failed",
+        expect.objectContaining({ code: "ARCHIVE_INBOX_READ_FAILED" }),
+        expect.objectContaining({
+          metadata: {
+            cause: [{ name: "Error", code: "ERR_SQLITE", message: "code 2067" }],
+          },
+        }),
+      );
+      expect(
+        JSON.stringify(
+          (logMobileError as unknown as { mock: { calls: unknown[][] } }).mock.calls.at(-1),
+        ),
+      ).not.toContain("secret-id-42");
     } finally {
       close();
     }

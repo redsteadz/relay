@@ -17,6 +17,7 @@ import { randomUUID } from "expo-crypto";
 import type { DerivedCapture } from "../capture-derivation";
 
 import type { LocalStore, SqlParameter } from "./database";
+import { withExclusiveTransaction } from "./transaction";
 
 /** What the store holds for one capture, in the column vocabulary the inbox reads. */
 export type StoredCaptureCounts = { events: number; facts: number };
@@ -88,7 +89,7 @@ export async function persistDerivedCapture(
   derived: DerivedCapture,
   now = new Date().toISOString(),
 ): Promise<StoredCaptureCounts> {
-  await database.withExclusiveTransactionAsync(async (transaction) => {
+  await withExclusiveTransaction(database, async (transaction) => {
     await transaction.runAsync(
       `INSERT INTO source_items
          (tenant_id, id, source, application_id, sender, subject, occurred_at, captured_at,

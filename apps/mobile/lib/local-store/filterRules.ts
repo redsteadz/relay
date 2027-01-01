@@ -15,6 +15,7 @@ import { logMobileError } from "../observability";
 
 import { ensureBuiltInCategories } from "./categories";
 import type { LocalStore } from "./database";
+import { withExclusiveTransaction } from "./transaction";
 
 /**
  * Filter rules on the phone.
@@ -293,7 +294,7 @@ export async function saveLocalFilterRule(
     const supportedPredicates = compilation.supportedPredicates;
     const unsupportedClauses = compilation.unsupportedClauses;
 
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       await transaction.runAsync(
         `INSERT INTO filter_rules (
            tenant_id, id, series_id, version, name, intent, plan, enabled, category_id,

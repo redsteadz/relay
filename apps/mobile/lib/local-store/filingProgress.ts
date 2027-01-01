@@ -3,6 +3,7 @@ import { AppError } from "@relay/observability";
 import { logMobileError } from "../observability";
 
 import type { LocalStore } from "./database";
+import { withExclusiveTransaction } from "./transaction";
 
 /** One capture whose filing is still waiting on a model answer for one rule revision. */
 export type PendingFiling = {
@@ -99,7 +100,7 @@ export async function recordFilingProgress(
   if (settledSourceItemIds.length === 0 && pending.length === 0) return;
   try {
     const recordedAt = now();
-    await database.withExclusiveTransactionAsync(async (transaction) => {
+    await withExclusiveTransaction(database, async (transaction) => {
       for (const sourceItemId of settledSourceItemIds) {
         await transaction.runAsync(
           `INSERT INTO filing_marks

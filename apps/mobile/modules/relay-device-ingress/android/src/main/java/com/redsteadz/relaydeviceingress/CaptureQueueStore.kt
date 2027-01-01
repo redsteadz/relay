@@ -98,11 +98,11 @@ internal class CaptureQueueStore(context: Context) :
   }
 
   /**
-   * Lets a statement wait briefly when another helper connection holds the file lock.
+   * Raises the connection's busy timeout above Android's 2.5 s default.
    *
-   * The listener and the background job each open their own helper for a capture or sweep, so a
-   * read in the module's long-lived helper can meet a short write transaction from another
-   * connection. Without a busy timeout SQLite rejects that read immediately.
+   * Android sets a 2.5 s busy timeout in `SQLiteConnection.nativeOpen`, so this is hardening
+   * against a slightly longer short write transaction from another helper connection, not a fix
+   * for an archive read failure whose cause is still unknown.
    */
   override fun onConfigure(db: SQLiteDatabase) {
     super.onConfigure(db)

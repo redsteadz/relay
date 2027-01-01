@@ -4,6 +4,7 @@ import { randomUUID } from "expo-crypto";
 import { logMobileError } from "../observability";
 
 import type { LocalStore } from "./database";
+import { withExclusiveTransaction } from "./transaction";
 
 /**
  * Recording and withdrawing this phone's classifications.
@@ -88,7 +89,7 @@ export async function recordLocalClassifications(
 
       const createdAt = now();
       const method = write.method ?? "deterministic";
-      await database.withExclusiveTransactionAsync(async (transaction) => {
+      await withExclusiveTransaction(database, async (transaction) => {
         if (current !== null) {
           await transaction.runAsync(
             `UPDATE classifications
