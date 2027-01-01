@@ -1204,6 +1204,37 @@ class ModelRunner(InboxRunner):
                         return True
         return False
 
+    def bounds(self, node) -> tuple[int, int, int, int]:
+        match = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+        if match is None:
+            return (0, 0, 0, 0)
+        return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+    def tap_smallest_desc(self, desc: str, xml: str | None = None) -> bool:
+        """Tap the smallest node with this description.
+
+        Bottom sheets have a full-screen Close backdrop behind a small header Close button. The
+        backdrop's centre sits on the sheet, so only the header button reliably closes it.
+        """
+        current = xml if xml is not None else self.dump_xml()
+        matches = [n for n in self.nodes(current) if n.attrib.get("content-desc") == desc]
+        if not matches:
+            return False
+        node = min(matches, key=lambda n: (lambda b: max(0, b[2] - b[0]) * max(0, b[3] - b[1]))(self.bounds(n)))
+        self.tap_node(node)
+        return True
+
+    def find_visible_node(self, xml: str, *, text: str | None = None, desc: str | None = None):
+        for node in self.nodes(xml):
+            if text is not None and node.attrib.get("text") != text:
+                continue
+            if desc is not None and node.attrib.get("content-desc") != desc:
+                continue
+            x1, y1, x2, y2 = self.bounds(node)
+            if y2 > y1 and x2 > x1 and y1 >= 0 and x1 >= 0 and y2 <= 2400 and x2 <= 1080:
+                return node
+        return None
+
     def connect_fake_model_for_rule_screens(self) -> str:
         self.open_settings()
         xml = self.dump_xml()
@@ -1226,58 +1257,77 @@ class ModelRunner(InboxRunner):
             self.snapshot("rule-screens-model-card-miss", include_full_logcat=True)
             raise CheckFailure("Model on this phone card not found in Settings")
         self.tap_node(node)
-        time.sleep(0.8)
-        xml = self.dump_xml()
+        sheet_xml = self.wait_until(
+            lambda x: x if ("Where it answers" in x or "Add a model" in x or "Add Other" in x) else None,
+            15,
+            overlay=False,
+        )
+        if sheet_xml is None:
+            self.snapshot("rule-screens-model-sheet-miss", include_full_logcat=True)
+            raise CheckFailure("model sheet did not open from Settings")
 
-        # Old dialog kept as a fallback so this group can still run if the sheet is absent.
-        if "Where it answers" in xml:
+        # Old dialog kept as a fallback so the gate still works on earlier APKs.
+        if "Where it answers" in sheet_xml:
             self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
             self.press_dialog_test("Works. The model answered.")
             self.save_model_dialog()
             return self.dump_xml()
 
-        # New model sheet: pick Other, point at the fake endpoint and connect.
-        sheet = self.wait_regex(r"Add a model|Other|Choose model|Model", 12)
-        if not sheet:
-            self.snapshot("rule-screens-model-sheet-miss", include_full_logcat=True)
-            raise CheckFailure("model sheet did not open from Settings")
-        if not self.tap_regex([r"^Other$", r"\bOther\b"], sheet, max_swipes=4):
-            self.snapshot("rule-screens-model-other-miss", include_full_logcat=True)
-            raise CheckFailure("Other provider was not shown in the model sheet")
-        form = self.wait_regex(r"Address|Type|Format|Connect", 12)
-        if not form:
+        # Lagoon model sheet: provider list -> Other -> free-form endpoint -> Connect.
+        if not self.tap_desc_prefix("Add Other", sheet_xml):
+            for _ in range(2):
+                self.shell("input swipe 540 1700 540 900 260")
+                time.sleep(0.45)
+                sheet_xml = self.dump_xml()
+                if self.tap_desc_prefix("Add Other", sheet_xml):
+                    break
+            else:
+                self.snapshot("rule-screens-model-other-miss", include_full_logcat=True)
+                raise CheckFailure("Other provider was not shown in the model sheet")
+        form = self.wait_until(
+            lambda x: x if "Connect" in x and "Address" in x and "Decision engine" in x else None,
+            12,
+            overlay=False,
+        )
+        if form is None:
             self.snapshot("rule-screens-model-form-miss", include_full_logcat=True)
             raise CheckFailure("model form did not open for Other")
-        if not self.tap_regex([r"^Decision engine$"], form):
-            raise CheckFailure("Decision engine choice not found in model form")
-        if not self.tap_regex([r"^OpenAI$"], self.dump_xml()):
-            raise CheckFailure("OpenAI format choice not found in model form")
+        self.require(self.tap_label("Decision engine"), "Decision engine choice found", "type segmented button tapped")
+        time.sleep(0.3)
+        self.require(self.tap_label("OpenAI"), "OpenAI format choice found", "format segmented button tapped")
+        time.sleep(0.3)
         self.type_field("Address", "http://127.0.0.1:18080/v1", 0, clear=True)
         self.type_field("Model", "jev-latest", 1, clear=True)
         self.type_field("API key", "fake-jev-key", 2, clear=False)
         self.dismiss_keyboard()
-        xml = self.dump_xml()
-        if not self.tap_regex([r"^Connect$"], xml):
+        time.sleep(0.3)
+        if not self.tap_label("Connect"):
             self.snapshot("rule-screens-connect-miss", include_full_logcat=True)
             raise CheckFailure("Connect button not found in model sheet")
-        ready = self.wait_until(
+        connected = self.wait_until(
             lambda x: x
-            if self.xml_has_regex(x, r"Connected|On this phone|Checking")
-            and not self.xml_has_regex(x, r"Wrong key|Invalid|Could not|Unreachable")
+            if "Connected" in x and "Add a model" not in x and "Checking" not in x
             else None,
-            25,
+            30,
             overlay=False,
         )
-        time.sleep(1.5)
-        xml = self.dump_xml()
-        if not self.xml_has_regex(xml, r"Connected|On this phone"):
+        if connected is None:
             self.snapshot("rule-screens-connect-result", include_full_logcat=True)
             raise CheckFailure("model sheet did not show Connected after Connect")
         self.snapshot("rule-screens-model-connected")
-        if self.tap_regex([r"^Close$"], xml) or self.tap_regex([r"^Close$"]):
-            time.sleep(0.7)
-        self.pass_check("rule screen model connected", "fake model saved from the new model sheet")
-        return self.dump_xml()
+        if not self.tap_smallest_desc("Close", connected):
+            self.snapshot("rule-screens-close-miss", include_full_logcat=True)
+            raise CheckFailure("Close button not found on connected model sheet")
+        closed = self.wait_until(
+            lambda x: x if "Add a model" not in x and "Connected" not in x and "Model on this phone" in x else None,
+            15,
+            overlay=False,
+        )
+        if closed is None:
+            self.snapshot("rule-screens-close-stuck", include_full_logcat=True)
+            raise CheckFailure("model sheet did not close")
+        self.pass_check("rule screen model connected", "fake model saved from the Lagoon model sheet")
+        return closed
 
     def open_rules_new(self) -> str:
         if not self.tap_tab("Rules"):
@@ -1294,10 +1344,12 @@ class ModelRunner(InboxRunner):
 
     def create_rule_from_builder(self, app_label: str, sentence: str, category: str) -> str:
         xml = self.open_rules_new()
-        if not self.tap_regex([r"^New rule$", r"\bNew rule\b"], xml):
+        if not self.tap_desc("New rule", xml) and not self.tap_label("New rule", xml):
             raise CheckFailure("New rule button not found on Rules")
         editor = self.wait_until(
-            lambda x: x if ("WHEN" in x and "THEN" in x and "Save" in x) else None,
+            lambda x: x
+            if ("WHEN" in x and "THEN" in x and "Save" in x and "What should match" in x)
+            else None,
             15,
             overlay=False,
         )
@@ -1307,59 +1359,97 @@ class ModelRunner(InboxRunner):
         self.pass_check("new rule builder opened", "one screen shows WHEN, THEN and Save")
 
         # WHEN: choose the app from the Apps bottom sheet.
-        if not self.tap_regex([r"Choose apps", r"^Apps$", r"\bApps\b"], editor):
+        if not self.tap_desc_prefix("Apps,", editor) and not self.tap_label("Choose apps", editor):
+            self.snapshot("rule-screens-apps-row-miss", include_full_logcat=True)
             raise CheckFailure("Apps row not found in WHEN block")
-        apps_sheet = self.wait_regex(r"Apps|Search apps", 10)
-        if not apps_sheet:
+        apps_sheet = self.wait_until(
+            lambda x: x if "Search apps" in x and "Done" in x else None,
+            10,
+            overlay=False,
+        )
+        if apps_sheet is None:
             self.snapshot("rule-screens-apps-sheet-miss", include_full_logcat=True)
             raise CheckFailure("Apps sheet did not open")
-        if not self.find_node(apps_sheet, text=app_label) and not self.find_node(apps_sheet, desc=app_label):
-            # Try the search field to bring the fixture app into view.
-            search = next(
+        if self.find_visible_node(apps_sheet, desc=app_label) is None:
+            # FlatList virtualizes the list: filter with the search field to bring the fixture app in.
+            search = self.find_node(apps_sheet, desc="Search apps") or next(
                 (n for n in self.nodes(apps_sheet) if n.attrib.get("class", "").endswith("EditText")),
                 None,
             )
             if search is not None:
                 self.tap_node(search)
+                time.sleep(0.3)
                 self.shell("input text " + app_label.split()[0])
-                time.sleep(0.7)
+                time.sleep(0.8)
+                self.dismiss_keyboard()
+                time.sleep(0.3)
                 apps_sheet = self.dump_xml()
-        app_node = self.find_node(apps_sheet, text=app_label) or self.find_node(apps_sheet, desc=app_label)
+        app_node = self.find_visible_node(apps_sheet, desc=app_label) or self.find_visible_node(
+            apps_sheet, text=app_label
+        )
         if app_node is None:
             self.snapshot("rule-screens-app-miss", include_full_logcat=True)
             raise CheckFailure(f"app {app_label!r} not found in Apps sheet")
         self.tap_node(app_node)
-        if not self.tap_regex([r"^Done$", r"^Close$"], self.dump_xml()):
-            self.shell("input keyevent 4")
-            time.sleep(0.5)
-
-        # WHEN sentence: type the whole sentence; the fixture app must stay selected.
-        if not self.tap_regex([r"Write one sentence", r"one sentence"], self.dump_xml()):
-            raise CheckFailure("sentence field not found in WHEN block")
-        time.sleep(0.6)
-        xml = self.dump_xml()
-        edits = [n for n in self.nodes(xml) if n.attrib.get("class", "").endswith("EditText")]
-        if edits:
-            self.tap_node(edits[0])
-        self.shell("input text " + sentence.replace(" ", "%s"))
         time.sleep(0.5)
         self.dismiss_keyboard()
+        done = self.wait_until(
+            lambda x: x if "Done" in x and "Search apps" in x else None,
+            6,
+            overlay=False,
+        )
+        if done is None or not self.tap_desc("Done", done):
+            self.snapshot("rule-screens-apps-done-miss", include_full_logcat=True)
+            raise CheckFailure("Apps sheet Done button not found")
+        closed = self.wait_until(
+            lambda x: x if "Search apps" not in x and "What should match" in x else None,
+            10,
+            overlay=False,
+        )
+        if closed is None:
+            self.snapshot("rule-screens-apps-stuck", include_full_logcat=True)
+            raise CheckFailure("Apps sheet did not close")
+        self.require(
+            "Apps, 1 chosen" in closed,
+            "fixture app stays selected",
+            "WHEN block now shows one chosen app",
+        )
+
+        # WHEN sentence: type the whole sentence; the fixture app must stay selected.
+        self.type_field("What should match", sentence, 0, clear=True)
+        self.dismiss_keyboard()
+        time.sleep(0.6)
+        typed = self.dump_xml()
+        self.require(
+            sentence.split()[0] in typed and "Apps, 1 chosen" in typed,
+            "sentence typed with app selected",
+            f"editor holds {sentence!r} and one chosen app",
+        )
 
         # THEN: choose the category from its bottom sheet.
-        if not self.tap_regex([r"Pick a category", r"\bCategories\b"], self.dump_xml()):
+        if not self.tap_desc_prefix("Category,"):
+            self.snapshot("rule-screens-category-row-miss", include_full_logcat=True)
             raise CheckFailure("category row not found in THEN block")
-        cats = self.wait_regex(r"Categories", 10)
-        if not cats:
+        cats = self.wait_until(
+            lambda x: x if "Categories" in x and category in x else None,
+            10,
+            overlay=False,
+        )
+        if cats is None:
             self.snapshot("rule-screens-categories-miss", include_full_logcat=True)
             raise CheckFailure("Categories sheet did not open")
-        cat_node = self.find_node(cats, text=category) or self.find_node(cats, desc=category)
+        cat_node = self.find_visible_node(cats, desc=category) or self.find_visible_node(
+            cats, text=category
+        )
         if cat_node is None:
             swipe_found = False
             for _ in range(4):
                 self.shell("input swipe 540 1750 540 750 260")
-                time.sleep(0.4)
+                time.sleep(0.45)
                 cats = self.dump_xml()
-                cat_node = self.find_node(cats, text=category) or self.find_node(cats, desc=category)
+                cat_node = self.find_visible_node(cats, desc=category) or self.find_visible_node(
+                    cats, text=category
+                )
                 if cat_node is not None:
                     swipe_found = True
                     break
@@ -1367,21 +1457,30 @@ class ModelRunner(InboxRunner):
                 self.snapshot("rule-screens-category-miss", include_full_logcat=True)
                 raise CheckFailure(f"category {category!r} not found in Categories sheet")
         self.tap_node(cat_node)
-        time.sleep(0.5)
-        if self.xml_has_regex(self.dump_xml(), r"^.*\bCategories\b"):
-            self.tap_regex([r"^Done$", r"^Close$"])
-            time.sleep(0.5)
+        chosen = self.wait_until(
+            lambda x: x
+            if "Categories" not in x and f"Category, {category}" in x and "What should match" in x
+            else None,
+            10,
+            overlay=False,
+        )
+        if chosen is None:
+            self.snapshot("rule-screens-category-stuck", include_full_logcat=True)
+            raise CheckFailure(f"category {category!r} was not selected")
 
+        self.dismiss_keyboard()
         xml = self.dump_xml()
-        if not self.tap_regex([r"^Save$"], xml):
+        if not self.tap_desc("Save", xml) and not self.tap_label("Save", xml):
             self.snapshot("rule-screens-save-miss", include_full_logcat=True)
             raise CheckFailure("Save button not found on New rule")
         saved = self.wait_until(
             lambda x: x
-            if self.xml_has_regex(x, r"New rule") and self.xml_has_regex(x, r"Rules")
+            if "What should match" not in x
+            and "Rules" in x
+            and "New rule" in x
             and not self.xml_has_regex(x, r"Pick a category")
             else None,
-            20,
+            25,
             overlay=False,
         )
         if saved is None:
@@ -1525,7 +1624,17 @@ class ModelRunner(InboxRunner):
             "Please call them back after five.",
             sender="Sam",
         )
-        time.sleep(5)
+        waiting_deadline = time.time() + 15
+        waiting_before = "0"
+        while time.time() < waiting_deadline:
+            waiting_before = self.db(
+                "SELECT COUNT(*) FROM filing_waiting WHERE tenant_id = "
+                f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+            )
+            if waiting_before != "0":
+                break
+            time.sleep(0.8)
+        time.sleep(3)
         self.set_control(mode="match", expect_key="fake-jev-key")
         rule_count_before = self.db(
             f"SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '{TENANT}' AND series_id = "
@@ -1545,92 +1654,156 @@ class ModelRunner(InboxRunner):
         )
         self.log(
             f"before delete: versions={rule_count_before} disclosures={disclosures_before} "
-            f"saved_answers={answers_before} waiting={pending_before}"
+            f"saved_answers={answers_before} filing_waiting={waiting_before} "
+            f"filing_pending={pending_before}"
         )
+        self.require(int(rule_count_before) >= 1, "rule has a stored version before delete", f"versions={rule_count_before}")
+        self.require(int(answers_before) >= 1, "saved model answer exists before delete", f"answers={answers_before}")
+        self.require(int(disclosures_before) >= 1, "disclosure exists before delete", f"disclosures={disclosures_before}")
+        self.require(int(waiting_before) >= 1, "waiting row exists before delete", f"filing_waiting={waiting_before}")
 
         # Open the saved rule and delete it from its menu with one confirmation.
         self.open_rules_new()
         rule_name = self.rule_builder_rule["name"]
-        patterns = [re.escape(rule_name), re.escape(sentence), r"call them back"]
-        if not self.tap_regex(patterns, self.dump_xml()):
+        rules_xml = self.wait_until(
+            lambda x: x if (rule_name in x or sentence in x) and "New rule" in x else None,
+            12,
+            overlay=False,
+        )
+        if rules_xml is None:
+            self.snapshot("rule-screens-row-missing", include_full_logcat=True)
+            raise CheckFailure(f"saved rule {rule_name!r} not shown on Rules list")
+        if not self.tap_desc_prefix(rule_name, rules_xml) and not self.tap_regex(
+            [re.escape(rule_name), re.escape(sentence)], rules_xml
+        ):
             self.snapshot("rule-screens-open-rule-miss", include_full_logcat=True)
             raise CheckFailure(f"could not open saved rule {rule_name!r} from Rules list")
-        edit = self.wait_regex(r"Edit rule|Delete|Rename rule", 12)
-        if not edit:
+        edit = self.wait_until(
+            lambda x: x if "What should match" in x and "Rule menu" in x and "Edit rule" in x else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
             self.snapshot("rule-screens-edit-miss", include_full_logcat=True)
             raise CheckFailure("saved rule editor did not open")
-        if not self.tap_regex([r"\bMore\b", r"\bOptions\b", r"\bMenu\b", r"\bRule menu\b", r"more options", r"ellipsis"], edit):
+        self.require(
+            f"Apps, 1 chosen" in edit and f"Category, Deliveries" in edit,
+            "saved rule reopens with its app and category",
+            "editor shows one chosen app and Deliveries",
+        )
+        if not self.tap_desc("Rule menu", edit):
             self.snapshot("rule-screens-menu-miss", include_full_logcat=True)
             raise CheckFailure("rule menu button not found on saved rule")
-        menu = self.wait_regex(r"Delete", 10)
+        menu = self.wait_until(
+            lambda x: x if "Delete rule" in x and "Delete this rule?" not in x else None,
+            10,
+            overlay=False,
+        )
         self.require(bool(menu), "rule menu shows Delete", "saved rule menu has a Delete action")
         self.snapshot("rule-screens-delete-menu")
-        if not self.tap_regex([r"^Delete( rule)?$", r"\bDelete\b"], menu):
+        if not self.tap_desc("Delete rule", menu):
             raise CheckFailure("Delete action not found in rule menu")
-        confirm = self.wait_regex(r"Delete rule|Delete\?|cannot be undone|Are you sure", 10)
-        if not confirm:
+        confirm = self.wait_until(
+            lambda x: x if "Delete this rule?" in x and "Delete rule" in x and "Cancel" in x else None,
+            10,
+            overlay=False,
+        )
+        if confirm is None:
             self.snapshot("rule-screens-delete-confirm-miss", include_full_logcat=True)
             raise CheckFailure("Delete confirmation did not appear")
         self.snapshot("rule-screens-delete-confirm")
-        if not self.tap_regex([r"^Cancel$", r"^Keep", r"^Keep rule$"], confirm):
+        if not self.tap_desc("Cancel", confirm):
             raise CheckFailure("Cancel button not found in Delete confirmation")
+        back = self.wait_until(
+            lambda x: x if "Delete this rule?" not in x and "What should match" in x else None,
+            8,
+            overlay=False,
+        )
+        if back is None:
+            self.snapshot("rule-screens-cancel-stuck", include_full_logcat=True)
+            raise CheckFailure("Delete confirmation did not close after Cancel")
         time.sleep(1.0)
         still_there = self.db(
             f"SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '{TENANT}' AND "
             f"series_id = '{self.rule_builder_rule['series']}';"
         )
         self.check(still_there == rule_count_before, "Cancel keeps the rule", f"versions after Cancel: {still_there}")
+        disclosed_still = self.db(
+            "SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        self.check(
+            disclosed_still == disclosures_before,
+            "Cancel keeps disclosures",
+            f"disclosures after Cancel: {disclosed_still}",
+        )
 
         # Reopen menu and confirm Delete.
         edit = self.dump_xml()
-        if not self.tap_regex([r"\bMore\b", r"\bOptions\b", r"\bMenu\b", r"\bRule menu\b", r"more options"], edit):
+        if not self.tap_desc("Rule menu", edit):
             raise CheckFailure("rule menu button not found after Cancel")
-        menu = self.wait_regex(r"Delete", 10)
-        if not self.tap_regex([r"^Delete( rule)?$", r"\bDelete\b"], menu):
-            raise CheckFailure("Delete action not found after Cancel")
-        confirm = self.wait_regex(r"Delete rule|Delete\?|cannot be undone|Are you sure", 10)
-        if not confirm:
-            self.snapshot("rule-screens-delete-confirm2-miss", include_full_logcat=True)
-            raise CheckFailure("Delete confirmation did not appear after Cancel")
-        # Pick the confirmation button, not the dialog title.
-        confirm_node = None
-        for node in self.nodes(confirm):
-            label = (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).strip()
-            if re.search(r"^(Delete|Delete rule)$", label, re.I):
-                confirm_node = node
-                break
-        if confirm_node is None:
-            if not self.tap_regex([r"^Delete( rule)?$"], confirm):
-                raise CheckFailure("confirm Delete button not found")
-        else:
-            self.tap_node(confirm_node)
-        gone = self.wait_until(
-            lambda x: x if self.xml_has_regex(x, r"Rules") and not self.xml_has_regex(x, r"call them back") else None,
-            15,
+        menu = self.wait_until(
+            lambda x: x if "Delete rule" in x and "Delete this rule?" not in x else None,
+            10,
             overlay=False,
         )
+        if menu is None or not self.tap_desc("Delete rule", menu):
+            raise CheckFailure("Delete action not found after Cancel")
+        confirm = self.wait_until(
+            lambda x: x if "Delete this rule?" in x and "Delete rule" in x and "Cancel" in x else None,
+            10,
+            overlay=False,
+        )
+        if confirm is None:
+            self.snapshot("rule-screens-delete-confirm2-miss", include_full_logcat=True)
+            raise CheckFailure("Delete confirmation did not appear after Cancel")
+        if not self.tap_desc("Delete rule", confirm):
+            raise CheckFailure("confirm Delete button not found")
+        gone = self.wait_until(
+            lambda x: x
+            if "What should match" not in x
+            and "Rules" in x
+            and "New rule" in x
+            and rule_name not in x
+            else None,
+            20,
+            overlay=False,
+        )
+        if gone is None:
+            self.snapshot("rule-screens-deleted-miss", include_full_logcat=True)
+            raise CheckFailure("Rules list did not drop the deleted rule")
 
         rules_after = self.db(
             f"SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '{TENANT}' AND "
             f"series_id = '{self.rule_builder_rule['series']}';"
         )
         self.check(rules_after == "0", "Delete removes every version of the rule", f"versions left: {rules_after}")
+        tombstone = self.db(
+            "SELECT COUNT(*) FROM deleted_filter_series WHERE tenant_id = "
+            f"'{TENANT}' AND series_id = '{self.rule_builder_rule['series']}';"
+        )
+        self.check(tombstone == "1", "Delete records the series tombstone", f"tombstone rows: {tombstone}")
         answers_after = self.db(
             "SELECT COUNT(*) FROM semantic_decisions WHERE tenant_id = "
             f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
         )
         self.check(answers_after == "0", "Delete removes saved model answers", f"saved answers left: {answers_after}")
+        waiting_after = self.db(
+            "SELECT COUNT(*) FROM filing_waiting WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        self.check(waiting_after == "0", "Delete removes waiting rows", f"filing_waiting left: {waiting_after}")
         pending_after = self.db(
             "SELECT COUNT(*) FROM filing_pending WHERE tenant_id = "
             f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
         )
-        self.check(pending_after == "0", "Delete removes waiting entries", f"waiting entries left: {pending_after}")
+        self.check(pending_after == "0", "Delete removes pending rows", f"filing_pending left: {pending_after}")
         disclosures_after = self.db(
             "SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = "
             f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
         )
         self.check(
-            int(disclosures_after) >= int(disclosures_before),
+            disclosures_after == disclosures_before,
             "Delete keeps the record of what was sent to the model",
             f"disclosures before={disclosures_before} after={disclosures_after}",
         )
@@ -1646,15 +1819,31 @@ class ModelRunner(InboxRunner):
             "Delete keeps filed messages where they are",
             f"matched message category after delete: {classified!r}",
         )
-        # After delete, no further model call is made for this rule or app.
+        # After delete, no further model call is made for this rule or app, and new messages stay unfiled.
         self.set_control(mode="match", expect_key="fake-jev-key")
         before_after_delete = len(self.log_entries())
-        self.post_and_record(3304, "After delete", "Please call them back tomorrow.", sender="Sam")
+        after_archive = self.post_and_record(3304, "After delete", "Please call them back tomorrow.", sender="Sam")
         time.sleep(5)
+        captured_after = self.db(
+            f"SELECT COUNT(*) FROM source_items WHERE tenant_id = '{TENANT}' AND archive_id = '{after_archive}';"
+        )
+        self.check(captured_after == "1", "new message still captured after delete", f"source rows: {captured_after}")
         self.check(
             len(self.log_entries()) == before_after_delete,
             "Delete stops model calls for the removed rule",
             f"requests after delete: {len(self.log_entries()) - before_after_delete}",
+        )
+        filed_after = self.db(
+            "SELECT COALESCE(cat.slug, '') FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{after_archive}' AND c.superseded_at IS NULL "
+            "ORDER BY c.created_at DESC LIMIT 1;"
+        )
+        self.check(
+            filed_after != "delivery",
+            "Delete stops filing new messages",
+            f"new message category after delete: {filed_after!r}",
         )
         self.snapshot("rule-screens-after-delete")
         self.pass_check("rule screens checks complete", "call-them-back sentence and Delete verified")
