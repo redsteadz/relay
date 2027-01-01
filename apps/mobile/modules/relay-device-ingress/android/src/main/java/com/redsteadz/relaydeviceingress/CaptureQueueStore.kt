@@ -97,6 +97,18 @@ internal class CaptureQueueStore(context: Context) :
     writableDatabase
   }
 
+  /**
+   * Lets a statement wait briefly when another helper connection holds the file lock.
+   *
+   * The listener and the background job each open their own helper for a capture or sweep, so a
+   * read in the module's long-lived helper can meet a short write transaction from another
+   * connection. Without a busy timeout SQLite rejects that read immediately.
+   */
+  override fun onConfigure(db: SQLiteDatabase) {
+    super.onConfigure(db)
+    db.rawQuery("PRAGMA busy_timeout = 5000", emptyArray()).use { it.moveToFirst() }
+  }
+
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL("""
       CREATE TABLE capture_queue (

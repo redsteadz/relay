@@ -1398,6 +1398,7 @@ export async function listArchiveInbox(query: ArchiveInboxQuery = {}): Promise<A
     logMobileError("database.archive_inbox_read_failed", normalized, {
       code: normalized.code,
       integration: "relay-device-ingress",
+      metadata: archiveFailureCause(normalized),
       operation: "listArchiveInbox",
     });
     throw normalized;
@@ -1607,9 +1608,39 @@ function archiveReadError(
   logMobileError(event, normalized, {
     code: normalized.code,
     integration: "relay-device-ingress",
+    metadata: archiveFailureCause(normalized),
     operation,
   });
   return normalized;
+}
+
+/**
+ * The underlying failure behind an archive read wrapper, kept for the error log.
+ *
+ * `serializeError` omits the cause chain outside debug builds, so a wrapper AppError alone says only
+ * that the read failed and not whether SQLite, the native bridge or a parse rejected it. Each link
+ * keeps its name, code and a bounded message; the logger redacts the metadata.
+ */
+function archiveFailureCause(
+  error: AppError,
+): { cause: readonly Record<string, unknown>[] } | undefined {
+  const chain: Record<string, unknown>[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error.cause;
+  while (current !== undefined && current !== null && chain.length < 4 && !seen.has(current)) {
+    seen.add(current);
+    const record = typeof current === "object" ? (current as Record<string, unknown>) : undefined;
+    const name = typeof record?.name === "string" ? record.name : typeof current;
+    const code = typeof record?.code === "string" ? record.code.slice(0, 128) : undefined;
+    const message = typeof record?.message === "string" ? record.message.slice(0, 300) : undefined;
+    chain.push({
+      name,
+      ...(code === undefined ? {} : { code }),
+      ...(message === undefined ? {} : { message }),
+    });
+    current = record?.cause;
+  }
+  return chain.length === 0 ? undefined : { cause: chain };
 }
 
 /**

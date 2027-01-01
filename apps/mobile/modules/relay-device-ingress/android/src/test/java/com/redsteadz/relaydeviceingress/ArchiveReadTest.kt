@@ -67,6 +67,15 @@ class ArchiveReadTest {
     }
 
   @Test
+  fun `sets a busy timeout on the archive connection`() {
+    val timeout = store.readableDatabase.rawQuery("PRAGMA busy_timeout", emptyArray()).use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      cursor.getInt(0)
+    }
+    assertEquals(5000, timeout)
+  }
+
+  @Test
   fun `reads the saved conversation title from the device content record`() {
     archive(tenantA, "group-chat", now + 5, conversationTitle = "Weekend Trip")
 

@@ -7,6 +7,8 @@ import type {
 } from "@/modules/relay-device-ingress";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
+import { logMobileError } from "@/lib/observability";
+
 vi.mock("@/lib/observability", () => ({ logMobileError: vi.fn() }));
 vi.mock("expo-crypto", () => {
   let counter = 0;
@@ -1839,6 +1841,36 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
       expect(native.getArchiveEnvelopes).toHaveBeenCalledWith([
         { id: newsId, profileId: OTHER_TENANT },
       ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("logs the underlying failure when an archive read rejects", async () => {
+    const { close } = localStore();
+    const cause = Object.assign(new Error("database is locked (code 5 SQLITE_BUSY)"), {
+      code: "ERR_SQLITE",
+    });
+    native.getArchiveInboxMetadataPage.mockRejectedValueOnce(cause);
+    try {
+      await expect(listArchiveInbox({ list: "needs-you", limit: 200 })).rejects.toMatchObject({
+        code: "ARCHIVE_INBOX_READ_FAILED",
+      });
+      expect(logMobileError).toHaveBeenCalledWith(
+        "database.archive_inbox_read_failed",
+        expect.objectContaining({ code: "ARCHIVE_INBOX_READ_FAILED" }),
+        expect.objectContaining({
+          metadata: {
+            cause: [
+              {
+                name: "Error",
+                code: "ERR_SQLITE",
+                message: "database is locked (code 5 SQLITE_BUSY)",
+              },
+            ],
+          },
+        }),
+      );
     } finally {
       close();
     }

@@ -116,8 +116,10 @@ export function openLocalStore(): Promise<LocalStore> {
     const database = await openSqliteDatabase(LOCAL_STORE_DATABASE_NAME);
     // Write-ahead logging so a capture arriving while the inbox reads does not block on it, and
     // foreign-key enforcement left off deliberately: retention deletes a capture's children
-    // explicitly so the order is visible here rather than implied by the schema.
+    // explicitly so the order is visible here rather than implied by the schema. A read that meets
+    // a lock held by a transaction connection waits briefly rather than failing an archive read.
     await database.execAsync("PRAGMA journal_mode = WAL");
+    await database.execAsync("PRAGMA busy_timeout = 5000");
     await migrateLocalStore(database);
     return database;
   })().catch((error: unknown) => {
