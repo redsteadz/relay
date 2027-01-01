@@ -376,6 +376,22 @@ function semanticKey(sourceItemId: string, filterRuleId: string): string {
   return `${sourceItemId}${DECISION_KEY_SEPARATOR}${filterRuleId}`;
 }
 
+function filterByLiveRules<T>(
+  bySource: ReadonlyMap<string, ReadonlyMap<string, T>> | undefined,
+  liveRuleIds: ReadonlySet<string>,
+): Map<string, Map<string, T>> {
+  const kept = new Map<string, Map<string, T>>();
+  if (bySource === undefined) return kept;
+  for (const [sourceItemId, byRule] of bySource) {
+    const entries = new Map<string, T>();
+    for (const [filterRuleId, value] of byRule) {
+      if (liveRuleIds.has(filterRuleId)) entries.set(filterRuleId, value);
+    }
+    if (entries.size > 0) kept.set(sourceItemId, entries);
+  }
+  return kept;
+}
+
 function mergeDecisions(
   base: ReadonlyMap<string, ReadonlyMap<string, SemanticDecisionAnswer>>,
   addition: ReadonlyMap<string, ReadonlyMap<string, SemanticDecisionAnswer>>,
@@ -583,31 +599,46 @@ async function fileProfile(
         resolved.decisions.size > 0 ||
         (resolved.notSure?.size ?? 0) > 0
       ) {
-        const converted = answersFromResolution(resolved);
-        try {
-          await recordSemanticDecisionAnswers(database, profileId, resolved.decisions, {
-            model: config.model,
-            notSure: resolved.notSure,
+        // A rule deleted while the model call was in flight must not come back through answers
+        // written after its deletion. Everything already sent to the model stays disclosed on its
+        // own row; only answers for rules that still exist are recorded and applied.
+        const liveRuleRows = await database.getAllAsync<{ id: string }>(
+          "SELECT id FROM filter_rules WHERE tenant_id = ?",
+          [profileId],
+        );
+        const liveRuleIds = new Set(liveRuleRows.map((row) => row.id));
+        const liveDecisions = filterByLiveRules(resolved.decisions, liveRuleIds);
+        const liveNotSure = filterByLiveRules(resolved.notSure, liveRuleIds);
+        if (liveDecisions.size > 0 || liveNotSure.size > 0) {
+          const converted = answersFromResolution({
+            decisions: liveDecisions,
+            notSure: liveNotSure,
           });
-        } catch {
-          // Already logged. The answers still apply to this pass; the next pass will ask again
-          // only if this write failed, because the capture is not marked unless its pass settled.
-        }
-        semanticDecisions = mergeDecisions(semanticDecisions, converted.answers);
-        for (const [sourceItemId, byRule] of converted.answers) {
-          for (const filterRuleId of byRule.keys()) {
-            semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
+          try {
+            await recordSemanticDecisionAnswers(database, profileId, liveDecisions, {
+              model: config.model,
+              notSure: liveNotSure,
+            });
+          } catch {
+            // Already logged. The answers still apply to this pass; the next pass will ask again
+            // only if this write failed, because the capture is not marked unless its pass settled.
           }
+          semanticDecisions = mergeDecisions(semanticDecisions, converted.answers);
+          for (const [sourceItemId, byRule] of converted.answers) {
+            for (const filterRuleId of byRule.keys()) {
+              semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
+            }
+          }
+          for (const [key, confidence] of converted.confidences) {
+            notSureConfidence.set(key, confidence);
+          }
+          const full = classificationPass(profile.captures, rules, semanticDecisions);
+          writes = full.writes;
+          withdrawals = full.withdrawals;
+          pending = full.pending;
+          filed = full.filed;
+          notSureEntries = full.notSure;
         }
-        for (const [key, confidence] of converted.confidences) {
-          notSureConfidence.set(key, confidence);
-        }
-        const full = classificationPass(profile.captures, rules, semanticDecisions);
-        writes = full.writes;
-        withdrawals = full.withdrawals;
-        pending = full.pending;
-        filed = full.filed;
-        notSureEntries = full.notSure;
       }
     } catch (error: unknown) {
       logMobileError("background.local_filing_semantic_failed", error, {
@@ -684,6 +715,7 @@ async function fileProfile(
       [...localWrites, ...notSureWrites],
       withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
       now,
+      { requireLiveRules: true },
     );
   }
 

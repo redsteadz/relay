@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 9;
+export const LOCAL_STORE_SCHEMA_VERSION = 10;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -520,6 +520,23 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
     `ALTER TABLE semantic_decisions ADD COLUMN not_sure INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE semantic_decisions ADD COLUMN confidence REAL`,
   ],
+  [
+    /*
+     * A deleted rule stays deleted.
+     *
+     * Removing a rule from the phone deletes its local revisions, while the hosted copy a signed-in
+     * account holds is only ever read. The series id is recorded here so the one-time account import
+     * does not put a rule the person deleted back on their phone. Cleared only with the rest of the
+     * profile on Delete all data.
+     */
+    `CREATE TABLE deleted_filter_series (
+      tenant_id TEXT NOT NULL,
+      series_id TEXT NOT NULL,
+      deleted_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, series_id)
+    )`,
+  ],
 ];
 
 /**
@@ -550,4 +567,5 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "filing_marks",
   "filing_pending",
   "filing_waiting",
+  "deleted_filter_series",
 ];

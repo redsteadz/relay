@@ -77,6 +77,7 @@ export async function recordLocalClassifications(
   writes: readonly LocalClassificationWrite[],
   withdrawals: readonly LocalClassificationWithdrawal[] = [],
   now: () => string = () => new Date().toISOString(),
+  options: { requireLiveRules?: boolean } = {},
 ): Promise<{ changed: number; failed: number }> {
   let changed = 0;
   let failed = 0;
@@ -91,35 +92,60 @@ export async function recordLocalClassifications(
 
       const createdAt = now();
       const method = write.method ?? "deterministic";
+      const requireLiveRules = options.requireLiveRules === true;
       await withExclusiveTransaction(database, async (transaction) => {
         if (current !== null) {
           await transaction.runAsync(
-            `UPDATE classifications
-                SET superseded_at = ?
-              WHERE tenant_id = ? AND id = ?`,
-            [createdAt, tenantId, current.id],
+            requireLiveRules
+              ? `UPDATE classifications
+                    SET superseded_at = ?
+                  WHERE tenant_id = ? AND id = ?
+                    AND EXISTS (
+                      SELECT 1 FROM filter_rules WHERE tenant_id = ? AND id = ?
+                    )`
+              : `UPDATE classifications
+                    SET superseded_at = ?
+                  WHERE tenant_id = ? AND id = ?`,
+            requireLiveRules
+              ? [createdAt, tenantId, current.id, tenantId, write.filterRuleId]
+              : [createdAt, tenantId, current.id],
           );
         }
-        await transaction.runAsync(
-          `INSERT INTO classifications (
-             tenant_id, id, source_item_id, category_id, method, confidence, rationale, model,
-             origin, filter_rule_id, superseded_at, created_at, profile_id, archive_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'device', ?, NULL, ?, ?, ?)`,
-          [
-            tenantId,
-            randomUUID(),
-            write.sourceItemId,
-            write.categoryId ?? null,
-            method,
-            method === "semantic" ? (write.confidence ?? null) : 1,
-            write.rationale ?? null,
-            write.model ?? null,
-            write.filterRuleId,
-            createdAt,
-            tenantId,
-            write.sourceItemId,
-          ],
-        );
+        const insertValues = [
+          tenantId,
+          randomUUID(),
+          write.sourceItemId,
+          write.categoryId ?? null,
+          method,
+          method === "semantic" ? (write.confidence ?? null) : 1,
+          write.rationale ?? null,
+          write.model ?? null,
+          write.filterRuleId,
+          createdAt,
+          tenantId,
+          write.sourceItemId,
+        ];
+        if (requireLiveRules) {
+          await transaction.runAsync(
+            `INSERT INTO classifications (
+               tenant_id, id, source_item_id, category_id, method, confidence, rationale, model,
+               origin, filter_rule_id, superseded_at, created_at, profile_id, archive_id
+             )
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'device', ?, NULL, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM filter_rules WHERE tenant_id = ? AND id = ?
+              )`,
+            [...insertValues, tenantId, write.filterRuleId],
+          );
+        } else {
+          await transaction.runAsync(
+            `INSERT INTO classifications (
+               tenant_id, id, source_item_id, category_id, method, confidence, rationale, model,
+               origin, filter_rule_id, superseded_at, created_at, profile_id, archive_id
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'device', ?, NULL, ?, ?, ?)`,
+            insertValues,
+          );
+        }
       });
       changed += 1;
     } catch (error: unknown) {

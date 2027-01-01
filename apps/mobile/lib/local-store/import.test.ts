@@ -14,7 +14,8 @@ vi.mock("expo-crypto", () => {
 });
 
 const { createLocalCategory, listLocalCategories } = await import("./categories");
-const { listLocalFilterRevisions } = await import("./filterRules");
+const { deleteLocalFilterRule, listLocalFilterRevisions, saveLocalFilterRule } =
+  await import("./filterRules");
 const {
   ACCOUNT_IMPORT_KIND,
   completeLocalImport,
@@ -225,6 +226,61 @@ describe.skipIf(sqlite === undefined)("local account import", () => {
       const again = await importLocalFilterRules(store, TENANT, rules, categoryMap);
       expect(again).toEqual(ruleMap);
       expect(await listLocalFilterRevisions(store, TENANT)).toHaveLength(2);
+    } finally {
+      close();
+    }
+  });
+
+  it("does not import a rule series that was deleted on the phone", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const deletedLocal = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Deleted locally", intent: "sender contains deleted" },
+        () => CREATED_AT,
+      );
+      await deleteLocalFilterRule(store, TENANT, deletedLocal.rule.seriesId, () => CREATED_AT);
+      const categoryMap = new Map<string, string>();
+
+      const rules = [
+        {
+          categoryId: null,
+          compilerVersion: 1,
+          createdAt: CREATED_AT,
+          creationKey: "40000000-0000-4000-8000-000000000011",
+          enabled: true,
+          id: SERVER_RULE_TRANSACTION,
+          intent: "sender contains deleted",
+          name: "Deleted locally",
+          plan: plan("sender contains deleted"),
+          seriesId: deletedLocal.rule.seriesId,
+          supportedPredicates: [{ field: "sender", operators: ["contains"] }],
+          unsupportedClauses: [],
+          version: 1,
+        },
+        {
+          categoryId: null,
+          compilerVersion: 1,
+          createdAt: CREATED_AT,
+          creationKey: "40000000-0000-4000-8000-000000000012",
+          enabled: true,
+          id: SERVER_RULE_WORK,
+          intent: "sender contains work",
+          name: "Kept on another phone",
+          plan: plan("sender contains work"),
+          seriesId: SERVER_SERIES_2,
+          supportedPredicates: [{ field: "sender", operators: ["contains"] }],
+          unsupportedClauses: [],
+          version: 1,
+        },
+      ];
+
+      const ruleMap = await importLocalFilterRules(store, TENANT, rules, categoryMap);
+      expect(ruleMap.has(SERVER_RULE_TRANSACTION)).toBe(false);
+      expect(ruleMap.get(SERVER_RULE_WORK)).toBe(SERVER_RULE_WORK);
+      const revisions = await listLocalFilterRevisions(store, TENANT);
+      expect(revisions.map((revision) => revision.id)).toEqual([SERVER_RULE_WORK]);
     } finally {
       close();
     }

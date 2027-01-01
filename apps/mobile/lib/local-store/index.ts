@@ -41,7 +41,11 @@ export {
   type LocalStoreTransaction,
   type SqlParameter,
 } from "./database";
-export { listLocalFilterRevisions, saveLocalFilterRule } from "./filterRules";
+export {
+  deleteLocalFilterRule,
+  listLocalFilterRevisions,
+  saveLocalFilterRule,
+} from "./filterRules";
 export { setLocalHidden } from "./hidden";
 export {
   ACCOUNT_IMPORT_KIND,

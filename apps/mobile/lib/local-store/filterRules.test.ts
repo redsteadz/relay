@@ -14,7 +14,8 @@ vi.mock("expo-crypto", () => {
 });
 
 const { createLocalCategory, updateLocalCategory } = await import("./categories");
-const { listLocalFilterRevisions, saveLocalFilterRule } = await import("./filterRules");
+const { deleteLocalFilterRule, listLocalFilterRevisions, saveLocalFilterRule } =
+  await import("./filterRules");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("./node-sqlite");
 
 const sqlite = await loadNodeSqlite();
@@ -483,6 +484,127 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
           () => NOW,
         ),
       ).rejects.toMatchObject({ reason: "unavailable" });
+    } finally {
+      close();
+    }
+  });
+
+  it("deletes every revision with its answers and waiting rows, keeping filed messages and disclosures", async () => {
+    const { close, store } = localStoreDouble();
+    try {
+      const bills = await createLocalCategory(store, TENANT, { slug: "bills", name: "Bills" });
+      const kept = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Kept", intent: "sender contains work" },
+        () => NOW,
+      );
+      const first = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Bills", intent: "sender contains bills", categoryId: bills.id },
+        () => NOW,
+      );
+      const second = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Bills renamed",
+          intent: "sender contains bills",
+          categoryId: bills.id,
+          expectedVersion: 1,
+          seriesId: first.rule.seriesId,
+        },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      await store.runAsync(
+        `INSERT INTO semantic_decisions
+           (tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id)
+         VALUES (?, 'capture-1', ?, 'match', 'model', ?, ?),
+                (?, 'capture-1', ?, 'no-match', 'model', ?, ?),
+                (?, 'capture-2', ?, 'no-match', 'model', ?, ?)`,
+        [
+          TENANT,
+          first.rule.id,
+          NOW,
+          TENANT,
+          TENANT,
+          second.rule.id,
+          NOW,
+          TENANT,
+          TENANT,
+          kept.rule.id,
+          NOW,
+          TENANT,
+        ],
+      );
+      await store.runAsync(
+        `INSERT INTO filing_waiting
+           (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+         VALUES (?, 'capture-1', ?, 'rules-key', ?, ?),
+                (?, 'capture-3', ?, 'rules-key', ?, ?)`,
+        [TENANT, first.rule.id, NOW, TENANT, TENANT, kept.rule.id, NOW, TENANT],
+      );
+      await store.runAsync(
+        `INSERT INTO filing_pending
+           (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+         VALUES (?, 'capture-4', ?, 'rules-key', ?, ?)`,
+        [TENANT, second.rule.id, NOW, TENANT],
+      );
+      await store.runAsync(
+        `INSERT INTO classifications
+           (tenant_id, id, source_item_id, category_id, method, confidence, rationale, model,
+            origin, filter_rule_id, superseded_at, created_at, profile_id, archive_id)
+         VALUES (?, 'classification-1', 'capture-1', ?, 'semantic', 0.9, 'Matched', 'model',
+                 'device', ?, NULL, ?, ?, 'capture-1')`,
+        [TENANT, bills.id, first.rule.id, NOW, TENANT],
+      );
+      await store.runAsync(
+        `INSERT INTO ai_disclosures
+           (tenant_id, id, source_item_id, filter_rule_id, model, disclosed_fields, purpose,
+            created_at, profile_id)
+         VALUES (?, 'disclosure-1', 'capture-1', ?, 'model', '[]', 'filing', ?, ?)`,
+        [TENANT, first.rule.id, NOW, TENANT],
+      );
+
+      await deleteLocalFilterRule(store, TENANT, first.rule.seriesId, () => NOW);
+
+      const remainingRules = await listLocalFilterRevisions(store, TENANT);
+      expect(remainingRules.map((rule) => rule.id)).toEqual([kept.rule.id]);
+      const answers = await store.getAllAsync<{ filter_rule_id: string }>(
+        "SELECT filter_rule_id FROM semantic_decisions WHERE tenant_id = ? ORDER BY filter_rule_id",
+        [TENANT],
+      );
+      expect(answers).toEqual([{ filter_rule_id: kept.rule.id }]);
+      const waiting = await store.getAllAsync<{ filter_rule_id: string }>(
+        "SELECT filter_rule_id FROM filing_waiting WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(waiting).toEqual([{ filter_rule_id: kept.rule.id }]);
+      const legacyPending = await store.getAllAsync<{ filter_rule_id: string }>(
+        "SELECT filter_rule_id FROM filing_pending WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(legacyPending).toEqual([]);
+      const classifications = await store.getAllAsync<{ filter_rule_id: string }>(
+        "SELECT filter_rule_id FROM classifications WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(classifications).toEqual([{ filter_rule_id: first.rule.id }]);
+      const disclosures = await store.getAllAsync<{ filter_rule_id: string }>(
+        "SELECT filter_rule_id FROM ai_disclosures WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(disclosures).toEqual([{ filter_rule_id: first.rule.id }]);
+      const tombstone = await store.getFirstAsync<{ series_id: string }>(
+        "SELECT series_id FROM deleted_filter_series WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(tombstone).toEqual({ series_id: first.rule.seriesId });
+
+      // Repeating the delete is safe and keeps the tombstone.
+      await deleteLocalFilterRule(store, TENANT, first.rule.seriesId, () => NOW);
+      expect(await listLocalFilterRevisions(store, TENANT)).toHaveLength(1);
     } finally {
       close();
     }

@@ -55,7 +55,8 @@ vi.mock("../modules/relay-device-ingress", () => ({
   default: { getArchiveEnvelopes: shared.getArchiveEnvelopes },
 }));
 
-const { saveLocalFilterRule } = await import("./local-store/filterRules");
+const { deleteLocalFilterRule, listLocalFilterRevisions, saveLocalFilterRule } =
+  await import("./local-store/filterRules");
 const { createLocalCategory, updateLocalCategory } = await import("./local-store/categories");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("./local-store/node-sqlite");
 const { runLocalFilingPass } = await import("./local-filing");
@@ -1241,6 +1242,111 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         origin: "device",
         superseded_at: null,
       });
+    } finally {
+      close();
+    }
+  });
+
+  it("does not restore a deleted rule's answers, waiting rows or filing from a model call already running", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Receipts",
+          intent: 'app in com.example.syntheticbank and "Does this message contain a receipt?"',
+          categoryId: work.id,
+        },
+        () => NOW,
+      );
+      expect(saved.rule.plan.semantic).toBeDefined();
+      await store.runAsync(
+        `INSERT INTO ai_disclosures
+           (tenant_id, id, source_item_id, filter_rule_id, model, disclosed_fields, purpose,
+            created_at, profile_id)
+         VALUES (?, 'disclosure-running', ?, ?, 'synthetic-model', '[]', 'filing', ?, ?)`,
+        [TENANT, CAPTURE, saved.rule.id, NOW, TENANT],
+      );
+      shared.getArchiveEnvelopes.mockResolvedValue([
+        {
+          capturedAt: Date.parse(NOW),
+          envelopeJson: JSON.stringify({
+            attributes: {},
+            body: "Your receipt for 14.20 USD is attached",
+            capturedAt: NOW,
+            id: CAPTURE,
+            occurredAt: NOW,
+            sender: "Example Bank",
+            source: {
+              applicationId: "com.example.syntheticbank",
+              externalId: "synthetic-1",
+              kind: "notification",
+            },
+            subject: "Synthetic purchase",
+            schemaVersion: 1,
+          }),
+          id: CAPTURE,
+          profileId: TENANT,
+          sourceKind: "notification",
+          status: "complete",
+        },
+      ]);
+      shared.readConfig.mockResolvedValue({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      let release!: (value: {
+        decisions: Map<string, Map<string, "match" | "no-match" | "undecided">>;
+        evaluated: number;
+      }) => void;
+      shared.resolveAwaitingModel.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+
+      const pass = runLocalFilingPass();
+      await vi.waitFor(() => expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(1));
+      await deleteLocalFilterRule(store, TENANT, saved.rule.seriesId, () => NOW);
+      release({
+        decisions: new Map([[CAPTURE, new Map([[saved.rule.id, "match"]])]]),
+        evaluated: 1,
+      });
+      await pass;
+
+      expect(await listLocalFilterRevisions(store, TENANT)).toEqual([]);
+      expect(
+        await store.getAllAsync(
+          "SELECT filter_rule_id FROM semantic_decisions WHERE tenant_id = ?",
+          [TENANT],
+        ),
+      ).toEqual([]);
+      expect(
+        await store.getAllAsync("SELECT filter_rule_id FROM filing_waiting WHERE tenant_id = ?", [
+          TENANT,
+        ]),
+      ).toEqual([]);
+      expect(
+        await store.getAllAsync("SELECT filter_rule_id FROM filing_pending WHERE tenant_id = ?", [
+          TENANT,
+        ]),
+      ).toEqual([]);
+      expect(await allClassificationRowsFor(store, CAPTURE)).toEqual([]);
+      expect(
+        await store.getAllAsync(
+          "SELECT id, filter_rule_id FROM ai_disclosures WHERE tenant_id = ?",
+          [TENANT],
+        ),
+      ).toEqual([{ id: "disclosure-running", filter_rule_id: saved.rule.id }]);
+
+      await runLocalFilingPass();
+      expect(await allClassificationRowsFor(store, CAPTURE)).toEqual([]);
     } finally {
       close();
     }

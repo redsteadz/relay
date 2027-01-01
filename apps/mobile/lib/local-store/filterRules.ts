@@ -53,12 +53,15 @@ function storeFailure(
   operation: string,
   options: { apiCode?: string; cause?: unknown } = {},
 ): FilterRuleStoreError {
+  const code =
+    operation === "listLocalFilterRevisions"
+      ? "FILTER_RULE_QUERY_FAILED"
+      : operation === "deleteLocalFilterRule"
+        ? "FILTER_RULE_DELETE_FAILED"
+        : "FILTER_RULE_SAVE_FAILED";
   const normalized = new FilterRuleStoreError(reason, options.apiCode, {
     ...(options.cause === undefined ? {} : { cause: options.cause }),
-    code:
-      operation === "listLocalFilterRevisions"
-        ? "FILTER_RULE_QUERY_FAILED"
-        : "FILTER_RULE_SAVE_FAILED",
+    code,
     integration: "expo-sqlite",
     operation,
   });
@@ -388,6 +391,56 @@ export async function saveLocalFilterRule(
         cause: error,
       });
     }
+    throw storeFailure("unavailable", operation, { cause: error });
+  }
+}
+
+/**
+ * Deletes every revision of one rule series, its saved model answers and its waiting rows in one
+ * transaction.
+ *
+ * Classifications already made stay where they are: a message already filed keeps its category.
+ * Disclosures stay too, because they record what actually left the phone. The series id is kept as
+ * a tombstone so the one-time account import cannot restore the hosted copy of a deleted rule.
+ * Since the rule is gone from the active list, filing and quieting stop for it as they do when it
+ * is paused.
+ */
+export async function deleteLocalFilterRule(
+  database: LocalStore,
+  tenantId: string,
+  seriesId: string,
+  now: () => string = () => new Date().toISOString(),
+): Promise<void> {
+  const operation = "deleteLocalFilterRule";
+  if (seriesId.trim().length === 0) {
+    throw storeFailure("invalid", operation, { apiCode: "invalid_filter_intent" });
+  }
+  try {
+    await withExclusiveTransaction(database, async (transaction) => {
+      const seriesRuleIds = "SELECT id FROM filter_rules WHERE tenant_id = ? AND series_id = ?";
+      for (const table of ["semantic_decisions", "filing_waiting", "filing_pending"]) {
+        await transaction.runAsync(
+          `DELETE FROM ${table}
+            WHERE tenant_id = ?
+              AND filter_rule_id IN (${seriesRuleIds})`,
+          [tenantId, tenantId, seriesId],
+        );
+      }
+      await transaction.runAsync("DELETE FROM filter_rules WHERE tenant_id = ? AND series_id = ?", [
+        tenantId,
+        seriesId,
+      ]);
+      await transaction.runAsync(
+        `INSERT INTO deleted_filter_series (tenant_id, series_id, deleted_at, profile_id)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (tenant_id, series_id) DO UPDATE SET
+           deleted_at = excluded.deleted_at,
+           profile_id = excluded.profile_id`,
+        [tenantId, seriesId, now(), tenantId],
+      );
+    });
+  } catch (error: unknown) {
+    if (error instanceof FilterRuleStoreError) throw error;
     throw storeFailure("unavailable", operation, { cause: error });
   }
 }

@@ -30,6 +30,7 @@ vi.mock("./archive-change-signal", () => ({
 }));
 
 const { importAccountToLocalIfNeeded } = await import("./account-import");
+const { deleteLocalFilterRule } = await import("./local-store/filterRules");
 const { isLocalImportComplete, ACCOUNT_IMPORT_KIND } = await import("./local-store/import");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("./local-store/node-sqlite");
 
@@ -196,6 +197,32 @@ describe.skipIf(sqlite === undefined)("account import", () => {
       await importAccountToLocalIfNeeded(client, TENANT);
       expect(calls).toHaveLength(0);
       expect(shared.notifications).not.toHaveBeenCalled();
+    } finally {
+      close();
+    }
+  });
+
+  it("does not restore a rule deleted locally when the account import runs again", async () => {
+    if (sqlite === undefined) return;
+    const { close, store } = nodeSqliteLocalStore(sqlite);
+    shared.store = store;
+    try {
+      const firstCalls: { table: string; from: number; to: number }[] = [];
+      await importAccountToLocalIfNeeded(fakeClient(serverRows(), firstCalls), TENANT);
+      await deleteLocalFilterRule(store, TENANT, SERVER_SERIES);
+      // Simulate a later import pass on this profile (the marker is what normally prevents it).
+      await store.runAsync("DELETE FROM local_imports WHERE tenant_id = ? AND kind = ?", [
+        TENANT,
+        ACCOUNT_IMPORT_KIND,
+      ]);
+
+      await importAccountToLocalIfNeeded(fakeClient(serverRows(), []), TENANT);
+
+      const rules = await store.getAllAsync<{ id: string }>(
+        "SELECT id FROM filter_rules WHERE tenant_id = ?",
+        [TENANT],
+      );
+      expect(rules).toEqual([]);
     } finally {
       close();
     }

@@ -142,7 +142,10 @@ export async function recordSemanticDecisionAnswers(
           `INSERT INTO semantic_decisions
              (tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id,
               not_sure, confidence)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM filter_rules WHERE tenant_id = ? AND id = ?
+            )
            ON CONFLICT (tenant_id, source_item_id, filter_rule_id) DO UPDATE SET
              decision = CASE
                WHEN semantic_decisions.decision IN ('match', 'no-match')
@@ -173,6 +176,8 @@ export async function recordSemanticDecisionAnswers(
             tenantId,
             entry.notSure ? 1 : 0,
             entry.confidence,
+            tenantId,
+            entry.filterRuleId,
           ],
         );
       }

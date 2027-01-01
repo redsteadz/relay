@@ -187,12 +187,24 @@ export async function recordFilingProgress(
           await transaction.runAsync(
             `INSERT INTO filing_waiting
                (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
-             VALUES (?, ?, ?, ?, ?, ?)
+             SELECT ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM filter_rules WHERE tenant_id = ? AND id = ?
+              )
              ON CONFLICT (tenant_id, source_item_id, filter_rule_id) DO UPDATE SET
                rules_key = excluded.rules_key,
                pending_at = excluded.pending_at,
                profile_id = excluded.profile_id`,
-            [tenantId, entry.sourceItemId, entry.filterRuleId, rulesKey, recordedAt, tenantId],
+            [
+              tenantId,
+              entry.sourceItemId,
+              entry.filterRuleId,
+              rulesKey,
+              recordedAt,
+              tenantId,
+              tenantId,
+              entry.filterRuleId,
+            ],
           );
         }
       }

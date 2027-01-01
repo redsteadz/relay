@@ -169,6 +169,14 @@ export async function importLocalFilterRules(
     "SELECT id, series_id, version, creation_key FROM filter_rules WHERE tenant_id = ?",
     [tenantId],
   );
+  const deleted = new Set(
+    (
+      await database.getAllAsync<{ series_id: string }>(
+        "SELECT series_id FROM deleted_filter_series WHERE tenant_id = ?",
+        [tenantId],
+      )
+    ).map((row) => row.series_id),
+  );
   const byId = new Set(existing.map((row) => row.id));
   const byRevision = new Map(
     existing.map((row) => [`${row.series_id}\u0000${String(row.version)}`, row.id]),
@@ -182,6 +190,7 @@ export async function importLocalFilterRules(
   );
 
   for (const rule of rules) {
+    if (deleted.has(rule.seriesId)) continue;
     const revisionKey = `${rule.seriesId}\u0000${String(rule.version)}`;
     const matched =
       (byId.has(rule.id) ? rule.id : undefined) ??
