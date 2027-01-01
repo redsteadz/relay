@@ -23,7 +23,11 @@ Groups:
                   removes every version, saved answer and waiting entry while filed messages and
                   disclosure records stay and no further model calls are made for the rule
   keyboard-check  new Lagoon screens: with the Android keyboard open, the rule editor Save bar
-                  and the model sheet Connect button must both stay above the keyboard
+                  and the model sheet Connect button must both stay above the keyboard, and the
+                  focused text field must stay visible above it
+  android-fixes   Android checks for the fixed screens: Save while the rename field is focused and
+                  open keeps the new name, replacing the API key keeps the model and older-messages
+                  setting, and a Try request shows up in Activity
 
 Synthetic only: message text and fake keys are made up. The real key never appears in a log line,
 screenshot or UI tree because no snapshot is taken while it is typed or before the dialog closes.
@@ -52,10 +56,10 @@ PACKAGE = inbox_check.PACKAGE
 TENANT = inbox_check.TENANT
 local_pkt = inbox_check.local_pkt
 
-ALPHA_RULE = "A travel refund message"
-BETA_RULE = "A message about a parcel delivery"
-ALPHA_INTENT = "a travel refund message"
-BETA_INTENT = "a message about a parcel delivery"
+ALPHA_RULE = "A message about a travel refund"
+BETA_RULE = "A parcel delivery message"
+ALPHA_INTENT = "a message about a travel refund"
+BETA_INTENT = "a parcel delivery message"
 FIXTURE_APP_LABEL = "Relay Notification Fixture"
 OLD_MESSAGE = "Can you pick up the parcel today? It is urgent."
 SECOND_MESSAGE = "Second parcel notice is urgent."
@@ -1676,51 +1680,69 @@ class ModelRunner(InboxRunner):
         return self.keyboard_shown() is show
 
     def keyboard_top(self, xml: str) -> tuple[int | None, str]:
-        """Return the top y of the on-screen keyboard, or None with a diagnostic."""
+        """Return the top y of the visible IME from WindowManager insets, or None with a reason."""
         candidates: list[int] = []
-        for node in self.nodes(xml):
-            pkg = node.attrib.get("package", "")
-            if pkg and pkg != PACKAGE and ("inputmethod" in pkg.lower() or "keyboard" in pkg.lower()):
-                _, y1, _, y2 = self.bounds(node)
-                if y2 - y1 > 120:
-                    candidates.append(y1)
+        out = self.adb_quiet("shell", "dumpsys window 2>/dev/null", timeout=25)
+        for line in out.splitlines():
+            if "type=ime" not in line or "visible=true" not in line:
+                continue
+            match = re.search(r"frame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", line)
+            if match is None:
+                continue
+            x1, y1, x2, y2 = (int(part) for part in match.groups())
+            if x2 - x1 > 300 and y2 - y1 > 120 and y1 > 0:
+                candidates.append(y1)
         if candidates:
-            return min(candidates), "ui-tree"
-        for command in ("dumpsys window windows", "dumpsys window"):
-            out = self.adb_quiet("shell", command + " 2>/dev/null", timeout=20)
-            blocks = re.split(r"(?=Window #\d+ Window\{)", out)
-            for block in blocks:
-                head = block.split("\n", 1)[0]
-                if "InputMethod" not in head and "ty=INPUT_METHOD" not in block:
-                    continue
-                frames: list[tuple[int, int, int, int]] = []
-                for match in re.finditer(
-                    r"mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", block
-                ):
-                    frames.append(tuple(int(part) for part in match.groups()))  # type: ignore[arg-type]
-                for match in re.finditer(
-                    r"mBounds=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)", block
-                ):
-                    frames.append(tuple(int(part) for part in match.groups()))  # type: ignore[arg-type]
-                for x1, y1, x2, y2 in frames:
-                    if x2 - x1 > 300 and y2 - y1 > 120 and y2 > 1800:
-                        candidates.append(y1)
-            if candidates:
-                return min(candidates), command
-        return None, "not found in ui tree or dumpsys window"
+            return min(candidates), "dumpsys window InsetsSource type=ime"
+        return None, "no visible type=ime InsetsSource in dumpsys window"
 
-    def check_keyboard_overlap(self, target_desc: str, name: str) -> None:
+    def focused_field_node(self, xml: str):
+        for node in self.nodes(xml):
+            if node.attrib.get("focused") == "true":
+                return node
+        return None
+
+    def check_keyboard_overlap(
+        self, target_desc: str, name: str, field_desc: str | None = None
+    ) -> None:
         self.require(self.wait_keyboard(True), f"{name} keyboard shown", "soft keyboard opened for the focused field")
         time.sleep(0.8)
-        xml = self.dump_xml()
+        top: int | None = None
+        source = ""
+        xml = ""
+        for _ in range(10):
+            xml = self.dump_xml()
+            top, source = self.keyboard_top(xml)
+            if top is not None:
+                break
+            time.sleep(0.4)
         target = self.find_node(xml, desc=target_desc)
         if target is None:
             target = self.find_node(xml, text=target_desc)
         self.require(target is not None, f"{name} target visible", f"{target_desc} button is in the UI tree")
-        _, y1, _, y2 = self.bounds(target)  # type: ignore[arg-type]
-        top, source = self.keyboard_top(xml)
+        _, _, _, y2 = self.bounds(target)  # type: ignore[misc]
+        focus = self.focused_field_node(xml)
         self.snapshot(f"keyboard-{name}")
-        self.require(top is not None, f"{name} keyboard geometry", f"could not find keyboard top: {source}")
+        present = top is not None
+        self.check(present, f"{name} keyboard geometry", f"keyboard top from {source}: {top}")
+        if not present:
+            return
+        if focus is None:
+            self.check(False, f"{name} focused field present", "no node is focused in the UI tree")
+        else:
+            actual = focus.attrib.get("content-desc", "") or focus.attrib.get("text", "")
+            if field_desc is not None:
+                self.check(
+                    actual == field_desc,
+                    f"{name} focused field is {field_desc}",
+                    f"focused node label is {actual!r}",
+                )
+            _, f1, _, f2 = self.bounds(focus)  # type: ignore[misc]
+            self.check(
+                f2 <= top,  # type: ignore[operator]
+                f"{name} focused field above keyboard",
+                f"focused {actual!r} bounds=[{f1},{f2}] keyboard top={top} (from {source})",
+            )
         self.check(
             y2 <= top,  # type: ignore[operator]
             f"{name} not covered by keyboard",
@@ -1752,7 +1774,7 @@ class ModelRunner(InboxRunner):
         if not self.tap_desc("What should match"):
             raise CheckFailure("sentence field not found for keyboard check")
         self.shell("input text " + "call%sme%sback")
-        self.check_keyboard_overlap("Save", "rule-save")
+        self.check_keyboard_overlap("Save", "rule-save", field_desc="What should match")
         self.dismiss_keyboard()
         # Discard the draft so we can leave the editor.
         if not self.tap_desc("Go back"):
@@ -1778,10 +1800,327 @@ class ModelRunner(InboxRunner):
         form = self.sheet_open_other_form(panel)
         self.require("Connect" in form, "Connect button on model form", "model form has Connect")
         self.type_field("API key", "synthetic-key", 2, clear=False)
-        self.check_keyboard_overlap("Connect", "model-connect")
+        self.check_keyboard_overlap("Connect", "model-connect", field_desc="API key")
         self.dismiss_keyboard()
         self.close_model_panel()
         self.pass_check("keyboard checks complete", "Save and Connect both stay above the keyboard")
+
+    def open_saved_rule_editor(self, name: str) -> str:
+        rules_xml = self.wait_until(
+            lambda x: x if name in x and "New rule" in x and "Rules" in x else None,
+            12,
+            overlay=False,
+        )
+        if rules_xml is None:
+            self.open_rules_new()
+            rules_xml = self.wait_until(
+                lambda x: x if name in x and "New rule" in x and "Rules" in x else None,
+                12,
+                overlay=False,
+            )
+        if rules_xml is None:
+            self.snapshot("saved-rule-row-miss", include_full_logcat=True)
+            raise CheckFailure(f"saved rule {name!r} not shown on Rules list")
+        if not self.tap_desc_prefix(name, rules_xml) and not self.tap_regex([re.escape(name)], rules_xml):
+            self.snapshot("saved-rule-open-miss", include_full_logcat=True)
+            raise CheckFailure(f"could not open saved rule {name!r} from Rules list")
+        edit = self.wait_until(
+            lambda x: x if "What should match" in x and "Rule menu" in x else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            self.snapshot("saved-rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("saved rule editor did not open")
+        return edit
+
+    def group_android_fixes(self) -> None:
+        self.current_group = "android-fixes"
+        self.log("=== group android-fixes ===")
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 2, 15, 0))
+        self.wake_screen()
+        self.clear_logs()
+        original_key = "fake-jev-key"
+        new_key = "fake-jev-key-2"
+        self.set_control(mode="match", expect_key=original_key)
+        self.launch_to_inbox(fresh=True)
+
+        panel = self.open_model_panel()
+        if self.model_ui != "new":
+            self.snapshot("android-fixes-old-model-ui", include_full_logcat=True)
+            raise CheckFailure("new Lagoon model sheet is required for the Android checks")
+        self.sheet_open_other_form(panel)
+        self.sheet_fill_other(
+            base_url="http://127.0.0.1:18080/v1", model="jev-latest", key=original_key
+        )
+        connected = self.sheet_press_connect(timeout=20)
+        self.require("Remove model" in connected, "fake model connected", "connected model sheet is open")
+        if not self.tap_desc("Check older messages", connected):
+            raise CheckFailure("Check older messages switch not found on connected sheet")
+        time.sleep(1.2)
+        state = self.sheet_switch_state("Check older messages")
+        self.require(
+            state == "true",
+            "older messages enabled before key replace",
+            f"Check older messages switch is {state!r}",
+        )
+
+        # Replace the API key row; the new key is tested and the model/settings stay as they were.
+        _, api_key_row = self.scroll_detail_to(desc="API key: Replace", max_swipes=4)
+        if api_key_row is None:
+            self.snapshot("replace-key-row-miss", include_full_logcat=True)
+            raise CheckFailure("API key row not found on connected sheet")
+        self.tap_node(api_key_row)
+        key_view = self.wait_until(
+            lambda x: x if "Save key" in x and "API key" in x else None, 10, overlay=False
+        )
+        if key_view is None:
+            self.snapshot("replace-key-view-miss", include_full_logcat=True)
+            raise CheckFailure("API key entry view did not open")
+        self.set_control(mode="match", expect_key=new_key)
+        self.type_field("API key", new_key, 0, clear=True)
+        self.dismiss_keyboard()
+        before_replace = len(self.log_entries())
+        if not self.tap_label("Save key"):
+            self.snapshot("replace-key-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save key button not found")
+        replaced = self.wait_until(
+            lambda x: x if "Connected" in x and "Remove model" in x and "Save key" not in x else None,
+            20,
+            overlay=False,
+        )
+        if replaced is None:
+            self.snapshot("replace-key-stuck", include_full_logcat=True)
+            raise CheckFailure("model sheet did not return to Connected after key replacement")
+        entries = self.wait_request_count(before_replace + 1, timeout=15)
+        self.check(
+            len(entries) >= before_replace + 1,
+            "replacing a key tests the new key",
+            f"fake endpoint saw {len(entries) - before_replace} new request(s)",
+        )
+        latest = entries[-1] if entries else {}
+        self.check(
+            latest.get("key_matches") is True,
+            "replacing a key sends the new key",
+            f"latest request key_matches={latest.get('key_matches')!r}",
+        )
+        self.check(
+            "Model: jev-latest" in replaced,
+            "replacing a key keeps the model",
+            "connected sheet still shows Model: jev-latest",
+        )
+        kept_state = self.sheet_switch_state("Check older messages", replaced)
+        self.check(
+            kept_state == "true",
+            "replacing a key keeps older-messages setting",
+            f"Check older messages switch is {kept_state!r}",
+        )
+        self.snapshot("replace-key-kept-settings")
+        self.close_model_panel()
+
+        # A paused rule is saved, then renamed with the name field open and Save tapped directly.
+        sentence = ALPHA_INTENT
+        self.create_rule_from_builder(FIXTURE_APP_LABEL, sentence, "Deliveries", label="android")
+        rule_name = self.rule_builder_rule["name"]
+        edit = self.open_saved_rule_editor(rule_name)
+        if not self.tap_desc("Pause rule", edit):
+            self.snapshot("android-pause-miss", include_full_logcat=True)
+            raise CheckFailure("Pause rule switch not found")
+        time.sleep(0.5)
+        edit = self.dump_xml()
+        if not self.tap_desc("Rename rule", edit):
+            self.snapshot("android-rename-miss", include_full_logcat=True)
+            raise CheckFailure("Rename rule button not found")
+        if self.wait_until(
+            lambda x: x if self.find_node(x, desc="Rule name") is not None else None,
+            8,
+            overlay=False,
+        ) is None:
+            self.snapshot("android-rename-input-miss", include_full_logcat=True)
+            raise CheckFailure("Rule name field did not open")
+        new_name = "Refund request rule"
+        self.type_field("Rule name", new_name, 0, clear=True)
+        time.sleep(0.4)
+        open_xml = self.dump_xml()
+        focus = self.focused_field_node(open_xml)
+        focus_label = focus.attrib.get("content-desc", "") if focus is not None else ""
+        self.require(
+            self.wait_keyboard(True, timeout=4),
+            "rename keyboard open at Save",
+            "soft keyboard is shown while the name field is focused",
+        )
+        self.require(
+            focus_label == "Rule name",
+            "name field still focused at Save",
+            f"focused field is {focus_label!r}",
+        )
+        save_node = self.find_node(open_xml, desc="Save")
+        if save_node is None:
+            save_node = self.find_node(open_xml, text="Save")
+        if save_node is None:
+            self.snapshot("android-rename-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save button not found while renaming")
+        self.snapshot("rename-keyboard-open")
+        self.tap_node(save_node)
+        saved = self.wait_until(
+            lambda x: x
+            if "What should match" not in x
+            and "Rules" in x
+            and "New rule" in x
+            and new_name in x
+            else None,
+            20,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("android-rename-saved-miss", include_full_logcat=True)
+            raise CheckFailure("Rules list did not show the renamed rule after Save with keyboard open")
+        stored = self.db(
+            "SELECT name || '~' || enabled FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND series_id = '{self.rule_builder_rule['series']}' "
+            "ORDER BY version DESC, rowid DESC LIMIT 1;"
+        )
+        stored_parts = (stored + "~~").split("~")
+        self.check(
+            stored_parts[0] == new_name,
+            "Save with name field open keeps new name",
+            f"saved name: {stored_parts[0]!r}",
+        )
+        self.check(
+            stored_parts[1] == "0",
+            "paused state kept with rename",
+            f"saved enabled: {stored_parts[1]!r}",
+        )
+        self.snapshot("rename-saved")
+        rule_name = new_name
+        current_rule_id = self.db(
+            "SELECT id FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND series_id = '{self.rule_builder_rule['series']}' "
+            "ORDER BY version DESC, rowid DESC LIMIT 1;"
+        )
+
+        # Paused rule: a new message is captured without any model call, then Try records one.
+        self.set_control(mode="match", expect_key=new_key)
+        self.set_clock(local_pkt(2027, 1, 2, 15, 5))
+        message_archive = self.post_and_record(
+            4101, "Refund request", "Can I get a refund for this order?", sender="Shop"
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline and not self.source_id(message_archive):
+            time.sleep(0.8)
+        self.require(bool(self.source_id(message_archive)), "paused-rule message captured", "new message is in source_items")
+        before_try_requests = len(self.log_entries())
+        time.sleep(2.5)
+        self.check(
+            len(self.log_entries()) == before_try_requests,
+            "paused rule does not call the model for a new message",
+            f"fake endpoint requests before={before_try_requests} after={len(self.log_entries())}",
+        )
+        before_try_disclosures = self.db(
+            f"SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = '{TENANT}';"
+        )
+        self.require(
+            before_try_disclosures == "0",
+            "no disclosures before Try",
+            f"ai_disclosures rows before Try: {before_try_disclosures}",
+        )
+
+        edit = self.open_saved_rule_editor(rule_name)
+
+        def try_button(candidate: str):
+            node = self.find_node(candidate, desc="Try")
+            if node is None and "Recent messages" in candidate:
+                node = self.find_node(candidate, text="Try")
+            if node is not None and node.attrib.get("enabled", "true") != "false":
+                return node
+            return None
+
+        try_node = self.wait_until(
+            lambda x: x if try_button(x) is not None else None, 15, overlay=False
+        )
+        if try_node is None:
+            self.snapshot("try-button-miss", include_full_logcat=True)
+            raise CheckFailure("Try button did not become enabled on the saved rule")
+        node = try_button(try_node)
+        bounds = self.bounds(node) if node is not None else None
+        if bounds is not None and bounds[3] > 2250:
+            for _ in range(4):
+                self.shell("input swipe 540 1900 540 800 300")
+                time.sleep(0.5)
+                try_node = self.dump_xml()
+                node = try_button(try_node)
+                bounds = self.bounds(node) if node is not None else None
+                if bounds is not None and bounds[1] >= 0 and bounds[3] <= 2250:
+                    break
+        if node is None:
+            self.snapshot("try-button-miss", include_full_logcat=True)
+            raise CheckFailure("Try button disappeared before tapping")
+        before_try_count = len(self.log_entries())
+        self.tap_node(node)
+        entries = self.wait_request_count(before_try_count + 1, timeout=30)
+        self.check(
+            len(entries) >= before_try_count + 1,
+            "Try sends a model request",
+            f"fake endpoint saw {len(entries) - before_try_count} new request(s)",
+        )
+        done = self.wait_until(
+            lambda x: x if ("Try again" in x or "No matches" in x) and "Checking" not in x else None,
+            20,
+            overlay=False,
+        )
+        if done is None:
+            self.snapshot("try-result-miss", include_full_logcat=True)
+            raise CheckFailure("Try did not finish on the rule screen")
+        self.snapshot("try-result")
+        disclosure_rows = self.db(
+            "SELECT COALESCE(filter_rule_id, '') || '~' || source_item_id || '~' || purpose || '~' || decision "
+            f"FROM ai_disclosures WHERE tenant_id = '{TENANT}' ORDER BY created_at DESC, rowid DESC;"
+        )
+        rows = [line.split("~") for line in disclosure_rows.splitlines() if line.strip()]
+        self.check(
+            len(rows) == 1
+            and rows[0][0] == current_rule_id
+            and rows[0][1] == message_archive
+            and rows[0][2] == "filter-semantic-clause",
+            "Try writes a disclosure for the rule and message",
+            f"rows: {rows}",
+        )
+        self.check(
+            bool(rows) and rows[0][3] == "match",
+            "Try disclosure records the decision",
+            f"decision: {rows[0][3] if rows else 'missing'!r}",
+        )
+
+        # Leave the editor; Try is not a draft change.
+        if not self.tap_desc("Go back"):
+            self.shell("input keyevent 4")
+        self.wait_until(
+            lambda x: x if "What should match" not in x and "New rule" in x and "Rules" in x else None,
+            12,
+            overlay=False,
+        )
+        self.open_activity()
+        collected = ""
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            collected = self.collect_activity(max_swipes=8)
+            if f"{rule_name} · model call" in collected and "Matched" in collected:
+                break
+            time.sleep(0.8)
+        self.check(
+            f"{rule_name} · model call" in collected,
+            "Try shows in Activity",
+            f"Activity timeline contains {rule_name!r} model call",
+        )
+        self.check(
+            "Matched" in collected,
+            "Try result shows in Activity",
+            "Activity shows the Try result tag",
+        )
+        self.snapshot("try-in-activity")
+        self.back_from_activity()
+        self.pass_check("Android checks complete", "rename, key replace and Try Activity checks finished")
 
     def open_rules_new(self) -> str:
         if not self.tap_tab("Rules"):
@@ -2328,6 +2667,7 @@ class ModelRunner(InboxRunner):
 
     def run_groups(self, groups: list[str]) -> int:
         mapping = {
+            "android-fixes": self.group_android_fixes,
             "keyboard-check": self.group_keyboard_check,
             "model-fake": self.group_model_fake,
             "model-real": self.group_model_real,
