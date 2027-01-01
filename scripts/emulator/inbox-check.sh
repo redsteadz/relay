@@ -19,7 +19,7 @@ Usage: scripts/emulator/inbox-check.sh --apk PATH [options]
   --apk PATH        Development Relay APK built from the checkout Metro serves, or a bundled APK
   --out DIR         Evidence directory (default: $RELAY_EMULATOR_RUNS_DIR/<timestamp>-inbox)
   --groups LIST     Comma-separated groups: titles,longtext,repeats,mixedtags,midnight,page,unknown,
-                    message-screen
+                    message-screen,settings-dark,delete-all
   --bundled         APK has its JS bundled and is not debuggable; skip Metro and launch directly
   --stop            Stop the emulator and Metro when finished
   -h, --help

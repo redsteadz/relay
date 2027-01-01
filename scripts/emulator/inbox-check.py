@@ -31,6 +31,38 @@ TENANT = os.environ.get(
 METRO_PORT = os.environ.get("RELAY_METRO_PORT", "8088")
 FIXTURE_LABEL = "Relay Notification Fixture"
 KARACHI = timezone(timedelta(hours=5))
+SECOND_PROFILE = "relay-synthetic-second-profile"
+SECOND_PROFILE_ARCHIVE_ID = "orion-second-profile-archive"
+DARK_BENTO = {
+    "canvas": "#05131C",
+    "surface": "#0C222E",
+    "surfaceSoft": "#163543",
+    "ink": "#F0FBF9",
+    "muted": "#A9C9D1",
+    "blue": "#8FD8FF",
+    "blueInk": "#042033",
+}
+OLD_DARK_BENTO = ("#10333B", "#18444D", "#245A64", "#C2E4E2")
+LIGHT_BENTO_CANVAS = "#ECF9F4"
+NATIVE_CAPTURE_TABLES = (
+    "capture_archive",
+    "capture_queue",
+    "capture_content",
+    "silence_outcome",
+    "silence_outcome_history",
+)
+LOCAL_STORE_TABLES = (
+    "source_facts",
+    "relay_events",
+    "classifications",
+    "source_items",
+    "categories",
+    "filter_rules",
+    "hidden_inbox_events",
+    "hidden_archive_items",
+    "archive_placeholder_sync",
+    "ai_disclosures",
+)
 
 
 def local_pkt(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
@@ -136,6 +168,82 @@ class InboxRunner:
             )
         return result.stdout.replace("\r", "")
 
+    def write_app_sql(self, db_path: str, sql: str) -> None:
+        """Apply synthetic seeding SQL to an app database while the app is stopped.
+
+        Release-style local-only builds are not debuggable, so the live database is never opened by
+        root sqlite3. Copy the database and its sidecars to scratch, modify the copy, take a clean
+        backup and move that back with the app's original owner, mode and SELinux label.
+        """
+        absolute = db_path if db_path.startswith("/") else f"/data/data/{PACKAGE}/{db_path}"
+        meta = self.shell(f"stat -c '%u %g %a %C' '{absolute}'").strip().split()
+        if len(meta) < 4:
+            raise CheckFailure(f"could not stat {absolute}: {meta}")
+        uid, gid, mode = meta[0], meta[1], meta[2]
+        context = " ".join(meta[3:])
+        scratch = "/data/local/tmp/orion-db-write"
+        setup = (
+            f"rm -rf {scratch} && mkdir -p {scratch} && cp '{absolute}' {scratch}/db"
+            + "".join(
+                f" && if [ -f '{absolute}{suffix}' ]; then cp '{absolute}{suffix}' '{scratch}/db{suffix}'; fi"
+                for suffix in ("-wal", "-shm", "-journal")
+            )
+        )
+        script = sql.rstrip() + (
+            f"\nPRAGMA wal_checkpoint(TRUNCATE);\n.backup '{scratch}/db.clean'\n"
+        )
+        result = subprocess.run(
+            ["adb", "-s", SERIAL, "shell", f"{setup} && sqlite3 {scratch}/db"],
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            self.adb_quiet("shell", f"rm -rf {scratch}")
+            raise CheckFailure(
+                f"sqlite3 seed {db_path} failed: {result.stderr.strip() or result.stdout.strip()}"
+            )
+        keep_context = (
+            f"chcon '{context}' '{absolute}' 2>/dev/null || restorecon '{absolute}'"
+            if context and "?" not in context and "not found" not in context
+            else f"restorecon '{absolute}'"
+        )
+        restore = (
+            f"rm -f '{absolute}-wal' '{absolute}-shm' '{absolute}-journal' "
+            f"&& cp '{scratch}/db.clean' '{absolute}' "
+            f"&& chown {uid}:{gid} '{absolute}' && chmod {mode} '{absolute}' "
+            f"&& ( {keep_context} ) && rm -rf {scratch}"
+        )
+        restored = subprocess.run(
+            ["adb", "-s", SERIAL, "shell", restore],
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        if restored.returncode != 0:
+            raise CheckFailure(f"could not restore {db_path}: {restored.stderr.strip()}")
+        cleaned = self.adb_quiet("shell", f"ls -laZ '{absolute}' 2>&1").strip()
+        if cleaned.startswith("-") and "root" in cleaned.split()[2]:
+            raise CheckFailure(f"{db_path} is still root-owned: {cleaned}")
+
+    def table_counts(self, db_path: str, tables: tuple[str, ...]) -> dict[str, int]:
+        selects = " UNION ALL ".join(
+            f"SELECT '{table}', COUNT(*) FROM {table}" for table in tables
+        )
+        counts: dict[str, int] = {}
+        for line in self.app_sql(db_path, selects + ";\n").splitlines():
+            parts = line.split("|")
+            if len(parts) == 2 and parts[0] in tables:
+                counts[parts[0]] = int(parts[1])
+        return counts
+
+    def sanitized_prefs(self) -> str:
+        return self.adb_quiet(
+            "shell",
+            f"cat /data/data/{PACKAGE}/shared_prefs/relay-notification-capture.xml 2>&1",
+        ).strip()
+
     def device(self, *args: str, timeout: int = 90) -> str:
         result = subprocess.run(
             ["bash", str(self.device_sh), *args],
@@ -229,6 +337,113 @@ class InboxRunner:
             except Exception:
                 pass
         return directory
+
+    @staticmethod
+    def _rgb(color: str) -> tuple[int, int, int]:
+        return (int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16))
+
+    def screenshot_counts(
+        self, name: str, *, box: tuple[int, int, int, int] | None = None
+    ) -> tuple[dict[tuple[int, int, int], int], tuple[int, int]]:
+        path = self.out / "evidence" / self.current_group / "screenshots" / f"{name}.png"
+        try:
+            from PIL import Image
+        except ImportError as error:  # pragma: no cover - Pillow is in the QA environment
+            raise CheckFailure("Pillow is required for screenshot colour checks") from error
+        image = Image.open(path).convert("RGB")
+        if box is not None:
+            image = image.crop(box)
+        counts: dict[tuple[int, int, int], int] = {}
+        for count, color in image.getcolors(maxcolors=image.width * image.height) or []:
+            counts[color] = count
+        return counts, image.size
+
+    def color_pixels(
+        self,
+        counts: dict[tuple[int, int, int], int],
+        color: str,
+    ) -> int:
+        return counts.get(self._rgb(color), 0)
+
+    def dark_palette_checks(
+        self, name: str, prefix: str, *, tab_bar: bool = False, accent: bool = True
+    ) -> None:
+        counts, (width, height) = self.screenshot_counts(name)
+        canvas = self.color_pixels(counts, DARK_BENTO["canvas"])
+        surface = self.color_pixels(counts, DARK_BENTO["surface"])
+        ink = self.color_pixels(counts, DARK_BENTO["ink"])
+        muted = self.color_pixels(counts, DARK_BENTO["muted"])
+        blue = self.color_pixels(counts, DARK_BENTO["blue"])
+        old = sum(self.color_pixels(counts, color) for color in OLD_DARK_BENTO)
+        self.require(
+            canvas > 50000,
+            f"dark {prefix} canvas",
+            f"{name}: {canvas}px of {DARK_BENTO['canvas']} canvas",
+        )
+        self.require(
+            surface > 5000,
+            f"dark {prefix} cards",
+            f"{name}: {surface}px of {DARK_BENTO['surface']} card surface",
+        )
+        self.require(
+            ink > 100 and muted > 100,
+            f"dark {prefix} text",
+            f"{name}: ink {ink}px, muted {muted}px",
+        )
+        if accent:
+            self.require(
+                blue > 50,
+                f"dark {prefix} accent",
+                f"{name}: {blue}px of {DARK_BENTO['blue']} accent",
+            )
+        self.require(
+            old == 0,
+            f"dark {prefix} old palette gone",
+            f"{name}: none of the old dark palette values remain ({old}px)",
+        )
+        if tab_bar:
+            region = (0, height - 220, width, height)
+            bar_counts, _ = self.screenshot_counts(name, box=region)
+            bar_canvas = self.color_pixels(bar_counts, DARK_BENTO["canvas"])
+            bar_blue = self.color_pixels(bar_counts, DARK_BENTO["blue"])
+            bar_muted = self.color_pixels(bar_counts, DARK_BENTO["muted"])
+            bar_old = sum(self.color_pixels(bar_counts, color) for color in OLD_DARK_BENTO)
+            self.require(
+                bar_canvas > 40000,
+                f"dark {prefix} tab bar",
+                f"{name}: tab bar has {bar_canvas}px of {DARK_BENTO['canvas']}",
+            )
+            self.require(
+                bar_blue > 300,
+                f"dark {prefix} tab indicator",
+                f"{name}: selected tab pill has {bar_blue}px of {DARK_BENTO['blue']}",
+            )
+            self.require(
+                bar_muted > 100,
+                f"dark {prefix} tab labels",
+                f"{name}: inactive tab labels/icons have {bar_muted}px of {DARK_BENTO['muted']}",
+            )
+            self.require(
+                bar_old == 0,
+                f"dark {prefix} tab old palette gone",
+                f"{name}: no old dark palette pixels in the tab bar",
+            )
+
+    def light_palette_checks(self, name: str, prefix: str) -> None:
+        counts, _ = self.screenshot_counts(name)
+        canvas = self.color_pixels(counts, LIGHT_BENTO_CANVAS)
+        surface = self.color_pixels(counts, "#FFFFFF")
+        dark_canvas = self.color_pixels(counts, DARK_BENTO["canvas"])
+        self.require(
+            canvas > 50000 and surface > 5000,
+            f"light {prefix} palette",
+            f"{name}: light canvas {canvas}px, surface {surface}px",
+        )
+        self.require(
+            dark_canvas == 0,
+            f"light {prefix} no dark canvas",
+            f"{name}: no {DARK_BENTO['canvas']} pixels in light mode",
+        )
 
     def record_new_crashes(self, name: str, baseline: str) -> None:
         current = self.crash_buffer()
@@ -368,6 +583,12 @@ class InboxRunner:
         elif direction == "sheet_down":
             self.shell(f"input swipe 540 1250 540 1750 {duration}")
         time.sleep(0.7)
+
+    def dismiss_keyboard(self) -> None:
+        state = self.adb_quiet("shell", "dumpsys input_method 2>/dev/null | grep -m1 'mInputShown'")
+        if "mInputShown=true" in state:
+            self.shell("input keyevent 4")
+            time.sleep(0.6)
 
     def wait_until(self, predicate, timeout: float, interval: float = 0.7, overlay: bool = True):
         deadline = time.time() + timeout
@@ -1780,6 +2001,511 @@ class InboxRunner:
             self.snapshot(f"back-miss-{self.current_group}", include_full_logcat=True)
             raise CheckFailure("could not return to the inbox")
 
+    def open_settings(self) -> str:
+        if not self.tap_tab("Settings"):
+            raise CheckFailure("Settings tab not found")
+        xml = self.wait_until(
+            lambda candidate: candidate
+            if "Appearance" in candidate and "Model on this phone" in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot(f"settings-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("Settings screen did not open")
+        return xml
+
+    def wait_text_with_scroll(self, needle: str, timeout: float = 12) -> str:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            xml = self.dump_xml()
+            if needle in xml:
+                return xml
+            self.shell("input swipe 540 600 540 1700 300")
+            time.sleep(0.45)
+            xml = self.dump_xml()
+            if needle in xml:
+                return xml
+            self.shell("input swipe 540 1700 540 600 300")
+            time.sleep(0.45)
+        return self.dump_xml()
+
+    def seed_second_profile(self, captured_ms: int, captured_iso: str) -> None:
+        self.write_app_sql(
+            "databases/relay-capture.db",
+            f"""
+INSERT OR REPLACE INTO capture_archive
+  (tenant_id, envelope_id, source_kind, captured_at, byte_count, completeness,
+   group_key, group_summary, repeat_key)
+VALUES
+  ('{SECOND_PROFILE}', '{SECOND_PROFILE_ARCHIVE_ID}', 'notification', {captured_ms}, 0,
+   'derived-only', NULL, 0, NULL);
+""",
+        )
+        self.write_app_sql(
+            "files/SQLite/relay-local.db",
+            f"""
+INSERT OR REPLACE INTO source_items
+  (tenant_id, id, source, application_id, sender, subject, occurred_at, captured_at,
+   processed_at, raw_expires_at, attributes, content_fingerprint, created_at, profile_id,
+   archive_id)
+VALUES
+  ('{SECOND_PROFILE}', '{SECOND_PROFILE_ARCHIVE_ID}', 'notification', '{FIXTURE_PACKAGE}',
+   'Second Profile', 'Second profile saved message', '{captured_iso}', '{captured_iso}',
+   NULL, NULL, '{{}}', NULL, '{captured_iso}', '{SECOND_PROFILE}',
+   '{SECOND_PROFILE_ARCHIVE_ID}');
+""",
+        )
+
+    def group_settings_dark(self) -> None:
+        """Dark palette on Inbox, the message screen, Settings and the tab bar."""
+        self.shell("cmd uimode night yes")
+        time.sleep(0.8)
+        try:
+            self.start_group("settings-dark", local_pkt(2027, 1, 1, 9, 0))
+            body = "Dark theme message body for Inbox and Message."
+            self.post(
+                ident=1400,
+                conversation="Night Owl",
+                sender="Night Owl",
+                title="Dark check",
+                text=body,
+            )
+            self.relaunch_inbox()
+            inbox = self.wait_until(
+                lambda candidate: candidate if "Night Owl" in candidate and body in candidate else None,
+                12,
+                overlay=False,
+            )
+            self.require(inbox is not None, "dark inbox row", "Inbox shows the saved row in dark mode")
+            for tab in ("Today", "Inbox", "Rules", "Sources", "Settings"):
+                self.require(tab in inbox, f"dark tab label {tab}", f"tab bar shows {tab}")
+            self.snapshot("dark-inbox")
+            self.dark_palette_checks("dark-inbox", "inbox", tab_bar=True)
+
+            detail = self.open_message_detail(body)
+            self.require(
+                "Night Owl" in detail
+                and body in detail
+                and "Why Relay did this" in detail
+                and "Remove from inbox" in detail,
+                "dark message content",
+                "message screen shows heading, body, Why card and Remove in dark mode",
+            )
+            self.snapshot("dark-message")
+            self.dark_palette_checks("dark-message", "message", accent=False)
+            xml, remove_node = self.scroll_detail_to(label="Remove from inbox", max_swipes=30)
+            self.require(remove_node is not None, "dark message remove", "Remove from inbox visible in dark mode")
+            self.snapshot("dark-message-bottom")
+            self.dark_palette_checks("dark-message-bottom", "message bottom", accent=False)
+            self.back_to_inbox()
+
+            settings = self.open_settings()
+            self.require(
+                "Settings" in settings
+                and "Appearance" in settings
+                and "Model on this phone" in settings
+                and "Storage" in settings,
+                "dark settings content",
+                "Settings shows Appearance, Model on this phone and Storage & data",
+            )
+            for label in ("System theme", "Light theme", "Dark theme"):
+                self.require(
+                    f'content-desc="{label}"' in settings,
+                    f"dark settings option {label}",
+                    f"Appearance shows the {label} option",
+                )
+            self.require(
+                "Sign in" not in settings
+                and "Sign out" not in settings
+                and "Account" not in settings,
+                "dark settings no sign in",
+                "Settings asks for no sign-in in the local-only build",
+            )
+            self.snapshot("dark-settings-top")
+            self.dark_palette_checks("dark-settings-top", "settings", tab_bar=True)
+            xml, delete_node = self.scroll_detail_to(
+                label="Delete all data on this phone", max_swipes=15
+            )
+            self.require(
+                delete_node is not None,
+                "dark settings delete row",
+                "Settings shows Delete all data on this phone in dark mode",
+            )
+            self.snapshot("dark-settings-bottom")
+            self.dark_palette_checks("dark-settings-bottom", "settings bottom")
+        finally:
+            self.shell("cmd uimode night no")
+            time.sleep(0.6)
+
+    def group_delete_all(self) -> None:
+        """Delete all data clears every profile and keeps saving off until an app is chosen."""
+        self.shell("cmd uimode night no")
+        time.sleep(0.6)
+        self.start_group("delete-all", local_pkt(2027, 1, 1, 11, 0))
+        body_one = "Delete all test message from profile one."
+        self.post(
+            ident=1300,
+            conversation="Delete Tester",
+            sender="Delete Tester",
+            title="Before delete",
+            text=body_one,
+        )
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        time.sleep(0.5)
+        second_epoch = local_pkt(2027, 1, 1, 10, 59)
+        second_iso = datetime.fromtimestamp(second_epoch, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"
+        )
+        self.seed_second_profile(second_epoch * 1000, second_iso)
+        self.relaunch_inbox()
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "Delete Tester" in candidate and "Second Profile" in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if inbox is None:
+            self.snapshot("delete-two-profiles-miss", include_full_logcat=True)
+            raise CheckFailure("Inbox did not show both profile messages after seeding")
+        self.require(
+            body_one in inbox and "Second Profile" in inbox,
+            "delete two profiles visible",
+            "Inbox shows the captured message and the second profile's row before deleting",
+        )
+        native_groups = self.app_sql(
+            "databases/relay-capture.db",
+            "SELECT tenant_id || '=' || COUNT(*) FROM capture_archive GROUP BY tenant_id ORDER BY tenant_id;\n",
+        ).splitlines()
+        local_groups = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT tenant_id || '=' || COUNT(*) FROM source_items GROUP BY tenant_id ORDER BY tenant_id;\n",
+        ).splitlines()
+        self.require(
+            any(line.startswith(f"{TENANT}=") for line in native_groups)
+            and any(line.startswith(f"{SECOND_PROFILE}=") for line in native_groups)
+            and any(line.startswith(f"{SECOND_PROFILE}=") for line in local_groups),
+            "delete two profiles stored",
+            f"archive profiles {native_groups}; local store profiles {local_groups}",
+        )
+        self.snapshot("delete-settings-light-inbox")
+        self.light_palette_checks("delete-settings-light-inbox", "inbox")
+
+        # Let the launch-time derivation/refresh settle before switching tabs. Tab switches while
+        # that work is in flight hit an intermittent Fabric view-state crash
+        # (RetryableMountingLayerException: Unable to find viewState for tag 162), reported
+        # separately; waiting keeps this functional Delete all data check independent of it.
+        time.sleep(20)
+        settings = self.open_settings()
+        self.require(
+            "Sign in" not in settings and "Sign out" not in settings and "Account" not in settings,
+            "delete settings no sign in",
+            "Settings asks for no sign-in in the local-only build",
+        )
+        self.snapshot("delete-settings-top")
+        self.light_palette_checks("delete-settings-top", "settings")
+        xml, delete_node = self.scroll_detail_to(
+            label="Delete all data on this phone", max_swipes=15
+        )
+        self.require(
+            delete_node is not None,
+            "delete row visible",
+            "Settings shows Delete all data on this phone",
+        )
+        self.tap_node(delete_node)
+        dialog = self.wait_until(
+            lambda candidate: candidate
+            if "It cannot be undone" in candidate and "Delete everything" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("delete-dialog-miss", include_full_logcat=True)
+            raise CheckFailure("Delete all data dialog did not open")
+        for phrase, name in (
+            ("across every profile", "dialog names every profile"),
+            ("It also clears the apps you chose to save from, so Relay stops saving new messages.", "dialog warns chosen apps are cleared"),
+            ("It cannot be undone.", "dialog warns it cannot be undone"),
+            ("Type DELETE to confirm", "dialog asks to type DELETE"),
+            ("Cancel", "dialog has Cancel"),
+            ("Delete everything", "dialog has Delete everything"),
+        ):
+            self.require(phrase in dialog, f"delete {name}", phrase)
+        self.snapshot("delete-dialog")
+        edit = None
+        for node in self.nodes(dialog):
+            if node.attrib.get("class", "").endswith("EditText"):
+                edit = node
+                break
+        if edit is None:
+            edit = self.find_node(dialog, contains="Type DELETE to confirm")
+        self.require(edit is not None, "delete phrase input", "DELETE confirmation field is present")
+        if edit is not None:
+            self.tap_node(edit)
+            time.sleep(0.5)
+            self.shell("input text DELETE")
+            time.sleep(0.7)
+            self.dismiss_keyboard()
+            dialog = self.dump_xml()
+            if "Delete all data on this phone?" not in dialog:
+                self.snapshot("delete-dialog-closed-after-typing", include_full_logcat=True)
+                raise CheckFailure("Delete dialog closed while typing DELETE")
+            if not self.tap_text("Delete everything", dialog):
+                self.snapshot("delete-button-miss", include_full_logcat=True)
+                raise CheckFailure("Delete everything button not found after typing DELETE")
+        success = self.wait_text_with_scroll(
+            "Deleted everything Relay saved on this phone. Chosen apps were cleared, so Relay stopped saving.",
+            timeout=15,
+        )
+        self.require(
+            "Deleted everything Relay saved on this phone" in success
+            and "Chosen apps were cleared, so Relay stopped saving." in success,
+            "delete success copy",
+            "success message says everything was deleted, chosen apps cleared, Relay stopped saving",
+        )
+        self.snapshot("delete-success")
+        prefs = self.sanitized_prefs()
+        self.require(
+            "allowed_packages" not in prefs and FIXTURE_PACKAGE not in prefs,
+            "delete capture prefs cleared",
+            f"capture preferences after delete: {prefs[:200]!r}",
+        )
+        native_counts = self.table_counts("databases/relay-capture.db", NATIVE_CAPTURE_TABLES)
+        local_counts = self.table_counts("files/SQLite/relay-local.db", LOCAL_STORE_TABLES)
+        self.require(
+            all(count == 0 for count in native_counts.values())
+            and len(native_counts) == len(NATIVE_CAPTURE_TABLES),
+            "delete native tables empty",
+            f"native capture table rows after delete: {native_counts}",
+        )
+        self.require(
+            all(count == 0 for count in local_counts.values())
+            and len(local_counts) == len(LOCAL_STORE_TABLES),
+            "delete local tables empty",
+            f"local store table rows after delete: {local_counts}",
+        )
+        self.relaunch_inbox()
+        empty = self.wait_until(
+            lambda candidate: candidate if "No messages yet" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if empty is None:
+            self.snapshot("delete-after-relaunch-miss", include_full_logcat=True)
+            raise CheckFailure("Inbox did not show No messages yet after delete and relaunch")
+        self.require(
+            body_one not in empty
+            and "Delete Tester" not in empty
+            and "Second Profile" not in empty
+            and "Second profile saved message" not in empty,
+            "delete inbox empty after relaunch",
+            "no profile messages remain in the Inbox after relaunch",
+        )
+        self.snapshot("delete-after-relaunch")
+        before = {row["id"] for row in self.db_rows()}
+        after_body = "This message must not be saved while capture is off."
+        self.device("notify", "--id", "1310", "--title", "After delete", "--text", after_body)
+        time.sleep(5.0)
+        created = self.new_ids(before)
+        self.device("clear-notifications", timeout=30)
+        self.require(
+            len(created) == 0,
+            "delete saving stays off",
+            f"notification after delete created {len(created)} archive rows while capture stays off",
+        )
+        time.sleep(3)
+
+        if not self.tap_tab("Sources"):
+            raise CheckFailure("Sources tab not found")
+        sources = self.wait_until(
+            lambda candidate: candidate if "Android notifications" in candidate else None,
+            10,
+            overlay=False,
+        )
+        self.require(sources is not None, "delete sources screen", "Sources shows Android notifications")
+        source_row = None
+        for node in self.nodes(sources):
+            if node.attrib.get("content-desc", "").startswith("Android notifications."):
+                source_row = node
+                break
+        if source_row is None:
+            self.snapshot("delete-source-row-miss", include_full_logcat=True)
+            raise CheckFailure("Android notifications source row not found")
+        self.tap_node(source_row)
+        source = self.wait_until(
+            lambda candidate: candidate if "Manage apps" in candidate else None,
+            10,
+            overlay=False,
+        )
+        self.require(source is not None, "delete source config", "Android notifications screen opens")
+        if not self.tap_text("Manage apps", source):
+            self.snapshot("delete-manage-apps-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps button not found")
+        selector = self.wait_until(
+            lambda candidate: candidate if "Search apps" in candidate and "Save apps" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if selector is None:
+            self.snapshot("delete-selector-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps screen did not open")
+        self.require("0 SELECTED" in selector, "delete selector empty", "Manage apps starts with 0 selected after delete")
+        search_field = None
+        for node in self.nodes(selector):
+            if node.attrib.get("class", "").endswith("EditText"):
+                search_field = node
+                break
+        if search_field is None:
+            search_field = self.find_node(selector, desc="Search apps")
+        if search_field is None:
+            search_field = self.find_node(selector, contains="Search apps")
+        if search_field is None:
+            self.snapshot("delete-search-field-miss", include_full_logcat=True)
+            raise CheckFailure("Search apps field not found in Manage apps")
+        self.tap_node(search_field)
+        time.sleep(0.4)
+        self.shell("input text fixture")
+        time.sleep(1.2)
+        selector = self.dump_xml()
+        row = None
+        for node in self.nodes(selector):
+            desc = node.attrib.get("content-desc", "")
+            if FIXTURE_PACKAGE in desc or "Relay Notification Fixture" in desc:
+                row = node
+                if node.attrib.get("class", "").endswith("Button"):
+                    break
+        if row is None:
+            self.snapshot("delete-fixture-row-miss", include_full_logcat=True)
+            raise CheckFailure(f"fixture app row not found after search: {selector[:400]!r}")
+        self.tap_node(row)
+        time.sleep(0.8)
+        self.dismiss_keyboard()
+        selector = self.dump_xml()
+        if "Save apps" not in selector:
+            self.snapshot("delete-selector-after-select-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps screen closed while dismissing the keyboard")
+        if not self.tap_text("Save apps", selector):
+            self.snapshot("delete-save-apps-miss", include_full_logcat=True)
+            raise CheckFailure("Save apps button not found")
+        saved = self.wait_until(
+            lambda candidate: candidate
+            if "Android notifications" in candidate
+            and "Save apps" not in candidate
+            and "Search apps" not in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("delete-save-apps-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps did not return to Android notifications after saving")
+        time.sleep(1.0)
+        saved = self.dump_xml()
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs
+            and 'name="paused" value="true"' in prefs
+            and "1 app" in saved,
+            "delete rechoose app saved",
+            "chosen fixture app is stored; capture remains paused until the consent switch is turned on",
+        )
+        before_paused = {row["id"] for row in self.db_rows()}
+        paused_body = "Paused capture must not save after choosing an app."
+        self.device("notify", "--id", "1312", "--title", "Still paused", "--text", paused_body)
+        time.sleep(3.5)
+        paused_created = self.new_ids(before_paused)
+        self.device("clear-notifications", timeout=30)
+        self.require(
+            len(paused_created) == 0,
+            "delete still off while paused",
+            f"chosen app with capture paused created {len(paused_created)} archive rows",
+        )
+        switch = None
+        for node in self.nodes(saved):
+            label = node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+            if node.attrib.get("class", "").endswith("Switch") and "Paused" in label:
+                switch = node
+                break
+        self.require(switch is not None, "delete capture switch", "Paused capture switch is shown")
+        if switch is not None:
+            self.tap_node(switch)
+        consent = self.wait_until(
+            lambda candidate: candidate
+            if "Authorize Android notifications" in candidate and "Resume capture" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if consent is None:
+            self.snapshot("delete-consent-miss", include_full_logcat=True)
+            raise CheckFailure("capture resume consent dialog did not open")
+        consent_label = (
+            "I understand what Android notifications reads, uploads, retains, and excludes."
+        )
+        self.require(
+            consent_label in consent,
+            "delete consent copy",
+            "consent dialog names what Android notifications reads, uploads, retains and excludes",
+        )
+        checkbox = None
+        for node in self.nodes(consent):
+            desc = node.attrib.get("content-desc", "")
+            if "I understand what Android notifications" in desc:
+                checkbox = node
+                if node.attrib.get("class", "").endswith(("Button", "CheckBox")):
+                    break
+        if checkbox is None:
+            checkbox = self.find_node(consent, contains=consent_label)
+        self.require(checkbox is not None, "delete consent checkbox", "consent checkbox is shown")
+        if checkbox is not None:
+            self.tap_node(checkbox)
+        time.sleep(0.8)
+        resume_screen = self.dump_xml()
+        if not self.tap_text("Resume capture", resume_screen):
+            self.snapshot("delete-resume-button-miss", include_full_logcat=True)
+            raise CheckFailure("Resume capture button not found after checking consent")
+        resumed_screen = self.wait_text_with_scroll("Notification capture resumed.", timeout=12)
+        self.require(
+            "Notification capture resumed." in resumed_screen or 'content-desc="Status: Active"' in resumed_screen,
+            "delete capture resumed consent",
+            "confirming consent resumes notification capture",
+        )
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "delete capture prefs resumed",
+            "capture preferences show the fixture app and capture no longer paused",
+        )
+        self.relaunch_inbox()
+        after_choose_body = "Capture works again after choosing the fixture app."
+        self.post(
+            ident=1311,
+            conversation="After Choose",
+            sender="After Choose",
+            title="Capture works again",
+            text=after_choose_body,
+        )
+        self.relaunch_inbox()
+        resumed = self.wait_until(
+            lambda candidate: candidate if "After Choose" in candidate and after_choose_body in candidate else None,
+            12,
+            overlay=False,
+        )
+        self.require(
+            resumed is not None,
+            "delete capture resumed",
+            "after choosing an app and confirming consent, a new notification is saved and appears in the Inbox",
+        )
+        self.require(
+            body_one not in resumed and "Second Profile" not in resumed,
+            "delete old messages still gone",
+            "old messages from both profiles remain absent after capture resumes",
+        )
+        self.snapshot("delete-capture-resumed")
+
     def group_message_screen(self) -> None:
         """Message screen sweep in one fresh local-only session.
 
@@ -2166,6 +2892,8 @@ class InboxRunner:
             "mixedtags": self.group_mixed_tags,
             "unknown": self.group_unknown,
             "message-screen": self.group_message_screen,
+            "settings-dark": self.group_settings_dark,
+            "delete-all": self.group_delete_all,
         }
         for name in groups:
             self.run_group(name, mapping[name])

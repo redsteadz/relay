@@ -322,7 +322,7 @@ on the same day: `Linus` at 14:00 and `Grace Hopper` at 14:01, so Grace's copy i
 
 ## Running On The Emulator
 
-`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown,message-screen] [--bundled] [--out DIR] [--stop]`
+`scripts/emulator/inbox-check.sh --apk <development.apk> [--groups titles,longtext,repeats,mixedtags,midnight,page,unknown,message-screen,settings-dark,delete-all] [--bundled] [--out DIR] [--stop]`
 starts the emulator and Metro when needed (pass `--bundled` for a release-style APK with its JS
 bundled and no Metro or development-client URL), installs the APK and the notification fixture,
 clears Relay between groups, and drives `scripts/emulator/inbox-check.py` with the device clock and
@@ -357,6 +357,26 @@ the archive id, dark mode, and Open app hidden after the source app is uninstall
 actions are not reachable in the local-only APK because they need a signed-in Supabase session (the
 local-only build has no client or session); their rendering is covered by the JS tests and the web
 demo, not by this emulator run.
+
+The `settings-dark` group checks the darker Lagoon theme (`#05131C` canvas, `#0C222E` cards,
+`#163543` soft cards, `#F0FBF9` ink, `#A9C9D1` muted text, `#8FD8FF` accent) on Inbox, the message
+screen, Settings and the tab bar in system dark mode. It samples the screenshots for the expected
+pixels, checks none of the previous dark palette values remain, verifies all five tab labels, and
+confirms Settings shows Appearance (System, Light, Dark), Model on this phone and Storage & data
+with no sign-in or Account controls in the local-only build.
+
+The `delete-all` group seeds two profiles: a real captured notification under the synthetic local
+tenant, plus a second profile's derived-only archive row and local source row written directly to
+the app databases while the app is stopped (the local-only build has no second-profile UI). It
+confirms Inbox shows both profiles, Settings has no sign-in, and the Delete all data dialog names
+every profile and warns that chosen apps are cleared. After typing `DELETE` and confirming, it
+checks the success copy, cleared capture preferences, zero rows in every native capture table and
+local-store table, an empty Inbox after relaunch, and a new notification staying unsaved while no
+app is chosen. Choosing the fixture app again in Sources > Android notifications > Manage apps
+stores the allowlist but leaves capture paused until the Paused switch is turned on and the consent
+checkbox confirmed; a notification stays unsaved while paused, and capture saves and shows in the
+Inbox once consent is confirmed. Light Inbox and Settings screenshots are also checked against the
+unchanged light palette.
 
 Not exercised on the emulator by this script: custom date ranges (the UI exposes Today, This week
 and This month presets, so the midnight group checks Today), incomplete/too-large/derived-only rows
