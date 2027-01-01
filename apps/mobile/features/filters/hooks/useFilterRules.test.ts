@@ -9,6 +9,16 @@ vi.mock("react-native", () => ({
   AppState: { addEventListener: () => ({ remove: () => undefined }) },
   Platform: { OS: "android" },
 }));
+vi.mock("@/features/device-capture/hooks/useDeviceCaptureCapabilities", () => ({
+  useDeviceCaptureMode: () => ({ tenantId: undefined }),
+}));
+vi.mock("@/lib/local-store", () => ({
+  listLocalFilterRevisions: vi.fn(),
+  localStoreSupported: () => false,
+  openLocalStore: vi.fn(),
+  saveLocalFilterRule: vi.fn(),
+}));
+vi.mock("@/lib/local-filing", () => ({ runLocalFilingPass: vi.fn() }));
 
 const configureNotificationSilence = vi.hoisted(() =>
   vi.fn<(tenantId: string, snapshot: NotificationSilenceSnapshot) => Promise<void>>(() =>

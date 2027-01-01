@@ -41,7 +41,6 @@ export default function AutomationsScreen() {
   const filters = useFilterRules(client, session?.user.id, session?.access_token);
   const categories = useCategoryManagement(client, session?.user.id);
   const [disableTarget, setDisableTarget] = useState<FilterRuleVersion>();
-  const signedIn = session !== null;
 
   // Resolved once for the whole list rather than per row: a rule names a category by id, and a row
   // that cannot say where a capture lands has to say "file it", which is true but much less useful.
@@ -68,18 +67,13 @@ export default function AutomationsScreen() {
     }
   }
 
-  if (!signedIn) {
+  if (!filters.available) {
     return (
       <ReceiptScreen title="Rules">
-        <EditorialSurface icon="tune-variant" meta="Sign-in required" title="Rules">
+        <EditorialSurface icon="tune-variant" meta="Unavailable" title="Rules">
           <AppText tone="muted">
-            Rules are account-owned and versioned. Sign in to create and inspect them.
+            Rules are stored on this phone. This build cannot open its local rule store.
           </AppText>
-          <AppButton
-            label="Sign in to manage rules"
-            onPress={() => router.push({ params: { reason: "rules" }, pathname: "/sign-in" })}
-            tone="secondary"
-          />
         </EditorialSurface>
       </ReceiptScreen>
     );

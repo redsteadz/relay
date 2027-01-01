@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: qa
-last_verified: 2026-12-28
+last_verified: 2027-01-01
 ---
 
 # Testing The App
@@ -103,6 +103,38 @@ issue numbers to be attached.
      event, classification, category, rule and hidden row upgrades to the current schema with every
      row intact, a version 2 store gains archive/profile links, and a repeated migration changes
      nothing.
+   - `apps/mobile/lib/local-store/categories.test.ts`: a version 4 store upgrades to the current
+     schema keeping categories and classifications; built-ins seed per profile and return after rows
+     are cleared; built-ins are read-only; create, edit, reorder, archive and delete work with no
+     session; deleting a category in use moves its classifications to Unfiled and clears rule
+     targets in the same transaction; device semantic filing is accepted and manual device filing
+     refused.
+   - `apps/mobile/lib/local-store/seeding.test.ts`: launch seeds the built-ins for a fresh profile
+     and `clearLocalStoreForTenant` clears rules, classifications and import markers and seeds the
+     ten built-ins again.
+   - `apps/mobile/lib/local-store/clear-all.test.ts`: `clearAllLocalStore` clears every profile's
+     rows and puts the ten built-in categories back for each profile it cleared.
+   - `apps/mobile/lib/local-store/filterRules.test.ts`: local rule saves compile with
+     `@relay/domain` against local categories, append versions only on the expected version, honour
+     creation-key retries and conflicts, accept semantic rules, and refuse invalid or foreign
+     references.
+   - `apps/mobile/lib/local-store/classifications.test.ts`: device filings supersede the previous
+     current row, semantic filings keep their method and model without a fabricated confidence, and
+     server-authored classifications are never overwritten or withdrawn.
+   - `apps/mobile/lib/local-filing.test.ts`: a local rule files a capture and an unchanged pass
+     writes nothing; editing and disabling a rule re-files and withdraws; server rows stay; a body
+     rule reads the archived envelope, reads only new captures on later passes and reads the whole
+     archive once more when the rule changes; a semantic clause records method and model after the
+     phone's model answers; model no-matches are remembered per capture and rule revision so the
+     ninth capture is asked on the next pass, and failed requests move behind captures never asked
+     instead of blocking the queue; captures waiting on a model are not reopened when no endpoint is
+     configured and later model passes open only the captures they ask about; an unreadable envelope
+     leaves the capture unmarked until a later pass can read it.
+   - `apps/mobile/lib/local-store/import.test.ts` and `apps/mobile/lib/account-import.test.ts`: the
+     one-time signed-in copy keeps existing local categories and maps server ids by id, slug or
+     normalized name; rules and current classifications point at the mapped ids; retries are
+     idempotent; a completed profile makes no further reads; a failed page leaves the marker unset
+     for the next foreground.
    - `CaptureQueueUpgradeTest.kt`: a version 1 encrypted queue upgrades to version 5 with its queued
      row still decryptable and readable.
    - `CaptureArchiveMigrationTest.kt`: a version 4 store copies every queue, content and quiet row

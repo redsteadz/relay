@@ -17,6 +17,9 @@ import { Platform } from "react-native";
 
 import { logMobileError } from "../observability";
 
+import { demoModeEnabled } from "../demo/mode";
+
+import { ensureBuiltInCategories } from "./categories";
 import { LOCAL_STORE_DATABASE_NAME, LOCAL_STORE_MIGRATIONS, LOCAL_STORE_TABLES } from "./schema";
 import { openSqliteDatabase } from "./driver";
 import type { PruneBounds } from "./retention";
@@ -164,11 +167,24 @@ export async function clearLocalStoreTenant(database: LocalStore, tenantId: stri
   }
 }
 
-/** Opens the store if this platform has one and clears the tenant. Used only by explicit deletion. */
+/**
+ * Opens the store if this platform has one and clears the tenant. Used only by explicit deletion.
+ *
+ * The ten built-in categories are added again in the same action, so Delete all data leaves a
+ * usable phone rather than an empty category list until something happens to read categories.
+ * A failure to seed is already logged and does not undo the successful clear; the next category
+ * read or launch retries the seed.
+ */
 export async function clearLocalStoreForTenant(tenantId: string): Promise<void> {
   if (!localStoreSupported()) return;
   const database = await openLocalStore();
   await clearLocalStoreTenant(database, tenantId);
+  if (demoModeEnabled()) return;
+  try {
+    await ensureBuiltInCategories(database, tenantId);
+  } catch {
+    // ensureBuiltInCategories logs its own terminal failure.
+  }
 }
 
 /**
@@ -203,9 +219,26 @@ export async function clearAllLocalStoreTenants(database: LocalStore): Promise<s
   }
 }
 
-/** Opens the store and clears every profile. Returns [] on platforms without a local store. */
+/**
+ * Opens the store, clears every profile, and adds the built-in categories back for each profile it
+ * held. Returns [] on platforms without a local store.
+ *
+ * Delete all data leaves each profile usable with its ten built-ins, not an empty category list,
+ * and a failure to seed one profile does not undo the clear or stop the others. The seeding happens
+ * here rather than in `clearAllLocalStoreTenants`, whose callers (and durability tests) expect the
+ * table wipe itself to leave every table empty.
+ */
 export async function clearAllLocalStore(): Promise<string[]> {
   if (!localStoreSupported()) return [];
   const database = await openLocalStore();
-  return clearAllLocalStoreTenants(database);
+  const tenantIds = await clearAllLocalStoreTenants(database);
+  if (demoModeEnabled()) return tenantIds;
+  for (const tenantId of tenantIds) {
+    try {
+      await ensureBuiltInCategories(database, tenantId);
+    } catch {
+      // ensureBuiltInCategories logs its own terminal failure; the next launch or read retries.
+    }
+  }
+  return tenantIds;
 }

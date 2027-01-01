@@ -23,6 +23,7 @@ import { ActionRow, AppButton, FeedbackState, LoadingState } from "@/components/
 import { resolvePendingSilencesForTenant } from "@/features/silence/api/silenceResolution";
 import { publishSilenceOnForeground } from "@/features/silence/api/silenceSnapshot";
 import { SubscriptionProvider } from "@/features/subscription/context/subscription-context";
+import { importAccountToLocalIfNeeded } from "@/lib/account-import";
 import { notifyArchiveChanged } from "@/lib/archive-change-signal";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { restoreBackgroundSyncRegistration } from "@/lib/background-capture-sync";
@@ -36,6 +37,7 @@ import {
 } from "@/lib/development-access";
 import { syncDeviceCaptures, syncLocalDeviceCaptures } from "@/lib/device-capture-sync";
 import { deriveArchivedCaptures } from "@/lib/device-derivation";
+import { runLocalFilingPass } from "@/lib/local-filing";
 import { openLocalStoreForLaunch } from "@/lib/local-store";
 import { openStorageSettings } from "@/lib/storage-settings";
 import { OnboardingProvider, useOnboarding } from "@/lib/onboarding-context";
@@ -99,7 +101,7 @@ function AuthenticatedStack() {
       // Runs the local-store v3 migration once at launch, before the app shell appears, so derived
       // rows are linked to the archive even when no session is present. A failure is logged and the
       // app still opens because the permanent archive is in its own database.
-      await openLocalStoreForLaunch();
+      await openLocalStoreForLaunch(captureMode.tenantId);
       if (active) setPreparedStateKey(captureMode.stateKey);
     })().catch((error: unknown) => {
       logMobileError("background.capture_state_preparation_failed", error, {
@@ -229,10 +231,9 @@ function DeviceCaptureSync({ localCaptureTenantId }: { localCaptureTenantId: str
         // was stopped. The signed-in path below derives inside syncDeviceCaptures before uploading.
         const localMode = localCaptureTenantId !== undefined;
         runInBackground(
-          (localMode
-            ? syncLocalDeviceCaptures(localCaptureTenantId)
-            : deriveArchivedCaptures()
-          ).finally(() => notifyArchiveChanged("newer")),
+          (localMode ? syncLocalDeviceCaptures(localCaptureTenantId) : deriveArchivedCaptures())
+            .finally(() => runLocalFilingPass())
+            .finally(() => notifyArchiveChanged("newer")),
           localMode
             ? "background.local_device_capture_sync_failed"
             : "background.capture_derivation_failed",
@@ -251,7 +252,9 @@ function DeviceCaptureSync({ localCaptureTenantId }: { localCaptureTenantId: str
         return;
       }
       runInBackground(
-        syncDeviceCaptures(session).finally(() => notifyArchiveChanged("newer")),
+        syncDeviceCaptures(session)
+          .finally(() => runLocalFilingPass())
+          .finally(() => notifyArchiveChanged("newer")),
         "background.device_capture_sync_failed",
         {
           code: "DEVICE_CAPTURE_SYNC_FAILED",
@@ -259,6 +262,20 @@ function DeviceCaptureSync({ localCaptureTenantId }: { localCaptureTenantId: str
           operation: "syncDeviceCaptures",
         },
       );
+      // One-time copy of the signed-in account's categories, rules and current filing onto the
+      // phone. Runs alongside capture sync so an offline or slow account never delays opening the
+      // inbox; a failed attempt leaves no marker and retries on the next foreground.
+      if (client !== undefined && tenantId !== undefined) {
+        runInBackground(
+          importAccountToLocalIfNeeded(client, tenantId),
+          "sync.account_import_failed",
+          {
+            code: "ACCOUNT_IMPORT_FAILED",
+            integration: "supabase-postgrest",
+            operation: "importAccountToLocalIfNeeded",
+          },
+        );
+      }
       // Finishes the quiet decisions the notification listener could not make. The listener runs in
       // a system-bound process with no session and cannot reach a model, so a rule carrying a
       // semantic clause records a candidate and leaves the notification alone; this pass and the

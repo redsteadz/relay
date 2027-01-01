@@ -299,8 +299,16 @@ export type BentoAppIdentity = {
  * phone's SMS app icon. An app that cannot be named or has no icon keeps its first letter on a
  * coloured tile, and an unknown source says "Unknown app" rather than showing a package id.
  */
+export type ArchiveAppIdentityInput = {
+  sourceKind: string;
+  applicationId?: string | undefined;
+  appLabel: string;
+  sender?: string | undefined;
+  category: ArchiveInboxItem["category"];
+};
+
 export function archiveAppIdentity(
-  item: ArchiveInboxItem,
+  item: ArchiveAppIdentityInput,
   labels: ReadonlyMap<string, string>,
   smsPackage: string | undefined,
 ): BentoAppIdentity {

@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 4;
+export const LOCAL_STORE_SCHEMA_VERSION = 8;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -290,6 +290,202 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
     `CREATE INDEX source_items_archive ON source_items (archive_id)`,
     `CREATE INDEX source_items_id ON source_items (id)`,
   ],
+  [
+    /*
+     * Categories and filing move onto the phone.
+     *
+     * Classifications are rebuilt first because the old CHECK refused a device row with a semantic
+     * method. ADR-0019 lets the phone evaluate semantic clauses against the reader's own endpoint,
+     * so both deterministic and semantic device filings are valid now; manual filing is still not a
+     * device path. Rebuilding before the category triggers are created keeps the delete trigger's
+     * `classifications` reference pointing at the replacement table rather than the renamed v4 one.
+     *
+     * Categories gain the description and normalized name the screen and uniqueness rule need, and
+     * SQLite triggers carry the server's invariants: built-in categories are read-only, names and
+     * slugs are unique per profile, and deleting a custom category moves its classifications to
+     * Unfiled and clears the rule target in the same transaction instead of refusing the delete.
+     */
+    `ALTER TABLE classifications RENAME TO classifications_v4`,
+    `CREATE TABLE classifications (
+      tenant_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      category_id TEXT,
+      method TEXT NOT NULL CHECK (method IN ('deterministic', 'semantic', 'manual')),
+      confidence REAL,
+      rationale TEXT,
+      model TEXT,
+      origin TEXT NOT NULL CHECK (origin IN ('server', 'device')),
+      filter_rule_id TEXT,
+      superseded_at TEXT,
+      created_at TEXT NOT NULL,
+      profile_id TEXT,
+      archive_id TEXT,
+      PRIMARY KEY (tenant_id, id),
+      -- A phone with a reader-configured endpoint can file semantically (ADR-0019); it has no
+      -- manual filing path.
+      CHECK (origin <> 'device' OR method IN ('deterministic', 'semantic'))
+    )`,
+    `INSERT INTO classifications (
+       tenant_id, id, source_item_id, category_id, method, confidence, rationale, model, origin,
+       filter_rule_id, superseded_at, created_at, profile_id, archive_id
+     )
+     SELECT tenant_id, id, source_item_id, category_id, method, confidence, rationale, model, origin,
+            filter_rule_id, superseded_at, created_at, profile_id, archive_id
+       FROM classifications_v4`,
+    `DROP TABLE classifications_v4`,
+    `CREATE UNIQUE INDEX classifications_current_per_item ON classifications
+      (tenant_id, source_item_id) WHERE superseded_at IS NULL`,
+
+    `ALTER TABLE categories ADD COLUMN description TEXT`,
+    `ALTER TABLE categories ADD COLUMN normalized_name TEXT NOT NULL DEFAULT ''`,
+    `UPDATE categories SET sort_order = 0 WHERE sort_order IS NULL`,
+    `UPDATE categories SET normalized_name = lower(trim(name))`,
+    `CREATE UNIQUE INDEX categories_normalized_name ON categories (tenant_id, normalized_name)`,
+
+    `CREATE TRIGGER categories_guard_insert_validation
+     BEFORE INSERT ON categories
+     FOR EACH ROW
+     WHEN trim(NEW.name) = ''
+       OR length(NEW.name) > 60
+       OR NEW.normalized_name = ''
+       OR NEW.sort_order IS NULL
+       OR NEW.sort_order < 0
+       OR (NEW.description IS NOT NULL AND length(NEW.description) > 280)
+       OR (NEW.is_system = 1 AND NEW.archived_at IS NOT NULL)
+     BEGIN
+       SELECT RAISE(ABORT, 'invalid-category');
+     END`,
+
+    `CREATE TRIGGER categories_guard_system_update
+     BEFORE UPDATE ON categories
+     FOR EACH ROW
+     WHEN OLD.is_system = 1
+     BEGIN
+       SELECT RAISE(ABORT, 'protected-system-category');
+     END`,
+
+    `CREATE TRIGGER categories_guard_identity
+     BEFORE UPDATE ON categories
+     FOR EACH ROW
+     WHEN NEW.tenant_id <> OLD.tenant_id
+       OR NEW.id <> OLD.id
+       OR NEW.is_system <> OLD.is_system
+     BEGIN
+       SELECT RAISE(ABORT, 'protected-system-category');
+     END`,
+
+    `CREATE TRIGGER categories_guard_update_validation
+     BEFORE UPDATE ON categories
+     FOR EACH ROW
+     WHEN NEW.is_system = 0
+       AND (
+         trim(NEW.name) = ''
+         OR length(NEW.name) > 60
+         OR NEW.normalized_name = ''
+         OR NEW.sort_order IS NULL
+         OR NEW.sort_order < 0
+         OR (NEW.description IS NOT NULL AND length(NEW.description) > 280)
+       )
+     BEGIN
+       SELECT RAISE(ABORT, 'invalid-category');
+     END`,
+
+    `CREATE TRIGGER categories_unfile_on_delete
+     AFTER DELETE ON categories
+     FOR EACH ROW
+     BEGIN
+       UPDATE classifications
+          SET category_id = NULL
+        WHERE tenant_id = OLD.tenant_id AND category_id = OLD.id;
+       UPDATE filter_rules
+          SET category_id = NULL
+        WHERE tenant_id = OLD.tenant_id AND category_id = OLD.id;
+     END`,
+  ],
+  [
+    /*
+     * Rules and the one-time account import move onto the phone.
+     *
+     * `filter_rules` already mirrors the server table's identity and plan, but saving a rule locally
+     * also has to carry the compiler's disclosures and the caller's creation key: the disclosures
+     * are what the editor displays after saving, and the key is what makes a retried new rule return
+     * the first revision instead of appending a second series. Both default safely so revisions
+     * copied from older builds or inserted by tests stay valid.
+     *
+     * `local_imports` records which server-to-phone imports completed for a profile. It is cleared
+     * with everything else by Delete all data, so a later signed-in phone can import again.
+     */
+    `ALTER TABLE filter_rules ADD COLUMN supported_predicates TEXT NOT NULL DEFAULT '[]'`,
+    `ALTER TABLE filter_rules ADD COLUMN unsupported_clauses TEXT NOT NULL DEFAULT '[]'`,
+    `ALTER TABLE filter_rules ADD COLUMN creation_key TEXT`,
+    `CREATE UNIQUE INDEX filter_rules_creation_key ON filter_rules (tenant_id, creation_key)
+      WHERE creation_key IS NOT NULL`,
+    `CREATE TABLE local_imports (
+      tenant_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      completed_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, kind)
+    )`,
+  ],
+  [
+    /*
+     * Remembering what a filing pass already decided.
+     *
+     * `semantic_decisions` keeps each model answer for one capture and one rule revision, so a
+     * no-match is not sent to the model again on every pass and the queue advances past the first
+     * eight captures. `undecided` rows record failed attempts only: they never suppress a retry,
+     * they only move that capture behind ones that have never been asked.
+     *
+     * `filing_marks` records which rule set a capture was last fully evaluated against. A new
+     * capture has no mark and is evaluated once; when the rules change, the key changes and every
+     * capture is evaluated once against the new rules. Unchanged captures are skipped, so a body
+     * rule does not decrypt every archived envelope on every pass.
+     */
+    `CREATE TABLE semantic_decisions (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      filter_rule_id TEXT NOT NULL,
+      decision TEXT NOT NULL CHECK (decision IN ('match', 'no-match', 'undecided')),
+      model TEXT,
+      updated_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id, filter_rule_id)
+    )`,
+    `CREATE INDEX semantic_decisions_item
+      ON semantic_decisions (tenant_id, source_item_id)`,
+    `CREATE TABLE filing_marks (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      rules_key TEXT NOT NULL,
+      marked_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id)
+    )`,
+  ],
+  [
+    /*
+     * Captures waiting on a model.
+     *
+     * A capture blocked by a semantic clause is not settled, so it cannot carry a filing mark, but
+     * decrypting it again on every pass is wasted work when the model is absent or busy. This table
+     * records the capture and the rule it is waiting on for one rules fingerprint, so the pass
+     * selects only the handful of captures it will actually ask about and opens nothing at all when
+     * no model is configured. A rule change produces a new key and every capture is evaluated once
+     * against the new rules.
+     */
+    `CREATE TABLE filing_pending (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      filter_rule_id TEXT NOT NULL,
+      rules_key TEXT NOT NULL,
+      pending_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id)
+    )`,
+    `CREATE INDEX filing_pending_rules ON filing_pending (tenant_id, rules_key)`,
+  ],
 ];
 
 /**
@@ -315,4 +511,8 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "hidden_archive_items",
   "archive_placeholder_sync",
   "ai_disclosures",
+  "local_imports",
+  "semantic_decisions",
+  "filing_marks",
+  "filing_pending",
 ];

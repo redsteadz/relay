@@ -1,32 +1,62 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo } from "react";
 import type { Category, CategoryCreateRequest } from "@relay/contracts";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo } from "react";
 
+import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
+import { notifyArchiveChanged } from "@/lib/archive-change-signal";
 import { createCategory, deleteCategory, listCategories, updateCategory } from "@/lib/categories";
+import {
+  createLocalCategory,
+  deleteLocalCategory,
+  listLocalCategories,
+  localStoreSupported,
+  openLocalStore,
+  reorderLocalCategories,
+  updateLocalCategory,
+} from "@/lib/local-store";
 
 type CategoryAction = {
   categoryId?: string;
   run: () => Promise<void>;
 };
 
-function queryKey(userId: string | undefined) {
-  return ["categories", userId] as const;
+function queryKey(tenantId: string | undefined) {
+  return ["categories", tenantId] as const;
 }
 
 export function useCategoryManagement(
   client: SupabaseClient | undefined,
   userId: string | undefined,
 ) {
+  const mode = useDeviceCaptureMode();
+  const localTenantId =
+    client === undefined && userId === undefined && localStoreSupported()
+      ? mode.tenantId
+      : undefined;
+  const isLocal = localTenantId !== undefined;
+  const tenantKey = userId ?? localTenantId;
+  const available = isLocal || (client !== undefined && userId !== undefined);
+
   const queryClient = useQueryClient();
   const query = useQuery({
-    enabled: client !== undefined && userId !== undefined,
-    queryFn: () => listCategories(client as SupabaseClient, { includeArchived: true }),
-    queryKey: queryKey(userId),
+    enabled: available,
+    queryFn: () => {
+      if (isLocal) {
+        return openLocalStore().then((database) =>
+          listLocalCategories(database, localTenantId, { includeArchived: true }),
+        );
+      }
+      return listCategories(client as SupabaseClient, { includeArchived: true });
+    },
+    queryKey: queryKey(tenantKey),
   });
   const mutation = useMutation({
     mutationFn: (action: CategoryAction) => action.run(),
-    onSuccess: async () => queryClient.invalidateQueries({ queryKey: queryKey(userId) }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKey(tenantKey) });
+      notifyArchiveChanged("all");
+    },
   });
 
   const categories = useMemo(() => query.data ?? [], [query.data]);
@@ -53,10 +83,19 @@ export function useCategoryManagement(
   return {
     activeCustom,
     archivedCustom,
+    available,
     clearError: mutation.reset,
     create: (request: CategoryCreateRequest) =>
       run({
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await createLocalCategory(database, localTenantId, {
+              ...request,
+              sortOrder: activeCustom.length,
+            });
+            return;
+          }
           if (client === undefined || userId === undefined) throw new Error("Not authenticated");
           await createCategory(client, userId, {
             ...request,
@@ -71,7 +110,7 @@ export function useCategoryManagement(
     move: (category: Category, direction: -1 | 1) => {
       const currentIndex = activeCustom.findIndex((item) => item.id === category.id);
       const targetIndex = currentIndex + direction;
-      if (client === undefined || targetIndex < 0 || targetIndex >= activeCustom.length) {
+      if (!available || targetIndex < 0 || targetIndex >= activeCustom.length) {
         return Promise.resolve();
       }
       const reordered = [...activeCustom];
@@ -81,6 +120,16 @@ export function useCategoryManagement(
       return run({
         categoryId: category.id,
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await reorderLocalCategories(
+              database,
+              localTenantId,
+              reordered.map((item) => item.id),
+            );
+            return;
+          }
+          if (client === undefined) throw new Error("Not authenticated");
           await Promise.all(
             reordered.map((item, index) =>
               item.sortOrder === index
@@ -97,6 +146,11 @@ export function useCategoryManagement(
       run({
         categoryId: category.id,
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await deleteLocalCategory(database, localTenantId, category.id);
+            return;
+          }
           if (client === undefined) throw new Error("Not authenticated");
           await deleteCategory(client, category.id);
         },
@@ -105,6 +159,11 @@ export function useCategoryManagement(
       run({
         categoryId: category.id,
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await updateLocalCategory(database, localTenantId, category.id, { archived: false });
+            return;
+          }
           if (client === undefined) throw new Error("Not authenticated");
           await updateCategory(client, category.id, { archived: false });
         },
@@ -113,6 +172,15 @@ export function useCategoryManagement(
       run({
         categoryId: category.id,
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await updateLocalCategory(database, localTenantId, category.id, {
+              description: request.description ?? null,
+              name: request.name,
+              quietByDefault: request.quietByDefault,
+            });
+            return;
+          }
           if (client === undefined) throw new Error("Not authenticated");
           await updateCategory(client, category.id, {
             description: request.description ?? null,
@@ -125,6 +193,11 @@ export function useCategoryManagement(
       run({
         categoryId: category.id,
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await updateLocalCategory(database, localTenantId, category.id, { archived: true });
+            return;
+          }
           if (client === undefined) throw new Error("Not authenticated");
           await updateCategory(client, category.id, { archived: true });
         },
@@ -133,6 +206,13 @@ export function useCategoryManagement(
       run({
         categoryId: category.id,
         run: async () => {
+          if (isLocal) {
+            const database = await openLocalStore();
+            await updateLocalCategory(database, localTenantId, category.id, {
+              quietByDefault,
+            });
+            return;
+          }
           if (client === undefined) throw new Error("Not authenticated");
           await updateCategory(client, category.id, { quietByDefault });
         },

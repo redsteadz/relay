@@ -1,0 +1,565 @@
+/**
+ * Filing captures on the phone.
+ *
+ * The same `classifyCapture` decision the device already makes, now written into this device's own
+ * `classifications` table instead of sent to the server. After derivation has put a capture in the
+ * local store, every profile's active local rules are evaluated against its captures; a changed
+ * decision supersedes the current row, and a capture nothing claims any more is withdrawn.
+ *
+ * A rule carrying a semantic clause is reported as pending by phase one and resolved through the
+ * reader's own configured endpoint (ADR-0019), with the disclosure recorded in the same pass. No
+ * session and no Relay API call is involved.
+ *
+ * The pass is advisory: it reports what it changed and never throws into the capture path, because
+ * a capture that stays unfiled is filed on the next pass. Bounded by the rules the reader has; the
+ * archive read only decrypts envelopes when a local rule actually references the body, and each
+ * capture is read once per rule set because its filing mark records which rules it was checked
+ * against. A capture waiting on a model carries a pending row instead, so later passes open only
+ * the handful of captures they are about to ask about and open none when no endpoint is configured.
+ * A capture whose envelope could not be read stays unmarked and is retried on the next pass.
+ */
+
+import { ingressEnvelopeSchema } from "@relay/contracts";
+import { referencedFilterFields, type ClassifiableRule, type FilterDecision } from "@relay/domain";
+
+import {
+  classificationPass,
+  classifiableRules,
+  type AwaitingModel,
+  type ClassifiableCapture,
+} from "@/features/inbox/models/deviceClassification";
+
+import RelayDeviceIngress from "../modules/relay-device-ingress";
+import { notifyArchiveChanged } from "./archive-change-signal";
+import { readDeviceSemanticConfig } from "./device-semantic-config";
+import { demoModeEnabled } from "./demo/mode";
+import { resolveAwaitingModel } from "./device-semantic-filing";
+import { ensureBuiltInCategories } from "./local-store/categories";
+import {
+  recordLocalClassifications,
+  type LocalClassificationWrite,
+} from "./local-store/classifications";
+import { localStoreSupported, openLocalStore, type LocalStore } from "./local-store/database";
+import {
+  listPendingFilingCaptures,
+  recordFilingProgress,
+  type PendingFiling,
+} from "./local-store/filingProgress";
+import { listLocalFilterRevisions } from "./local-store/filterRules";
+import {
+  listSemanticDecisions,
+  recordSemanticDecisionAnswers,
+  type StoredSemanticDecision,
+} from "./local-store/semanticDecisions";
+import { logMobileError, runInBackground } from "./observability";
+
+export type LocalFilingPassResult = {
+  changed: number;
+  failed: number;
+  /** Profiles that had at least one capture to consider. */
+  profiles: number;
+};
+
+const EMPTY_RESULT: LocalFilingPassResult = { changed: 0, failed: 0, profiles: 0 };
+const ENVELOPE_BATCH = 100;
+const DECISION_KEY_SEPARATOR = "\u0000";
+/** Bounded like `DEVICE_SEMANTIC_PASS_LIMIT`; only this many waiting captures are opened per pass. */
+const MODEL_ASK_BATCH = 8;
+
+type CaptureRow = {
+  application_id: string | null;
+  archive_id: string;
+  class_method: string | null;
+  class_origin: string | null;
+  class_rule_id: string | null;
+  created_at: string;
+  id: string;
+  occurred_at: string;
+  sender: string | null;
+  source: string;
+  subject: string | null;
+};
+
+const CAPTURE_COLUMNS = `si.id,
+       COALESCE(si.archive_id, si.id) AS archive_id,
+       si.source,
+       si.application_id,
+       si.sender,
+       si.subject,
+       si.occurred_at,
+       si.created_at,
+       c.origin AS class_origin,
+       c.filter_rule_id AS class_rule_id,
+       c.method AS class_method`;
+
+const CAPTURE_JOIN = `FROM source_items si
+       LEFT JOIN classifications c
+         ON c.tenant_id = si.tenant_id
+        AND c.source_item_id = si.id
+        AND c.superseded_at IS NULL`;
+
+type FactRow = { kind: string; source_item_id: string; value: string | null };
+
+function factValueMap(rows: readonly FactRow[]): Map<string, Record<string, string>> {
+  const result = new Map<string, Record<string, string>>();
+  for (const row of rows) {
+    if (row.value === null) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.value);
+    } catch {
+      continue;
+    }
+    if (typeof parsed !== "string" && typeof parsed !== "number" && typeof parsed !== "boolean") {
+      continue;
+    }
+    const values = result.get(row.source_item_id) ?? {};
+    values[row.kind] = String(parsed);
+    result.set(row.source_item_id, values);
+  }
+  return result;
+}
+
+type CaptureContent = { body: string | undefined; subject: string | undefined };
+
+type EnvelopeRead = {
+  content: Map<string, CaptureContent>;
+  /** Archive ids whose envelope actually decrypted and parsed this pass. */
+  readArchiveIds: Set<string>;
+};
+
+async function envelopeContent(
+  profileId: string,
+  rows: readonly CaptureRow[],
+): Promise<EnvelopeRead> {
+  const content = new Map<string, CaptureContent>();
+  const readArchiveIds = new Set<string>();
+  for (let start = 0; start < rows.length; start += ENVELOPE_BATCH) {
+    const chunk = rows.slice(start, start + ENVELOPE_BATCH);
+    let items;
+    try {
+      items = await RelayDeviceIngress.getArchiveEnvelopes(
+        chunk.map((row) => ({ id: row.archive_id, profileId })),
+      );
+    } catch (error: unknown) {
+      // Body-using rules simply treat the body as unavailable for this pass; these captures keep
+      // no filing mark, so the next pass reads them again.
+      logMobileError("background.local_filing_envelope_read_failed", error, {
+        code: "LOCAL_FILING_ENVELOPE_READ_FAILED",
+        integration: "relay-device-ingress",
+        operation: "getArchiveEnvelopes",
+      });
+      continue;
+    }
+    for (const item of items) {
+      if (item.envelopeJson === undefined) continue;
+      try {
+        const envelope = ingressEnvelopeSchema.parse(JSON.parse(item.envelopeJson));
+        content.set(item.id, { body: envelope.body, subject: envelope.subject });
+        readArchiveIds.add(item.id);
+      } catch {
+        // A malformed archived envelope cannot answer a body rule; local metadata still classifies,
+        // and the capture stays unmarked so a transient read failure is retried on the next pass.
+      }
+    }
+  }
+  return { content, readArchiveIds };
+}
+
+function rulesNeedBody(rules: readonly ClassifiableRule[]): boolean {
+  return rules.some((rule) => referencedFilterFields(rule.plan).has("body"));
+}
+
+/**
+ * A stable, bounded fingerprint of the rules this pass evaluates.
+ *
+ * The full ordered rule set matters: first match wins, and a revision or category change has to
+ * invalidate every capture's mark so the changed rule is evaluated against the whole archive once.
+ */
+function filingRulesKey(rules: readonly ClassifiableRule[]): string {
+  const source = JSON.stringify(rules.map((rule) => [rule.id, rule.categoryId ?? null, rule.plan]));
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${first.toString(16).padStart(8, "0")}${second.toString(16).padStart(8, "0")}`;
+}
+
+type ProfileCaptures = {
+  archiveBySource: Map<string, string>;
+  captures: ClassifiableCapture[];
+  needsBody: boolean;
+  readArchiveIds: Set<string>;
+};
+
+async function capturesForProfile(
+  database: LocalStore,
+  profileId: string,
+  rules: readonly ClassifiableRule[],
+  rulesKey: string,
+  modelConfigured: boolean,
+): Promise<ProfileCaptures> {
+  const needsBody = rulesNeedBody(rules);
+  const baseRows = await database.getAllAsync<CaptureRow>(
+    `SELECT ${CAPTURE_COLUMNS}
+       ${CAPTURE_JOIN}
+      WHERE si.tenant_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM filing_marks fm
+           WHERE fm.tenant_id = si.tenant_id
+             AND fm.source_item_id = si.id
+             AND fm.rules_key = ?
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM filing_pending fp
+           WHERE fp.tenant_id = si.tenant_id
+             AND fp.source_item_id = si.id
+             AND fp.rules_key = ?
+        )
+      ORDER BY si.created_at ASC, si.id ASC`,
+    [profileId, rulesKey, rulesKey],
+  );
+
+  const pendingRefs = rules.some((rule) => rule.plan.semantic !== undefined)
+    ? await listPendingFilingCaptures(database, profileId, rulesKey, MODEL_ASK_BATCH, {
+        modelConfigured,
+      })
+    : [];
+  const pendingRows =
+    pendingRefs.length === 0
+      ? []
+      : await database.getAllAsync<CaptureRow>(
+          `SELECT ${CAPTURE_COLUMNS}
+             ${CAPTURE_JOIN}
+            WHERE si.tenant_id = ?
+              AND si.id IN (${pendingRefs.map(() => "?").join(",")})
+            ORDER BY si.created_at ASC, si.id ASC`,
+          [profileId, ...pendingRefs.map((entry) => entry.sourceItemId)],
+        );
+  const rows = [...baseRows, ...pendingRows].sort((left, right) =>
+    left.created_at === right.created_at
+      ? left.id.localeCompare(right.id)
+      : left.created_at.localeCompare(right.created_at),
+  );
+  if (rows.length === 0) {
+    return {
+      archiveBySource: new Map(),
+      captures: [],
+      needsBody,
+      readArchiveIds: new Set(),
+    };
+  }
+
+  const facts = await database.getAllAsync<FactRow>(
+    `SELECT source_item_id, kind, value
+       FROM source_facts
+      WHERE tenant_id = ? AND certainty = 'certain' AND value IS NOT NULL`,
+    [profileId],
+  );
+  const envelope: EnvelopeRead = needsBody
+    ? await envelopeContent(profileId, rows)
+    : { content: new Map(), readArchiveIds: new Set() };
+  const factsBySource = factValueMap(facts);
+  const archiveBySource = new Map<string, string>();
+
+  const captures = rows.map((row) => {
+    archiveBySource.set(row.id, row.archive_id);
+    const existing =
+      row.class_origin === null
+        ? undefined
+        : {
+            confidence: undefined,
+            filterRuleId: row.class_rule_id ?? undefined,
+            method: row.class_method ?? "deterministic",
+            name: undefined,
+            origin: row.class_origin === "server" ? ("server" as const) : ("device" as const),
+            rationale: undefined,
+          };
+    const content = envelope.content.get(row.archive_id);
+    return {
+      category: existing,
+      content,
+      factValues: factsBySource.get(row.id) ?? {},
+      source: {
+        applicationId: row.application_id ?? undefined,
+        kind: row.source,
+        occurredAt: row.occurred_at,
+        sender: row.sender ?? undefined,
+        subject: row.subject ?? undefined,
+        threadId: undefined,
+      },
+      sourceItemId: row.id,
+    };
+  });
+
+  return { archiveBySource, captures, needsBody, readArchiveIds: envelope.readArchiveIds };
+}
+
+function semanticKey(sourceItemId: string, filterRuleId: string): string {
+  return `${sourceItemId}${DECISION_KEY_SEPARATOR}${filterRuleId}`;
+}
+
+function mergeDecisions(
+  base: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
+  addition: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
+): Map<string, Map<string, FilterDecision>> {
+  const merged = new Map<string, Map<string, FilterDecision>>();
+  for (const source of [base, addition]) {
+    for (const [sourceItemId, byRule] of source) {
+      const rules = merged.get(sourceItemId) ?? new Map<string, FilterDecision>();
+      for (const [filterRuleId, decision] of byRule) rules.set(filterRuleId, decision);
+      merged.set(sourceItemId, rules);
+    }
+  }
+  return merged;
+}
+
+function rememberedDecisions(saved: readonly StoredSemanticDecision[]): {
+  attemptTimes: Map<string, string>;
+  decisions: Map<string, Map<string, FilterDecision>>;
+  models: Map<string, string>;
+} {
+  const attemptTimes = new Map<string, string>();
+  const decisions = new Map<string, Map<string, FilterDecision>>();
+  const models = new Map<string, string>();
+  for (const row of saved) {
+    const key = semanticKey(row.sourceItemId, row.filterRuleId);
+    attemptTimes.set(key, row.updatedAt);
+    if (row.model !== null) models.set(key, row.model);
+    if (row.decision === "undecided") continue;
+    const byRule = decisions.get(row.sourceItemId) ?? new Map<string, FilterDecision>();
+    byRule.set(row.filterRuleId, row.decision);
+    decisions.set(row.sourceItemId, byRule);
+  }
+  return { attemptTimes, decisions, models };
+}
+
+/**
+ * Puts captures never asked about ahead of previously failed ones, so a few unreachable-model
+ * captures cannot hold the rest of the queue at the front of the per-pass limit.
+ */
+function orderPendingForModel(
+  pending: readonly AwaitingModel[],
+  attemptTimes: ReadonlyMap<string, string>,
+): AwaitingModel[] {
+  return pending
+    .map((entry, index) => ({
+      attempt: attemptTimes.get(semanticKey(entry.capture.sourceItemId, entry.filterRuleId)),
+      entry,
+      index,
+    }))
+    .sort((left, right) => {
+      if (left.attempt === undefined && right.attempt === undefined)
+        return left.index - right.index;
+      if (left.attempt === undefined) return -1;
+      if (right.attempt === undefined) return 1;
+      const byTime = left.attempt.localeCompare(right.attempt);
+      return byTime !== 0 ? byTime : left.index - right.index;
+    })
+    .map((item) => item.entry);
+}
+
+async function fileProfile(
+  database: LocalStore,
+  profileId: string,
+  now: () => string,
+): Promise<{ changed: number; failed: number }> {
+  await ensureBuiltInCategories(database, profileId);
+  const revisions = await listLocalFilterRevisions(database, profileId);
+  const rules = classifiableRules(revisions);
+  const rulesKey = filingRulesKey(rules);
+  const hasSemanticRules = rules.some((rule) => rule.plan.semantic !== undefined);
+  const config = hasSemanticRules ? await readDeviceSemanticConfig(profileId) : undefined;
+  const profile = await capturesForProfile(
+    database,
+    profileId,
+    rules,
+    rulesKey,
+    config !== undefined,
+  );
+  if (profile.captures.length === 0) return { changed: 0, failed: 0 };
+
+  const saved = hasSemanticRules ? await listSemanticDecisions(database, profileId) : [];
+  const remembered = rememberedDecisions(saved);
+  let semanticDecisions = new Map(remembered.decisions);
+  const semanticModels = new Map(remembered.models);
+  let semanticModel: string | undefined;
+  const first = classificationPass(
+    profile.captures,
+    rules,
+    semanticDecisions.size > 0 ? semanticDecisions : undefined,
+  );
+  let writes = first.writes;
+  let withdrawals = first.withdrawals;
+  let pending = first.pending;
+
+  if (pending.length > 0 && config !== undefined) {
+    semanticModel = config.model;
+    try {
+      const resolved = await resolveAwaitingModel(
+        orderPendingForModel(pending, remembered.attemptTimes),
+        rules,
+        {
+          config,
+          database,
+          tenantId: profileId,
+        },
+      );
+      if (resolved.evaluated > 0) {
+        try {
+          await recordSemanticDecisionAnswers(database, profileId, resolved.decisions, {
+            model: config.model,
+          });
+        } catch {
+          // Already logged. The answers still apply to this pass; the next pass will ask again
+          // only if this write failed, because the capture is not marked unless its pass settled.
+        }
+        semanticDecisions = mergeDecisions(semanticDecisions, resolved.decisions);
+        for (const [sourceItemId, byRule] of resolved.decisions) {
+          for (const filterRuleId of byRule.keys()) {
+            semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
+          }
+        }
+        const full = classificationPass(profile.captures, rules, semanticDecisions);
+        writes = full.writes;
+        withdrawals = full.withdrawals;
+        pending = full.pending;
+      }
+    } catch (error: unknown) {
+      logMobileError("background.local_filing_semantic_failed", error, {
+        code: "LOCAL_FILING_SEMANTIC_FAILED",
+        integration: "device-semantic",
+        operation: "resolveAwaitingModel",
+      });
+    }
+  }
+
+  let result: { changed: number; failed: number } = { changed: 0, failed: 0 };
+  if (writes.length > 0 || withdrawals.length > 0) {
+    const localWrites: LocalClassificationWrite[] = writes.map((write) => {
+      const key = semanticKey(write.sourceItemId, write.filterRuleId);
+      const semantic =
+        semanticDecisions.get(write.sourceItemId)?.get(write.filterRuleId) === "match";
+      const model = semanticModel ?? semanticModels.get(key);
+      return {
+        categoryId: write.categoryId,
+        filterRuleId: write.filterRuleId,
+        ...(semantic
+          ? {
+              method: "semantic" as const,
+              ...(model === undefined ? {} : { model }),
+            }
+          : { method: "deterministic" as const }),
+        rationale: write.rationale,
+        sourceItemId: write.sourceItemId,
+      };
+    });
+
+    result = await recordLocalClassifications(
+      database,
+      profileId,
+      localWrites,
+      withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
+      now,
+    );
+  }
+
+  if (result.failed === 0) {
+    const pendingIds = new Set(pending.map((entry) => entry.capture.sourceItemId));
+    const settledIds = profile.captures
+      .filter((capture) => {
+        if (pendingIds.has(capture.sourceItemId)) return false;
+        if (!profile.needsBody) return true;
+        const archiveId = profile.archiveBySource.get(capture.sourceItemId) ?? capture.sourceItemId;
+        return profile.readArchiveIds.has(archiveId);
+      })
+      .map((capture) => capture.sourceItemId);
+    const pendingWrites: PendingFiling[] = pending.map((entry) => ({
+      filterRuleId: entry.filterRuleId,
+      sourceItemId: entry.capture.sourceItemId,
+    }));
+    if (settledIds.length > 0 || pendingWrites.length > 0) {
+      try {
+        await recordFilingProgress(database, profileId, settledIds, pendingWrites, rulesKey, now);
+      } catch {
+        // Already logged; an unmarked capture is simply evaluated again next pass.
+      }
+    }
+  }
+
+  return result;
+}
+
+async function runPass(): Promise<LocalFilingPassResult> {
+  if (demoModeEnabled() || !localStoreSupported()) return EMPTY_RESULT;
+  try {
+    const database = await openLocalStore();
+    const profiles = await database.getAllAsync<{ profile_id: string }>(
+      "SELECT DISTINCT tenant_id AS profile_id FROM source_items ORDER BY tenant_id ASC",
+      [],
+    );
+    const result: LocalFilingPassResult = { ...EMPTY_RESULT };
+    for (const profile of profiles) {
+      result.profiles += 1;
+      try {
+        const filed = await fileProfile(database, profile.profile_id, () =>
+          new Date().toISOString(),
+        );
+        result.changed += filed.changed;
+        result.failed += filed.failed;
+      } catch (error: unknown) {
+        logMobileError("background.local_filing_profile_failed", error, {
+          code: "LOCAL_FILING_PROFILE_FAILED",
+          integration: "expo-sqlite",
+          operation: "fileProfile",
+        });
+      }
+    }
+    return result;
+  } catch (error: unknown) {
+    logMobileError("background.local_filing_failed", error, {
+      code: "LOCAL_FILING_PASS_FAILED",
+      integration: "expo-sqlite",
+      operation: "runLocalFilingPass",
+    });
+    return EMPTY_RESULT;
+  }
+}
+
+let runningPass: Promise<LocalFilingPassResult> | undefined;
+let rerunRequested = false;
+
+/**
+ * Files every capture in every profile on the phone that has local rules.
+ *
+ * Concurrent callers share one in-flight pass rather than filing the same rows twice; a caller that
+ * arrives while one is running marks a follow-up pass so captures derived or rules saved during the
+ * first pass are not missed. The archive change signal is sent only when something changed, so an
+ * idle foreground pass costs a read and no inbox refresh.
+ */
+export function runLocalFilingPass(): Promise<LocalFilingPassResult> {
+  if (runningPass !== undefined) {
+    rerunRequested = true;
+    return runningPass;
+  }
+  runningPass = runPass()
+    .then((result) => {
+      if (result.changed > 0) notifyArchiveChanged("all");
+      return result;
+    })
+    .finally(() => {
+      runningPass = undefined;
+      if (rerunRequested) {
+        rerunRequested = false;
+        runInBackground(runLocalFilingPass(), "background.local_filing_retry_failed", {
+          code: "LOCAL_FILING_PASS_FAILED",
+          integration: "expo-sqlite",
+          operation: "runLocalFilingPass",
+        });
+      }
+    });
+  return runningPass;
+}

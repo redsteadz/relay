@@ -69,10 +69,10 @@ describe("local store schema", () => {
     }
   });
 
-  it("scopes every table by tenant", () => {
-    const created = statements.filter((statement) => statement.startsWith("CREATE TABLE "));
-    expect(created).toHaveLength(LOCAL_STORE_TABLES.length);
-    for (const statement of created) expect(statement).toContain("tenant_id TEXT NOT NULL");
+  it("scopes every table it claims to clear by tenant", () => {
+    for (const table of LOCAL_STORE_TABLES) {
+      expect(ddl).toMatch(new RegExp(`CREATE TABLE ${table} \\(\\s*tenant_id TEXT NOT NULL`, "u"));
+    }
   });
 
   it("derives capture-scoped tables from the full table list", () => {
@@ -142,17 +142,14 @@ describe.skipIf(sqlite === undefined)("local store schema, executed", () => {
     database.close();
   });
 
-  it("refuses a device classification that claims a semantic method", () => {
+  it("accepts phone filing from a model and refuses manual device filing", () => {
     const database = migratedDatabase();
-    expect(() =>
-      database
-        .prepare(
-          `INSERT INTO classifications
-             (tenant_id, id, source_item_id, method, origin, created_at)
-           VALUES ('t', 'x', 'capture-1', 'semantic', 'device', '2026-09-27T12:00:00Z')`,
-        )
-        .run(),
-    ).toThrow(/CHECK/iu);
+    const insert = `INSERT INTO classifications
+      (tenant_id, id, source_item_id, method, origin, created_at)
+      VALUES ('t', ?, 'capture-1', ?, 'device', '2026-09-27T12:00:00Z')`;
+
+    expect(() => database.prepare(insert).run("semantic", "semantic")).not.toThrow();
+    expect(() => database.prepare(insert).run("manual", "manual")).toThrow(/CHECK/iu);
     database.close();
   });
 

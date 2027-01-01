@@ -116,3 +116,25 @@ export function captureSwitchCopy(
   if (intent === "unavailable") return { label: "Unavailable" };
   return SWITCH_COPY[source][intent];
 }
+
+/**
+ * What the notification source says after Manage apps saves a changed allowlist.
+ *
+ * Saving the allowlist keeps whatever paused state was already there, because turning capture on
+ * needs consent. Without a line saying so, the only sign is the Paused status the screen already
+ * showed before, and a reader who has just picked apps can reasonably think saving is on.
+ */
+export function savedNotificationAppsNotice(
+  savedApps: boolean,
+  capabilities: DeviceCapabilities | undefined,
+): string | undefined {
+  if (!savedApps || capabilities === undefined) return undefined;
+  if (capabilities.platform !== "android" || !capabilities.notificationListener) return undefined;
+  if (
+    !capabilities.notificationCapturePaused ||
+    capabilities.notificationAllowedPackages.length === 0
+  ) {
+    return undefined;
+  }
+  return "Apps saved. Saving is still paused. Turn on the switch below and confirm consent to start saving.";
+}

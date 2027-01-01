@@ -5,6 +5,21 @@ export {
   type StoredCaptureCounts,
 } from "./captures";
 export {
+  recordLocalClassifications,
+  type LocalClassificationWithdrawal,
+  type LocalClassificationWrite,
+} from "./classifications";
+export {
+  BUILT_IN_CATEGORIES,
+  createLocalCategory,
+  deleteLocalCategory,
+  ensureBuiltInCategories,
+  listLocalCategories,
+  reorderLocalCategories,
+  updateLocalCategory,
+  type BuiltInCategory,
+} from "./categories";
+export {
   deviceDisclosures,
   recordDeviceDisclosure,
   type DeviceDisclosureRecord,
@@ -23,7 +38,19 @@ export {
   type LocalStoreTransaction,
   type SqlParameter,
 } from "./database";
+export { listLocalFilterRevisions, saveLocalFilterRule } from "./filterRules";
 export { setLocalHidden } from "./hidden";
+export {
+  ACCOUNT_IMPORT_KIND,
+  completeLocalImport,
+  importLocalCategories,
+  importLocalClassifications,
+  importLocalFilterRules,
+  isLocalImportComplete,
+  type ImportedCategory,
+  type ImportedClassification,
+  type ImportedRule,
+} from "./import";
 export { openLocalStoreForLaunch } from "./launch";
 export {
   capturesToPrune,

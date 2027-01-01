@@ -6,6 +6,7 @@ import {
   captureSwitchCopy,
   notificationControlIntent,
   notificationStatus,
+  savedNotificationAppsNotice,
   smsControlIntent,
   smsStatus,
 } from "./capturePresentation";
@@ -80,5 +81,40 @@ describe("source presentation", () => {
 
   it("preserves the required unsupported SMS label", () => {
     expect(smsStatus({ ...base, smsAvailable: false }).label).toBe("NOT IN THIS BUILD");
+  });
+});
+
+describe("saved notification apps notice", () => {
+  const granted = { ...base, notificationListener: true };
+
+  it("says saving is still paused after Save apps while the Paused switch and its consent remain", () => {
+    const notice = savedNotificationAppsNotice(true, granted);
+    expect(notice).toContain("Apps saved.");
+    expect(notice).toContain("Saving is still paused.");
+    expect(notice).toContain("switch");
+    expect(notice).toContain("consent");
+    // The control the notice points at is the Paused switch, and turning it on opens consent.
+    const intent = notificationControlIntent(granted);
+    expect(intent).toBe("resume");
+    expect(notificationStatus(granted).label).toBe("Paused");
+    expect(captureSwitchCopy("notifications", intent)).toMatchObject({
+      hint: "Opens the consent notice before capture resumes",
+      label: "Paused",
+    });
+  });
+
+  it("stays quiet until Manage apps has just saved and capabilities have arrived", () => {
+    expect(savedNotificationAppsNotice(false, granted)).toBeUndefined();
+    expect(savedNotificationAppsNotice(true, undefined)).toBeUndefined();
+  });
+
+  it("does not claim saving is paused when capture is active or has no Android access", () => {
+    expect(
+      savedNotificationAppsNotice(true, { ...granted, notificationCapturePaused: false }),
+    ).toBeUndefined();
+    expect(savedNotificationAppsNotice(true, base)).toBeUndefined();
+    expect(
+      savedNotificationAppsNotice(true, { ...granted, notificationAllowedPackages: [] }),
+    ).toBeUndefined();
   });
 });
