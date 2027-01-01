@@ -2391,7 +2391,9 @@ VALUES
         )
         inbox = self.dump_xml()
         self.require(
-            "3 copies" in inbox and "Saved before update" in inbox and "Old dated plan" in inbox,
+            "3 copies" in inbox
+            and "Old message saved before the update." in inbox
+            and "Dinner due 2027-01-02" in inbox,
             "seed old messages visible",
             "old Inbox shows the repeat group and both single messages before updating",
         )
@@ -2458,7 +2460,9 @@ VALUES
             raise CheckFailure("Inbox tab not found")
         inbox = self.wait_until(
             lambda candidate: candidate
-            if "3 copies" in candidate and "Saved before update" in candidate and "Old dated plan" in candidate
+            if "3 copies" in candidate
+            and "Old message saved before the update." in candidate
+            and "Dinner due 2027-01-02" in candidate
             else None,
             12,
             overlay=False,
@@ -2517,7 +2521,8 @@ VALUES
             raise CheckFailure("Inbox tab not found")
         inbox = self.wait_until(
             lambda candidate: candidate
-            if "Oversized after update" in candidate and "Too large" in candidate
+            if "This saved message is too large to read on the phone." in candidate
+            and "Too large" in candidate
             else None,
             12,
             overlay=False,
@@ -2763,9 +2768,9 @@ VALUES
         self.dismiss_keyboard()
         editor = self.dump_xml()
         self.require(
-            "ProbeRule" in editor and "sender" in editor.lower(),
+            "ProbeRule" in editor and "Probe Sender" in editor,
             "rule editor compiled plan",
-            "editor shows the rule name and the compiled sender predicate",
+            "editor shows the rule name and the compiled sender predicate for Probe Sender",
         )
         category_node = None
         xml, category_node = self.scroll_detail_to(label="Deliveries", max_swipes=12)
@@ -2838,7 +2843,7 @@ VALUES
         )
         inbox = self.dump_xml()
         filed_row = next(
-            (desc for desc in self.row_descs(inbox) if "Rule test package" in desc),
+            (desc for desc in self.row_descs(inbox) if "Rule filed parcel update." in desc),
             "",
         )
         self.require(
