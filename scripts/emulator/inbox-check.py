@@ -4867,6 +4867,10 @@ VALUES
             "While this rule is paused, messages it filed move to Unfiled unless another rule matches them. "
             "Enable it again to file them back. Messages in archived categories stay where they are."
         )
+        enable_detail = (
+            "This rule starts filing again, including saved messages that match it, unless another rule "
+            "matches them first. Messages in archived categories stay where they are."
+        )
         toggle_rule_switch(
             "TripsRule, version 1, enabled",
             "Pause this rule?",
@@ -4896,7 +4900,7 @@ VALUES
         toggle_rule_switch(
             "TripsRule, version 2, paused",
             "Enable this rule?",
-            None,
+            enable_detail,
             "Enable rule",
             "TripsRule, version 3, enabled",
             "1",
@@ -5238,7 +5242,7 @@ VALUES
         toggle_rule_switch(
             "TripsArchiveRule, version 5, paused",
             "Enable this rule?",
-            None,
+            enable_detail,
             "Enable rule",
             "TripsArchiveRule, version 6, enabled",
             "1",
