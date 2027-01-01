@@ -2446,8 +2446,8 @@ VALUES
             "update saved app choice kept",
             "saved notification app and active capture survive the update",
         )
-        today = self.open_today()
-        self.wait_today_counts("update Today old counts", 5, 1, 4)
+        self.open_today()
+        today = self.wait_today_counts("update Today old counts", 5, 1, 4)
         self.require(
             f"{FIXTURE_LABEL}, 5 today, needs you" in today,
             "update Today old source count",
@@ -2505,8 +2505,8 @@ VALUES
         self.set_clock(local_pkt(2027, 1, 1, 11, 50))
         self.launch_direct() if self.bundled else self.launch_dev_url()
         self._finish_launch_to_inbox()
-        today = self.open_today()
-        self.wait_today_counts("update Today repeat and oversized counts", 6, 1, 4)
+        self.open_today()
+        today = self.wait_today_counts("update Today repeat and oversized counts", 6, 1, 4)
         self.require(
             f"{FIXTURE_LABEL}, 6 today, needs you" in today,
             "update Today source counts repeat and oversized",
@@ -2847,8 +2847,8 @@ VALUES
             f"filed inbox row: {filed_row[:300]!r}",
         )
         self.snapshot("rule-filed-inbox")
-        today = self.open_today()
-        self.wait_today_counts("rule filing Today counts", 7, 1, 5)
+        self.open_today()
+        today = self.wait_today_counts("rule filing Today counts", 7, 1, 5)
         self.require(
             f"{FIXTURE_LABEL}, 7 today, needs you" in today,
             "rule filing Today source count",
