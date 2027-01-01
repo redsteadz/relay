@@ -158,3 +158,11 @@ scripts/emulator/model-gate.sh --apk path/to/new.apk --out /path/to/new-run [--s
 #         invalid | timeout | redirect (redirect_to)
 #   question_modes: [{contains, mode}] answers each rule wording differently
 python3 scripts/emulator/fake-jev-server.py --port 18080 --log requests.jsonl --control control.json
+
+# New rule screens (feat/rule-model-screens): create a rule from an app plus the sentence
+# "someone asks me to call them back" (whole sentence reaches the model, unrelated message from
+# the same app does not match), then delete the saved rule from its menu with one confirmation and
+# check versions, saved answers and waiting rows are gone while filed messages and disclosure rows
+# stay. Run on a fresh install with the fake servers up, e.g. via model-gate.sh:
+#   scripts/emulator/model-gate.sh --apk new-screens.apk --out fresh-dir \
+#     --groups rule-screens --no-downgrade

@@ -17,6 +17,11 @@ Groups:
                   fake endpoint so rollback never calls a paid provider
   model-rollback  run after the previous APK is installed over the data: check saved messages,
                   rules and conversations still open and the schema was not damaged
+  rule-screens    new Lagoon rule screens: a rule built from apps plus the sentence "someone asks
+                  me to call them back" keeps the whole sentence as the model question (an
+                  unrelated message from the same app must not match), and deleting a saved rule
+                  removes every version, saved answer and waiting entry while filed messages and
+                  disclosure records stay and no further model calls are made for the rule
 
 Synthetic only: message text and fake keys are made up. The real key never appears in a log line,
 screenshot or UI tree because no snapshot is taken while it is typed or before the dialog closes.
@@ -64,6 +69,7 @@ class ModelRunner(InboxRunner):
         self.sink_log = Path(os.environ.get("RELAY_FAKE_MODEL_SINK_LOG", str(out_dir / "redirect-sink-requests.jsonl")))
         self.live_key = os.environ.get("OPENROUTER_API_KEY", "")
         self.expected_messages: list[dict[str, str]] = []
+        self.rule_builder_rule: dict[str, str] = {}
 
     # ---- fake endpoint helpers ----------------------------------------------------------------
     def set_control(self, **values) -> None:
@@ -1046,11 +1052,510 @@ class ModelRunner(InboxRunner):
         self.snapshot("model-rollback-inbox")
         self.pass_check("model-rollback complete", "previous build opened all saved model-run data")
 
+
+    # ---- new rule screen checks (feat/rule-model-screens) ------------------------------------
+    def xml_has_regex(self, xml: str, pattern: str) -> bool:
+        return re.search(pattern, xml, re.I) is not None
+
+    def wait_regex(self, pattern: str, timeout: float = 12, overlay: bool = False) -> str:
+        xml = self.wait_until(
+            lambda x: x if self.xml_has_regex(x, pattern) else None,
+            timeout,
+            overlay=overlay,
+        )
+        return xml or ""
+
+    def tap_regex(
+        self,
+        patterns: list[str],
+        xml: str | None = None,
+        *,
+        max_swipes: int = 0,
+        exclude: str | None = None,
+    ) -> bool:
+        current = xml if xml is not None else self.dump_xml()
+        for attempt in range(max_swipes + 1):
+            if attempt:
+                self.shell("input swipe 540 1750 540 650 280")
+                time.sleep(0.45)
+                current = self.dump_xml()
+            for pattern in patterns:
+                regex = re.compile(pattern, re.I)
+                excluded = re.compile(exclude, re.I) if exclude else None
+                for node in self.nodes(current):
+                    text = node.attrib.get("text", "")
+                    desc = node.attrib.get("content-desc", "")
+                    combined = f"{text}\n{desc}".strip()
+                    if not combined or len(combined) > 160:
+                        continue
+                    if excluded and excluded.search(combined):
+                        continue
+                    if any(regex.search(part) for part in (text, desc, combined) if part):
+                        self.tap_node(node)
+                        return True
+        return False
+
+    def connect_fake_model_for_rule_screens(self) -> str:
+        self.open_settings()
+        xml = self.dump_xml()
+        node = next(
+            (n for n in self.nodes(xml) if n.attrib.get("content-desc", "").startswith("Model on this phone")),
+            None,
+        ) or self.find_node(xml, text="Model on this phone")
+        if node is None:
+            for _ in range(5):
+                self.shell("input swipe 540 1750 540 650 300")
+                time.sleep(0.4)
+                xml = self.dump_xml()
+                node = next(
+                    (n for n in self.nodes(xml) if n.attrib.get("content-desc", "").startswith("Model on this phone")),
+                    None,
+                ) or self.find_node(xml, text="Model on this phone")
+                if node is not None:
+                    break
+        if node is None:
+            self.snapshot("rule-screens-model-card-miss", include_full_logcat=True)
+            raise CheckFailure("Model on this phone card not found in Settings")
+        self.tap_node(node)
+        time.sleep(0.8)
+        xml = self.dump_xml()
+
+        # Old dialog kept as a fallback so this group can still run if the sheet is absent.
+        if "Where it answers" in xml:
+            self.fill_model(base_url="http://127.0.0.1:18080/v1", model="jev-latest", key="fake-jev-key")
+            self.press_dialog_test("Works. The model answered.")
+            self.save_model_dialog()
+            return self.dump_xml()
+
+        # New model sheet: pick Other, point at the fake endpoint and connect.
+        sheet = self.wait_regex(r"Add a model|Other|Choose model|Model", 12)
+        if not sheet:
+            self.snapshot("rule-screens-model-sheet-miss", include_full_logcat=True)
+            raise CheckFailure("model sheet did not open from Settings")
+        if not self.tap_regex([r"^Other$", r"\bOther\b"], sheet, max_swipes=4):
+            self.snapshot("rule-screens-model-other-miss", include_full_logcat=True)
+            raise CheckFailure("Other provider was not shown in the model sheet")
+        form = self.wait_regex(r"Address|Type|Format|Connect", 12)
+        if not form:
+            self.snapshot("rule-screens-model-form-miss", include_full_logcat=True)
+            raise CheckFailure("model form did not open for Other")
+        if not self.tap_regex([r"^Decision engine$"], form):
+            raise CheckFailure("Decision engine choice not found in model form")
+        if not self.tap_regex([r"^OpenAI$"], self.dump_xml()):
+            raise CheckFailure("OpenAI format choice not found in model form")
+        self.type_field("Address", "http://127.0.0.1:18080/v1", 0, clear=True)
+        self.type_field("Model", "jev-latest", 1, clear=True)
+        self.type_field("API key", "fake-jev-key", 2, clear=False)
+        self.dismiss_keyboard()
+        xml = self.dump_xml()
+        if not self.tap_regex([r"^Connect$"], xml):
+            self.snapshot("rule-screens-connect-miss", include_full_logcat=True)
+            raise CheckFailure("Connect button not found in model sheet")
+        ready = self.wait_until(
+            lambda x: x
+            if self.xml_has_regex(x, r"Connected|On this phone|Checking")
+            and not self.xml_has_regex(x, r"Wrong key|Invalid|Could not|Unreachable")
+            else None,
+            25,
+            overlay=False,
+        )
+        time.sleep(1.5)
+        xml = self.dump_xml()
+        if not self.xml_has_regex(xml, r"Connected|On this phone"):
+            self.snapshot("rule-screens-connect-result", include_full_logcat=True)
+            raise CheckFailure("model sheet did not show Connected after Connect")
+        self.snapshot("rule-screens-model-connected")
+        if self.tap_regex([r"^Close$"], xml) or self.tap_regex([r"^Close$"]):
+            time.sleep(0.7)
+        self.pass_check("rule screen model connected", "fake model saved from the new model sheet")
+        return self.dump_xml()
+
+    def open_rules_new(self) -> str:
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        xml = self.wait_until(
+            lambda x: x if self.xml_has_regex(x, r"New rule") and "Rules" in x else None,
+            15,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot("rule-screens-rules-miss", include_full_logcat=True)
+            raise CheckFailure("Rules screen did not open")
+        return xml
+
+    def create_rule_from_builder(self, app_label: str, sentence: str, category: str) -> str:
+        xml = self.open_rules_new()
+        if not self.tap_regex([r"^New rule$", r"\bNew rule\b"], xml):
+            raise CheckFailure("New rule button not found on Rules")
+        editor = self.wait_until(
+            lambda x: x if ("WHEN" in x and "THEN" in x and "Save" in x) else None,
+            15,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("rule-screens-builder-miss", include_full_logcat=True)
+            raise CheckFailure("New rule screen with WHEN/THEN blocks did not open")
+        self.pass_check("new rule builder opened", "one screen shows WHEN, THEN and Save")
+
+        # WHEN: choose the app from the Apps bottom sheet.
+        if not self.tap_regex([r"Choose apps", r"^Apps$", r"\bApps\b"], editor):
+            raise CheckFailure("Apps row not found in WHEN block")
+        apps_sheet = self.wait_regex(r"Apps|Search apps", 10)
+        if not apps_sheet:
+            self.snapshot("rule-screens-apps-sheet-miss", include_full_logcat=True)
+            raise CheckFailure("Apps sheet did not open")
+        if not self.find_node(apps_sheet, text=app_label) and not self.find_node(apps_sheet, desc=app_label):
+            # Try the search field to bring the fixture app into view.
+            search = next(
+                (n for n in self.nodes(apps_sheet) if n.attrib.get("class", "").endswith("EditText")),
+                None,
+            )
+            if search is not None:
+                self.tap_node(search)
+                self.shell("input text " + app_label.split()[0])
+                time.sleep(0.7)
+                apps_sheet = self.dump_xml()
+        app_node = self.find_node(apps_sheet, text=app_label) or self.find_node(apps_sheet, desc=app_label)
+        if app_node is None:
+            self.snapshot("rule-screens-app-miss", include_full_logcat=True)
+            raise CheckFailure(f"app {app_label!r} not found in Apps sheet")
+        self.tap_node(app_node)
+        if not self.tap_regex([r"^Done$", r"^Close$"], self.dump_xml()):
+            self.shell("input keyevent 4")
+            time.sleep(0.5)
+
+        # WHEN sentence: type the whole sentence; the fixture app must stay selected.
+        if not self.tap_regex([r"Write one sentence", r"one sentence"], self.dump_xml()):
+            raise CheckFailure("sentence field not found in WHEN block")
+        time.sleep(0.6)
+        xml = self.dump_xml()
+        edits = [n for n in self.nodes(xml) if n.attrib.get("class", "").endswith("EditText")]
+        if edits:
+            self.tap_node(edits[0])
+        self.shell("input text " + sentence.replace(" ", "%s"))
+        time.sleep(0.5)
+        self.dismiss_keyboard()
+
+        # THEN: choose the category from its bottom sheet.
+        if not self.tap_regex([r"Pick a category", r"\bCategories\b"], self.dump_xml()):
+            raise CheckFailure("category row not found in THEN block")
+        cats = self.wait_regex(r"Categories", 10)
+        if not cats:
+            self.snapshot("rule-screens-categories-miss", include_full_logcat=True)
+            raise CheckFailure("Categories sheet did not open")
+        cat_node = self.find_node(cats, text=category) or self.find_node(cats, desc=category)
+        if cat_node is None:
+            swipe_found = False
+            for _ in range(4):
+                self.shell("input swipe 540 1750 540 750 260")
+                time.sleep(0.4)
+                cats = self.dump_xml()
+                cat_node = self.find_node(cats, text=category) or self.find_node(cats, desc=category)
+                if cat_node is not None:
+                    swipe_found = True
+                    break
+            if not swipe_found:
+                self.snapshot("rule-screens-category-miss", include_full_logcat=True)
+                raise CheckFailure(f"category {category!r} not found in Categories sheet")
+        self.tap_node(cat_node)
+        time.sleep(0.5)
+        if self.xml_has_regex(self.dump_xml(), r"^.*\bCategories\b"):
+            self.tap_regex([r"^Done$", r"^Close$"])
+            time.sleep(0.5)
+
+        xml = self.dump_xml()
+        if not self.tap_regex([r"^Save$"], xml):
+            self.snapshot("rule-screens-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save button not found on New rule")
+        saved = self.wait_until(
+            lambda x: x
+            if self.xml_has_regex(x, r"New rule") and self.xml_has_regex(x, r"Rules")
+            and not self.xml_has_regex(x, r"Pick a category")
+            else None,
+            20,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("rule-screens-saved-miss", include_full_logcat=True)
+            raise CheckFailure("did not return to Rules list after Save")
+
+        row = self.db(
+            "SELECT id || '~' || series_id || '~' || name || '~' || intent || '~' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND intent LIKE '%call them back%' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1;"
+        )
+        if not row:
+            self.snapshot("rule-screens-row-miss", include_full_logcat=True)
+            raise CheckFailure("saved builder rule not found in filter_rules")
+        parts = row.split("~", 4)
+        rule_id, series_id, rule_name, intent, plan_text = (parts + ["", "", "", "", ""])[:5]
+        self.check(
+            sentence in intent,
+            "call-them-back rule keeps the whole sentence",
+            f"stored intent: {intent[:180]!r}",
+        )
+        try:
+            plan = json.loads(plan_text)
+        except json.JSONDecodeError:
+            plan = {}
+        semantic = plan.get("semantic") if isinstance(plan, dict) else None
+        question = semantic.get("question", "") if isinstance(semantic, dict) else ""
+        self.check(
+            bool(semantic) and "call them back" in question,
+            "call-them-back sentence becomes one model question",
+            f"semantic question: {question[:180]!r}",
+        )
+        deterministic = plan.get("deterministic") if isinstance(plan, dict) else None
+        self.check(
+            deterministic is not None,
+            "builder rule still limits matching to the chosen app",
+            f"deterministic part: {json.dumps(deterministic)[:160]}",
+        )
+        self.rule_builder_rule = {
+            "id": rule_id,
+            "series": series_id,
+            "name": rule_name,
+            "sentence": sentence,
+        }
+        self.pass_check("call-them-back rule saved", f"rule {rule_id} keeps apps and sentence")
+        return rule_id
+
+    def wait_filing_by_rule(self, archive_id: str, rule_id: str, timeout: float = 45) -> tuple[str, str, str, str]:
+        deadline = time.time() + timeout
+        query = (
+            "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+            "COALESCE(c.method, '') || '|' || COALESCE(c.origin, '') "
+            "FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{archive_id}' AND c.superseded_at IS NULL "
+            "ORDER BY c.created_at DESC LIMIT 1;"
+        )
+        last = ("", "", "", "")
+        while time.time() < deadline:
+            row = self.db(query)
+            if row:
+                last = tuple((row + "|||").split("|")[:4])
+                if last[0] == rule_id:
+                    return last  # type: ignore[return-value]
+                if last[2]:
+                    return last  # type: ignore[return-value]
+            time.sleep(0.8)
+        return last  # type: ignore[return-value]
+
+    def group_rule_screens(self) -> None:
+        self.current_group = "rule-screens"
+        self.log("=== group rule-screens ===")
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 2, 14, 0))
+        self.wake_screen()
+        self.clear_logs()
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        self.launch_to_inbox(fresh=True)
+
+        self.connect_fake_model_for_rule_screens()
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        sentence = "someone asks me to call them back"
+        fixture_label = "Relay Notification Fixture"
+        rule_id = self.create_rule_from_builder(fixture_label, sentence, "Deliveries")
+
+        before = len(self.log_entries())
+        match_archive = self.post_and_record(
+            3301,
+            "Dinner",
+            "Hey, can you call me back when you get a chance?",
+            sender="Sam",
+        )
+        rule, slug, method, origin = self.wait_filing_by_rule(match_archive, rule_id, timeout=45)
+        self.check(
+            rule == rule_id and slug == "delivery",
+            "matching message follows the rule's model clause",
+            f"filed by rule={rule!r} category={slug!r} method={method!r}",
+        )
+        entries = self.wait_request_count(before + 1, timeout=25)
+        new_entries = entries[before:]
+        self.require(bool(new_entries), "matching message called the model", "fake endpoint received a request")
+        questions = [entry.get("question") or "" for entry in new_entries]
+        self.check(
+            any("call them back" in q for q in questions),
+            "model request asks the full call-them-back sentence",
+            f"question: {questions[-1][:180]!r}",
+        )
+
+        # Regression: an unrelated message from the same app must not be auto-filed by the app match.
+        self.set_control(mode="nomatch", expect_key="fake-jev-key")
+        before_other = len(self.log_entries())
+        other_archive = self.post_and_record(
+            3302,
+            "Order",
+            "Your parcel was delivered this morning.",
+            sender="Shop",
+        )
+        entries = self.wait_request_count(before_other + 1, timeout=30)
+        other_entries = entries[before_other:]
+        other_questions = [entry.get("question") or "" for entry in other_entries]
+        self.check(
+            bool(other_entries) and any("call them back" in q for q in other_questions),
+            "unrelated message from the same app asks the model",
+            f"question: {other_questions[-1][:180] if other_questions else '(no request)'!r}",
+        )
+        other_rule, other_slug, _, _ = self.wait_filing_by_rule(other_archive, "", timeout=8)
+        self.check(
+            other_rule != rule_id and other_slug != "delivery",
+            "unrelated message is not matched by the call-them-back rule",
+            f"unrelated message resolved to rule={other_rule!r} category={other_slug!r}",
+        )
+        self.snapshot("rule-screens-sentence-check")
+
+        # Prepare data a delete must clean up or preserve: a saved answer, a waiting entry,
+        # a filed classification and disclosure rows.
+        self.set_control(mode="forbidden", expect_key="fake-jev-key")
+        pending_archive = self.post_and_record(
+            3303,
+            "Notice",
+            "Please call them back after five.",
+            sender="Sam",
+        )
+        time.sleep(5)
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        rule_count_before = self.db(
+            f"SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '{TENANT}' AND series_id = "
+            f"'{self.rule_builder_rule['series']}';"
+        )
+        disclosures_before = self.db(
+            "SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        answers_before = self.db(
+            "SELECT COUNT(*) FROM semantic_decisions WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        pending_before = self.db(
+            "SELECT COUNT(*) FROM filing_pending WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        self.log(
+            f"before delete: versions={rule_count_before} disclosures={disclosures_before} "
+            f"saved_answers={answers_before} waiting={pending_before}"
+        )
+
+        # Open the saved rule and delete it from its menu with one confirmation.
+        self.open_rules_new()
+        rule_name = self.rule_builder_rule["name"]
+        patterns = [re.escape(rule_name), re.escape(sentence), r"call them back"]
+        if not self.tap_regex(patterns, self.dump_xml()):
+            self.snapshot("rule-screens-open-rule-miss", include_full_logcat=True)
+            raise CheckFailure(f"could not open saved rule {rule_name!r} from Rules list")
+        edit = self.wait_regex(r"Edit rule|Delete|Rename rule", 12)
+        if not edit:
+            self.snapshot("rule-screens-edit-miss", include_full_logcat=True)
+            raise CheckFailure("saved rule editor did not open")
+        if not self.tap_regex([r"\bMore\b", r"\bOptions\b", r"\bMenu\b", r"\bRule menu\b", r"more options", r"ellipsis"], edit):
+            self.snapshot("rule-screens-menu-miss", include_full_logcat=True)
+            raise CheckFailure("rule menu button not found on saved rule")
+        menu = self.wait_regex(r"Delete", 10)
+        self.require(bool(menu), "rule menu shows Delete", "saved rule menu has a Delete action")
+        self.snapshot("rule-screens-delete-menu")
+        if not self.tap_regex([r"^Delete( rule)?$", r"\bDelete\b"], menu):
+            raise CheckFailure("Delete action not found in rule menu")
+        confirm = self.wait_regex(r"Delete rule|Delete\?|cannot be undone|Are you sure", 10)
+        if not confirm:
+            self.snapshot("rule-screens-delete-confirm-miss", include_full_logcat=True)
+            raise CheckFailure("Delete confirmation did not appear")
+        self.snapshot("rule-screens-delete-confirm")
+        if not self.tap_regex([r"^Cancel$", r"^Keep", r"^Keep rule$"], confirm):
+            raise CheckFailure("Cancel button not found in Delete confirmation")
+        time.sleep(1.0)
+        still_there = self.db(
+            f"SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '{TENANT}' AND "
+            f"series_id = '{self.rule_builder_rule['series']}';"
+        )
+        self.check(still_there == rule_count_before, "Cancel keeps the rule", f"versions after Cancel: {still_there}")
+
+        # Reopen menu and confirm Delete.
+        edit = self.dump_xml()
+        if not self.tap_regex([r"\bMore\b", r"\bOptions\b", r"\bMenu\b", r"\bRule menu\b", r"more options"], edit):
+            raise CheckFailure("rule menu button not found after Cancel")
+        menu = self.wait_regex(r"Delete", 10)
+        if not self.tap_regex([r"^Delete( rule)?$", r"\bDelete\b"], menu):
+            raise CheckFailure("Delete action not found after Cancel")
+        confirm = self.wait_regex(r"Delete rule|Delete\?|cannot be undone|Are you sure", 10)
+        if not confirm:
+            self.snapshot("rule-screens-delete-confirm2-miss", include_full_logcat=True)
+            raise CheckFailure("Delete confirmation did not appear after Cancel")
+        # Pick the confirmation button, not the dialog title.
+        confirm_node = None
+        for node in self.nodes(confirm):
+            label = (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).strip()
+            if re.search(r"^(Delete|Delete rule)$", label, re.I):
+                confirm_node = node
+                break
+        if confirm_node is None:
+            if not self.tap_regex([r"^Delete( rule)?$"], confirm):
+                raise CheckFailure("confirm Delete button not found")
+        else:
+            self.tap_node(confirm_node)
+        gone = self.wait_until(
+            lambda x: x if self.xml_has_regex(x, r"Rules") and not self.xml_has_regex(x, r"call them back") else None,
+            15,
+            overlay=False,
+        )
+
+        rules_after = self.db(
+            f"SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '{TENANT}' AND "
+            f"series_id = '{self.rule_builder_rule['series']}';"
+        )
+        self.check(rules_after == "0", "Delete removes every version of the rule", f"versions left: {rules_after}")
+        answers_after = self.db(
+            "SELECT COUNT(*) FROM semantic_decisions WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        self.check(answers_after == "0", "Delete removes saved model answers", f"saved answers left: {answers_after}")
+        pending_after = self.db(
+            "SELECT COUNT(*) FROM filing_pending WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        self.check(pending_after == "0", "Delete removes waiting entries", f"waiting entries left: {pending_after}")
+        disclosures_after = self.db(
+            "SELECT COUNT(*) FROM ai_disclosures WHERE tenant_id = "
+            f"'{TENANT}' AND filter_rule_id = '{rule_id}';"
+        )
+        self.check(
+            int(disclosures_after) >= int(disclosures_before),
+            "Delete keeps the record of what was sent to the model",
+            f"disclosures before={disclosures_before} after={disclosures_after}",
+        )
+        classified = self.db(
+            "SELECT COALESCE(cat.slug, '') FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{match_archive}' AND c.superseded_at IS NULL "
+            "ORDER BY c.created_at DESC LIMIT 1;"
+        )
+        self.check(
+            classified == "delivery",
+            "Delete keeps filed messages where they are",
+            f"matched message category after delete: {classified!r}",
+        )
+        # After delete, no further model call is made for this rule or app.
+        self.set_control(mode="match", expect_key="fake-jev-key")
+        before_after_delete = len(self.log_entries())
+        self.post_and_record(3304, "After delete", "Please call them back tomorrow.", sender="Sam")
+        time.sleep(5)
+        self.check(
+            len(self.log_entries()) == before_after_delete,
+            "Delete stops model calls for the removed rule",
+            f"requests after delete: {len(self.log_entries()) - before_after_delete}",
+        )
+        self.snapshot("rule-screens-after-delete")
+        self.pass_check("rule screens checks complete", "call-them-back sentence and Delete verified")
+
     def run_groups(self, groups: list[str]) -> int:
         mapping = {
             "model-fake": self.group_model_fake,
             "model-real": self.group_model_real,
             "model-rollback": self.group_model_rollback,
+            "rule-screens": self.group_rule_screens,
         }
         for name in groups:
             if name not in mapping:
