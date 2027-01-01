@@ -54,6 +54,11 @@ export type ClassifiableCapture = Pick<
  * populates. That is also why a Gmail capture can still be filed on an amount or a merchant: the
  * pipeline extracted those from the body server-side, so the signal survives even though the body
  * itself never reaches the device.
+ *
+ * The sender follows the same rule. A notification envelope carries its sender in
+ * `attributes.sender` rather than the top-level field, so the normalizer derives a sender fact and
+ * the source column can be empty. Falling back to that fact is what lets a sender rule file a
+ * notification capture.
  */
 export function classificationItemFor(capture: ClassifiableCapture): Record<string, unknown> {
   const attributes: Record<string, string> = {};
@@ -65,11 +70,12 @@ export function classificationItemFor(capture: ClassifiableCapture): Record<stri
   // The retained subject is this device's own record of what arrived; the server column is a
   // normalized copy of the same thing. Either answers the field.
   const subject = capture.content?.subject ?? capture.source.subject;
+  const sender = capture.source.sender ?? capture.factValues.sender;
 
   return filterItem({
     attributes,
     ...(capture.content?.body === undefined ? {} : { body: capture.content.body }),
-    ...(capture.source.sender === undefined ? {} : { sender: capture.source.sender }),
+    ...(sender === undefined ? {} : { sender }),
     source: {
       ...(capture.source.applicationId === undefined
         ? {}

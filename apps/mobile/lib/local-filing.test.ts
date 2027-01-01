@@ -212,6 +212,58 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
     }
   });
 
+  it("files a notification capture whose sender exists only as a derived fact", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await store.runAsync(
+        `INSERT INTO source_items
+           (tenant_id, id, source, application_id, sender, subject, occurred_at, captured_at,
+            attributes, created_at, profile_id, archive_id)
+         VALUES (?, ?, 'notification', 'com.redsteadz.notificationfixture', NULL, ?, ?, ?,
+                 '{"sender":"Probe Sender"}', ?, ?, ?)`,
+        [TENANT, CAPTURE, "Rule test package", NOW, NOW, NOW, TENANT, CAPTURE],
+      );
+      await store.runAsync(
+        `INSERT INTO source_facts
+           (tenant_id, id, source_item_id, normalizer_version, ordinal, kind, certainty, value,
+            provenance, created_at, profile_id, archive_id)
+         VALUES (?, ?, ?, 1, 0, 'sender', 'certain', ?, '[{"field":"attributes.sender"}]', ?, ?, ?)`,
+        [
+          TENANT,
+          `fact-sender-${CAPTURE}`,
+          CAPTURE,
+          JSON.stringify("Probe Sender"),
+          NOW,
+          TENANT,
+          CAPTURE,
+        ],
+      );
+      const deliveries = await createLocalCategory(store, TENANT, {
+        slug: "probe-deliveries",
+        name: "Probe Deliveries",
+      });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "ProbeRule", intent: "sent by Probe Sender", categoryId: deliveries.id },
+        () => NOW,
+      );
+
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const rows = await classificationRows(store);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: deliveries.id,
+        filter_rule_id: saved.rule.id,
+        origin: "device",
+        superseded_at: null,
+      });
+    } finally {
+      close();
+    }
+  });
+
   it("re-files when a rule changes and withdraws when its newest revision is disabled", async () => {
     const { close, store } = localStoreDouble();
     shared.store = store;
