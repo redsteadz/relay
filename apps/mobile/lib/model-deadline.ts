@@ -6,6 +6,8 @@
  * could still hold a filing pass for minutes. This keeps one abort signal alive through the body
  * read and races both halves against the same timeout.
  */
+import { logMobileError } from "./observability";
+
 export type DeadlineRace<T> =
   { kind: "ok"; value: T } | { kind: "error"; error: unknown } | { kind: "aborted" };
 
@@ -54,10 +56,23 @@ export class ModelDeadline {
   }
 
   cancel(response: Response): void {
+    const body = response.body;
+    // No body means nothing to release, which is a normal outcome, not a failure.
+    if (body === null) return;
+    const failure = (error: unknown): void => {
+      // Cancel can fail when the body was already consumed or locked. Nothing can be recovered
+      // from a body being thrown away after an abort, but its rejection must stay observable rather
+      // than vanishing into an empty catch.
+      logMobileError("model.response_body_cancel_failed", error, {
+        code: "MODEL_BODY_CANCEL_FAILED",
+        integration: "device-semantic",
+        operation: "cancelResponseBody",
+      });
+    };
     try {
-      void response.body?.cancel().catch(() => undefined);
-    } catch {
-      // A body already consumed or locked has nothing left to release.
+      void body.cancel().then(() => undefined, failure);
+    } catch (error: unknown) {
+      failure(error);
     }
   }
 

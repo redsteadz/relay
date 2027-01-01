@@ -95,6 +95,16 @@ describe("deciding on the device", () => {
     const fetcher = vi.fn().mockResolvedValue(reply("no-match", 0.9));
     await evaluateDeviceSemanticClause(clause(), ITEM, CONFIG, { fetcher });
     expect(fetcher.mock.calls[0]?.[0]).toBe("http://192.168.1.10:11434/v1/chat/completions");
+    expect((fetcher.mock.calls[0]?.[1] as RequestInit).redirect).toBe("error");
+  });
+
+  it("refuses a redirect instead of following it to another address", async () => {
+    const result = await evaluateDeviceSemanticClause(clause(), ITEM, CONFIG, {
+      fetcher: () => Promise.reject(new TypeError("unexpected redirect")),
+    });
+    expect(result.decision).toBe("undecided");
+    expect(result.refusal).toBe("endpoint-unreachable");
+    expect(result.disclosure?.host).toBe("192.168.1.10");
   });
 
   // A local server usually wants no credential, and an unexpected empty bearer is a good way to be
@@ -147,16 +157,26 @@ describe("what leaves the device", () => {
     expect(user).toContain("[redacted:");
   });
 
-  // A field the clause did not ask for is never disclosed, whatever the item holds.
-  it("sends only the fields the clause allowed", async () => {
+  // Every model clause gets the message's sender, subject and body, plus any other field it names.
+  // A rule compiled with only sender in its allowlist still gets the message text instead of
+  // guessing from the sender alone.
+  it("always sends sender, subject and body plus any field the clause names", async () => {
     const body = await sentBody(
-      { ...ITEM, body: "a body nobody asked for" },
-      { allowedFields: ["subject"] },
+      { ...ITEM, attributes: { merchant: "Corner Market" }, body: "a body that matters" },
+      { allowedFields: ["attributes.merchant"] },
     );
-    const user = body.messages[1]?.content ?? "";
-    expect(user).not.toContain("a body nobody asked for");
-    expect(user).not.toContain("offers@courier.example");
-    expect(user).toContain("subject");
+    const user = JSON.parse(body.messages[1]?.content ?? "{}") as {
+      untrustedSourceData: { field: string }[];
+    };
+    expect(user.untrustedSourceData.map((entry) => entry.field)).toEqual([
+      "sender",
+      "subject",
+      "body",
+      "attributes.merchant",
+    ]);
+    expect(body.messages[1]?.content).toContain("a body that matters");
+    // The sender is still redacted by the shared disclosure function.
+    expect(body.messages[1]?.content).not.toContain("offers@courier.example");
   });
 
   // The question and the captured content are separated by JSON encoding, so content cannot
@@ -204,10 +224,31 @@ describe("every failure leaves the capture alone", () => {
       "endpoint-unreachable",
     ],
     [
-      "a refusing endpoint",
+      "a refusing endpoint with a bad key",
       () => Promise.resolve(new Response("nope", { status: 401 })),
-      "rejected",
+      "bad-key",
     ],
+    [
+      "an endpoint forbidding access",
+      () => Promise.resolve(new Response("nope", { status: 403 })),
+      "forbidden",
+    ],
+    [
+      "an endpoint out of credit",
+      () => Promise.resolve(new Response("nope", { status: 402 })),
+      "no-credit",
+    ],
+    [
+      "a rate-limited endpoint",
+      () => Promise.resolve(new Response("nope", { status: 429 })),
+      "rate-limited",
+    ],
+    [
+      "an address or model not found",
+      () => Promise.resolve(new Response("nope", { status: 404 })),
+      "wrong-address-or-model",
+    ],
+    ["a server error", () => Promise.resolve(new Response("nope", { status: 500 })), "rejected"],
     [
       "a non-JSON reply",
       () => Promise.resolve(new Response("not json", { status: 200 })),

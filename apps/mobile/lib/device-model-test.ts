@@ -27,6 +27,7 @@ import {
   systemOneRequestBody,
 } from "@relay/domain";
 
+import { modelHttpFailure, type ModelHttpFailure } from "./model-http-failure";
 import { ModelDeadline } from "./model-deadline";
 
 const TEST_CLAUSE: NonNullable<FilterPlan["semantic"]> = {
@@ -37,21 +38,14 @@ const TEST_CLAUSE: NonNullable<FilterPlan["semantic"]> = {
 
 const TEST_ITEM = { subject: "Relay connection test" };
 
-const TEST_DISCLOSURE: SemanticDisclosure = minimizeSemanticDisclosure(TEST_CLAUSE, TEST_ITEM);
+const TEST_DISCLOSURE: SemanticDisclosure = minimizeSemanticDisclosure(TEST_CLAUSE, TEST_ITEM, {
+  includeModelBaseFields: true,
+});
 
 export const DEVICE_MODEL_TEST_TIMEOUT_MS = 8_000;
 
 export type DeviceModelTestFailure =
-  | "bad-key"
-  | "forbidden"
-  | "invalid-config"
-  | "invalid-response"
-  | "no-credit"
-  | "rate-limited"
-  | "rejected"
-  | "timed-out"
-  | "unreachable"
-  | "wrong-address-or-model";
+  ModelHttpFailure | "invalid-config" | "invalid-response" | "timed-out" | "unreachable";
 
 export type DeviceModelTestResult =
   | { durationMs: number; status: "ready" }
@@ -73,19 +67,6 @@ function failure(
     reason,
     status: "failed",
   };
-}
-
-function httpFailure(status: number): DeviceModelTestFailure {
-  if (status === 401) return "bad-key";
-  // 403 is not the same as a rejected key: the key may be valid but not allowed to use this model,
-  // or the provider or a proxy may be blocking the request.
-  if (status === 403) return "forbidden";
-  if (status === 402) return "no-credit";
-  if (status === 429) return "rate-limited";
-  if (status === 400 || status === 404 || status === 405 || status === 422) {
-    return "wrong-address-or-model";
-  }
-  return "rejected";
 }
 
 /**
@@ -130,6 +111,8 @@ export async function testDeviceSemanticModel(
           ...(settings.apiKey === undefined ? {} : { authorization: `Bearer ${settings.apiKey}` }),
         },
         method: "POST",
+        // A redirect could send the synthetic message to an address Relay never checked.
+        redirect: "error",
         signal: deadline.signal,
       }),
     );
@@ -143,7 +126,7 @@ export async function testDeviceSemanticModel(
     if (!response.ok) {
       deadline.cancel(response);
       // The status already answers the test; a failed cleanup changes nothing.
-      return failure(startedAt, httpFailure(response.status), response.status);
+      return failure(startedAt, modelHttpFailure(response.status), response.status);
     }
 
     const reply = await deadline.race(() => response.text());

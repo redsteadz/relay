@@ -118,9 +118,10 @@ because the device is on that network and a request its owner configured is not 
 Embedded credentials, query strings and fragments stay refused on both paths. The strict policy is
 unchanged for every server-side caller.
 
-The configured endpoint receives only semantic-clause allowlisted fields after redaction. Relay stores disclosure
-metadata, not model prompts containing raw source bodies. Source content is delimited as data and
-cannot choose tools or action configuration.
+The configured endpoint receives only semantic-clause allowlisted fields after redaction; on the
+device model path that always includes sender, subject and body plus any field the clause names.
+Relay stores disclosure metadata, not model prompts containing raw source bodies. Source content is
+delimited as data and cannot choose tools or action configuration.
 
 Minimization is pure and happens before any credential is loaded, and a deterministic rejection ends
 evaluation without contacting a provider at all. Disclosed values have control and format characters

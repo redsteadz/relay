@@ -47,6 +47,7 @@ describe("testing a configured model", () => {
     const result = await testDeviceSemanticModel(CHAT_CONFIG, { fetcher });
     expect(result.status).toBe("ready");
     expect(fetcher.mock.calls[0]?.[0]).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect((fetcher.mock.calls[0]?.[1] as RequestInit).redirect).toBe("error");
     const body = JSON.parse((fetcher.mock.calls[0]?.[1] as RequestInit).body as string) as {
       messages: unknown[];
       model: string;
@@ -97,6 +98,15 @@ describe("testing a configured model", () => {
         fetcher: () => Promise.resolve(new Response("denied", { status })),
       });
       expect(result).toMatchObject({ httpStatusCode: status, reason, status: "failed" });
+    }
+  });
+
+  it("refuses a redirect to another address as a failure", async () => {
+    for (const config of [CHAT_CONFIG, DECISION_CONFIG]) {
+      const fetcher = vi.fn().mockRejectedValue(new TypeError("unexpected redirect"));
+      const result = await testDeviceSemanticModel(config, { fetcher });
+      expect((fetcher.mock.calls[0]?.[1] as RequestInit).redirect).toBe("error");
+      expect(result).toMatchObject({ reason: "unreachable", status: "failed" });
     }
   });
 

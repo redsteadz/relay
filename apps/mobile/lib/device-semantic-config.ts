@@ -83,11 +83,23 @@ export async function readDeviceSemanticConfig(
   return stamped;
 }
 
+/** Origin of a configured address, used to tell the same endpoint from a new one. */
+function endpointOrigin(baseUrl: string): string | undefined {
+  try {
+    const url = new URL(baseUrl);
+    return `${url.protocol}//${url.host}`.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Validates before storing, so an endpoint that could never be used is refused at the point of entry.
  *
- * Saving a model starts a new activeSince boundary unless the caller explicitly carries one or has
- * agreed to existing messages, so changing the endpoint cannot silently send the old archive to it.
+ * Saving a model on the same host keeps both existing boundaries: a key fix or model change does
+ * not move the "new messages" start time or clear the reader's older-messages choice. Saving to a
+ * new host starts a new activeSince boundary and drops the agreement, so changing the endpoint
+ * cannot silently send the old archive to it. A caller that explicitly agrees sets allowExisting.
  */
 export async function writeDeviceSemanticConfig(
   tenantId: string,
@@ -95,11 +107,28 @@ export async function writeDeviceSemanticConfig(
   now: () => string = () => new Date().toISOString(),
 ): Promise<DeviceSemanticConfig> {
   const parsed = deviceSemanticConfigSchema.parse(config);
-  const allowExisting = parsed.allowExisting === true;
-  const stored: DeviceSemanticConfig = allowExisting
-    ? { ...parsed, allowExisting: true }
-    : { ...parsed, activeSince: parsed.activeSince ?? now() };
-  if (allowExisting) delete stored.activeSince;
+  const previous = await readDeviceSemanticConfig(tenantId, now);
+  const sameHost =
+    previous !== undefined &&
+    endpointOrigin(previous.baseUrl) !== undefined &&
+    endpointOrigin(previous.baseUrl) === endpointOrigin(parsed.baseUrl);
+
+  let stored: DeviceSemanticConfig;
+  if (parsed.allowExisting === true) {
+    stored = { ...parsed, allowExisting: true };
+    delete stored.activeSince;
+  } else if (sameHost && previous !== undefined && parsed.allowExisting !== false) {
+    if (previous.allowExisting === true) {
+      stored = { ...parsed, allowExisting: true };
+      delete stored.activeSince;
+    } else {
+      stored = { ...parsed, activeSince: previous.activeSince ?? parsed.activeSince ?? now() };
+      delete stored.allowExisting;
+    }
+  } else {
+    stored = { ...parsed, activeSince: parsed.activeSince ?? now() };
+    delete stored.allowExisting;
+  }
   await writeRaw(deviceSemanticConfigKey(tenantId), JSON.stringify(stored));
   return stored;
 }

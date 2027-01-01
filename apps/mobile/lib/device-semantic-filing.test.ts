@@ -163,6 +163,30 @@ describe("resolving what the deterministic pass could not decide", () => {
     }
   });
 
+  it.each([
+    [401, "bad-key"],
+    [403, "forbidden"],
+    [402, "no-credit"],
+    [429, "rate-limited"],
+    [404, "wrong-address-or-model"],
+    [500, "rejected"],
+  ])("records HTTP %i as the specific reason %s", async (status, reason) => {
+    const { close, store: database } = store();
+    try {
+      await resolveAwaitingModel(pendingFor(), [semanticRule()], {
+        config: CONFIG,
+        database,
+        fetcher: () => Promise.resolve(new Response("refused", { status })),
+        tenantId: TENANT,
+      });
+      const [row] = await deviceDisclosures(database, TENANT);
+      expect(row?.failure_reason).toBe(reason);
+      expect(row?.disclosed).toBe(1);
+    } finally {
+      close();
+    }
+  });
+
   it("asks nothing and discloses nothing when no endpoint is configured", async () => {
     const { close, store: database } = store();
     try {

@@ -20,7 +20,12 @@
  */
 
 import { ingressEnvelopeSchema } from "@relay/contracts";
-import { referencedFilterFields, type ClassifiableRule, type FilterDecision } from "@relay/domain";
+import {
+  referencedFilterFields,
+  type ClassifiableRule,
+  type FilterDecision,
+  type SemanticDecisionAnswer,
+} from "@relay/domain";
 
 import {
   classificationPass,
@@ -342,13 +347,13 @@ function semanticKey(sourceItemId: string, filterRuleId: string): string {
 }
 
 function mergeDecisions(
-  base: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
-  addition: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
-): Map<string, Map<string, FilterDecision>> {
-  const merged = new Map<string, Map<string, FilterDecision>>();
+  base: ReadonlyMap<string, ReadonlyMap<string, SemanticDecisionAnswer>>,
+  addition: ReadonlyMap<string, ReadonlyMap<string, SemanticDecisionAnswer>>,
+): Map<string, Map<string, SemanticDecisionAnswer>> {
+  const merged = new Map<string, Map<string, SemanticDecisionAnswer>>();
   for (const source of [base, addition]) {
     for (const [sourceItemId, byRule] of source) {
-      const rules = merged.get(sourceItemId) ?? new Map<string, FilterDecision>();
+      const rules = merged.get(sourceItemId) ?? new Map<string, SemanticDecisionAnswer>();
       for (const [filterRuleId, decision] of byRule) rules.set(filterRuleId, decision);
       merged.set(sourceItemId, rules);
     }
@@ -356,24 +361,68 @@ function mergeDecisions(
   return merged;
 }
 
+/** Turns a resolution result into the answers the classification walk reads. */
+function answersFromResolution(resolved: {
+  decisions: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>;
+  notSure?: ReadonlyMap<string, ReadonlyMap<string, { confidence: number }>>;
+}): {
+  answers: Map<string, Map<string, SemanticDecisionAnswer>>;
+  confidences: Map<string, number>;
+} {
+  const answers = new Map<string, Map<string, SemanticDecisionAnswer>>();
+  const confidences = new Map<string, number>();
+  for (const [sourceItemId, byRule] of resolved.decisions) {
+    for (const [filterRuleId, decision] of byRule) {
+      const confidence = resolved.notSure?.get(sourceItemId)?.get(filterRuleId)?.confidence;
+      const entry = answers.get(sourceItemId) ?? new Map<string, SemanticDecisionAnswer>();
+      if (confidence === undefined) {
+        entry.set(filterRuleId, decision);
+      } else {
+        entry.set(filterRuleId, "not-sure");
+        confidences.set(semanticKey(sourceItemId, filterRuleId), confidence);
+      }
+      answers.set(sourceItemId, entry);
+    }
+  }
+  for (const [sourceItemId, byRule] of resolved.notSure ?? []) {
+    for (const [filterRuleId, answer] of byRule) {
+      if (answers.get(sourceItemId)?.has(filterRuleId) === true) continue;
+      const entry = answers.get(sourceItemId) ?? new Map<string, SemanticDecisionAnswer>();
+      entry.set(filterRuleId, "not-sure");
+      answers.set(sourceItemId, entry);
+      confidences.set(semanticKey(sourceItemId, filterRuleId), answer.confidence);
+    }
+  }
+  return { answers, confidences };
+}
+
 function rememberedDecisions(saved: readonly StoredSemanticDecision[]): {
   attemptTimes: Map<string, string>;
-  decisions: Map<string, Map<string, FilterDecision>>;
+  decisions: Map<string, Map<string, SemanticDecisionAnswer>>;
   models: Map<string, string>;
+  notSureConfidence: Map<string, number>;
 } {
   const attemptTimes = new Map<string, string>();
-  const decisions = new Map<string, Map<string, FilterDecision>>();
+  const decisions = new Map<string, Map<string, SemanticDecisionAnswer>>();
   const models = new Map<string, string>();
+  const notSureConfidence = new Map<string, number>();
   for (const row of saved) {
     const key = semanticKey(row.sourceItemId, row.filterRuleId);
     attemptTimes.set(key, row.updatedAt);
     if (row.model !== null) models.set(key, row.model);
+    if (row.notSureConfidence !== null) {
+      const byRule = decisions.get(row.sourceItemId) ?? new Map<string, SemanticDecisionAnswer>();
+      byRule.set(row.filterRuleId, "not-sure");
+      decisions.set(row.sourceItemId, byRule);
+      notSureConfidence.set(key, row.notSureConfidence);
+      continue;
+    }
     if (row.decision === "undecided") continue;
-    const byRule = decisions.get(row.sourceItemId) ?? new Map<string, FilterDecision>();
+    const byRule = decisions.get(row.sourceItemId) ?? new Map<string, SemanticDecisionAnswer>();
     byRule.set(row.filterRuleId, row.decision);
     decisions.set(row.sourceItemId, byRule);
   }
-  return { attemptTimes, decisions, models };
+  return { attemptTimes, decisions, models, notSureConfidence };
 }
 
 /**
@@ -464,6 +513,7 @@ async function fileProfile(
   const remembered = rememberedDecisions(saved);
   let semanticDecisions = new Map(remembered.decisions);
   const semanticModels = new Map(remembered.models);
+  const notSureConfidence = new Map(remembered.notSureConfidence);
   let semanticModel: string | undefined;
   const first = classificationPass(
     profile.captures,
@@ -474,7 +524,7 @@ async function fileProfile(
   let withdrawals = first.withdrawals;
   let pending = first.pending;
   let filed = first.filed;
-  let notSure = new Map<string, Map<string, { confidence: number }>>();
+  let notSureEntries = first.notSure;
 
   const eligiblePending = pending.filter((entry) =>
     modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility),
@@ -491,27 +541,36 @@ async function fileProfile(
           tenantId: profileId,
         },
       );
-      if (resolved.evaluated > 0) {
+      if (
+        resolved.evaluated > 0 ||
+        resolved.decisions.size > 0 ||
+        (resolved.notSure?.size ?? 0) > 0
+      ) {
+        const converted = answersFromResolution(resolved);
         try {
           await recordSemanticDecisionAnswers(database, profileId, resolved.decisions, {
             model: config.model,
+            notSure: resolved.notSure,
           });
         } catch {
           // Already logged. The answers still apply to this pass; the next pass will ask again
           // only if this write failed, because the capture is not marked unless its pass settled.
         }
-        semanticDecisions = mergeDecisions(semanticDecisions, resolved.decisions);
-        for (const [sourceItemId, byRule] of resolved.decisions) {
+        semanticDecisions = mergeDecisions(semanticDecisions, converted.answers);
+        for (const [sourceItemId, byRule] of converted.answers) {
           for (const filterRuleId of byRule.keys()) {
             semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
           }
         }
-        notSure = resolved.notSure ?? new Map();
+        for (const [key, confidence] of converted.confidences) {
+          notSureConfidence.set(key, confidence);
+        }
         const full = classificationPass(profile.captures, rules, semanticDecisions);
         writes = full.writes;
         withdrawals = full.withdrawals;
         pending = full.pending;
         filed = full.filed;
+        notSureEntries = full.notSure;
       }
     } catch (error: unknown) {
       logMobileError("background.local_filing_semantic_failed", error, {
@@ -522,34 +581,31 @@ async function fileProfile(
     }
   }
 
-  // A low-confidence model answer is a result, not a request to keep waiting: settle that question
-  // so the same rule set does not ask it again, and write an Unfiled semantic row with the model's
-  // confidence and the fixed "Not sure" rationale only when no other rule files the capture. A rule
-  // change reopens it. A failed request has no notSure entry, so its question stays pending for the
-  // next pass and a later model match can still take over.
+  // A low-confidence model answer is a settled result, not a request to keep waiting: it is stored
+  // as a not-sure decision so it is not asked again while a later rule waits, and an Unfiled
+  // semantic row with the model's confidence and the fixed "Not sure" rationale is written only
+  // when no rule files the capture and no rule is still pending. A rule change reopens it. A failed
+  // request has no not-sure answer, so its rule stays pending for the next pass and a later model
+  // match can still take over.
   const notSureWrites: LocalClassificationWrite[] = [];
-  if (notSure.size > 0) {
-    const remainingPending: AwaitingModel[] = [];
-    for (const entry of pending) {
-      const answer = notSure.get(entry.capture.sourceItemId)?.get(entry.filterRuleId);
-      if (answer === undefined) {
-        remainingPending.push(entry);
-        continue;
-      }
-      if (filed.has(entry.capture.sourceItemId)) continue;
-      const key = semanticKey(entry.capture.sourceItemId, entry.filterRuleId);
-      const model = semanticModel ?? semanticModels.get(key);
-      notSureWrites.push({
-        categoryId: undefined,
-        confidence: answer.confidence,
-        filterRuleId: entry.filterRuleId,
-        method: "semantic",
-        ...(model === undefined ? {} : { model }),
-        rationale: NOT_SURE_RATIONALE,
-        sourceItemId: entry.capture.sourceItemId,
-      });
-    }
-    pending = remainingPending;
+  const notSureWritten = new Set<string>();
+  for (const entry of notSureEntries) {
+    const sourceItemId = entry.capture.sourceItemId;
+    if (filed.has(sourceItemId) || notSureWritten.has(sourceItemId)) continue;
+    const key = semanticKey(sourceItemId, entry.filterRuleId);
+    const confidence = notSureConfidence.get(key);
+    if (confidence === undefined) continue;
+    notSureWritten.add(sourceItemId);
+    const model = semanticModel ?? semanticModels.get(key);
+    notSureWrites.push({
+      categoryId: undefined,
+      confidence,
+      filterRuleId: entry.filterRuleId,
+      method: "semantic",
+      ...(model === undefined ? {} : { model }),
+      rationale: NOT_SURE_RATIONALE,
+      sourceItemId,
+    });
   }
 
   let result: { changed: number; failed: number } = { changed: 0, failed: 0 };

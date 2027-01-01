@@ -318,9 +318,10 @@ export async function saveLocalFilterRule(
     const createdAt = now();
     const supportedPredicates = compilation.supportedPredicates;
     const unsupportedClauses = compilation.unsupportedClauses;
-    // A revision with the same plan asks the model the same question: carry settled answers to
-    // the new rule id so pause, enable and rename do not re-ask or send anything. An edited plan
-    // copies nothing, and an undecided attempt stays an attempt rather than becoming an answer.
+    // A revision with the same plan asks the model the same question: carry settled answers,
+    // including below-threshold answers, to the new rule id so pause, enable and rename do not
+    // re-ask or send anything. An edited plan copies nothing, and a failed undecided attempt stays
+    // an attempt rather than becoming an answer.
     const copyPreviousDecisions =
       previous !== undefined && JSON.stringify(previous.plan) === JSON.stringify(compilation.plan);
 
@@ -352,13 +353,15 @@ export async function saveLocalFilterRule(
       if (copyPreviousDecisions && previous !== undefined) {
         await transaction.runAsync(
           `INSERT OR IGNORE INTO semantic_decisions (
-             tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id
+             tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id,
+             not_sure, confidence
            )
-           SELECT tenant_id, source_item_id, ?, decision, model, updated_at, profile_id
+           SELECT tenant_id, source_item_id, ?, decision, model, updated_at, profile_id,
+                  not_sure, confidence
              FROM semantic_decisions
             WHERE tenant_id = ?
               AND filter_rule_id = ?
-              AND decision IN ('match', 'no-match')`,
+              AND (decision IN ('match', 'no-match') OR not_sure = 1)`,
           [id, tenantId, previous.id],
         );
       }

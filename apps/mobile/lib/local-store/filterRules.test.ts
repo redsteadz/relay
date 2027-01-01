@@ -187,16 +187,28 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
         { name: "Receipts", intent: "Does this message contain a receipt?" },
         () => NOW,
       );
-      for (const [sourceItemId, decision] of [
-        ["source-1", "match"],
-        ["source-2", "no-match"],
-        ["source-3", "undecided"],
+      for (const [sourceItemId, decision, notSure, confidence] of [
+        ["source-1", "match", 0, null],
+        ["source-2", "no-match", 0, null],
+        ["source-3", "undecided", 0, null],
+        ["source-4", "undecided", 1, 0.6],
       ] as const) {
         await store.runAsync(
           `INSERT INTO semantic_decisions
-             (tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [TENANT, sourceItemId, first.rule.id, decision, "synthetic-model", NOW, TENANT],
+             (tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id,
+              not_sure, confidence)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            TENANT,
+            sourceItemId,
+            first.rule.id,
+            decision,
+            "synthetic-model",
+            NOW,
+            TENANT,
+            notSure,
+            confidence,
+          ],
         );
       }
 
@@ -212,12 +224,14 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
         () => "2027-01-01T11:00:00.000Z",
       );
       const copied = await store.getAllAsync<{
+        confidence: number | null;
         decision: string;
         model: string | null;
+        not_sure: number;
         source_item_id: string;
         updated_at: string;
       }>(
-        `SELECT source_item_id, decision, model, updated_at
+        `SELECT source_item_id, decision, model, not_sure, confidence, updated_at
            FROM semantic_decisions
           WHERE tenant_id = ? AND filter_rule_id = ?
           ORDER BY source_item_id ASC`,
@@ -225,15 +239,27 @@ describe.skipIf(sqlite === undefined)("local filter rules", () => {
       );
       expect(copied).toEqual([
         {
+          confidence: null,
           decision: "match",
           model: "synthetic-model",
+          not_sure: 0,
           source_item_id: "source-1",
           updated_at: NOW,
         },
         {
+          confidence: null,
           decision: "no-match",
           model: "synthetic-model",
+          not_sure: 0,
           source_item_id: "source-2",
+          updated_at: NOW,
+        },
+        {
+          confidence: 0.6,
+          decision: "undecided",
+          model: "synthetic-model",
+          not_sure: 1,
+          source_item_id: "source-4",
           updated_at: NOW,
         },
       ]);

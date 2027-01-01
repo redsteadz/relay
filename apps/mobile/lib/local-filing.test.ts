@@ -2334,5 +2334,153 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         close();
       }
     });
+
+    async function twoModelRules() {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      await insertCapture(store);
+      shared.getArchiveEnvelopes.mockResolvedValue([envelopeItem(CAPTURE)]);
+      shared.readConfig.mockResolvedValue(MODEL_CONFIG);
+      const categoryA = await createLocalCategory(store, TENANT, { slug: "cat-a", name: "Cat A" });
+      const categoryB = await createLocalCategory(store, TENANT, { slug: "cat-b", name: "Cat B" });
+      const ruleA = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Alpha", intent: "Does this message contain a receipt?", categoryId: categoryA.id },
+        () => NOW,
+      );
+      const ruleB = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Beta", intent: "Does this message mention a friend?", categoryId: categoryB.id },
+        () => NOW,
+      );
+      return { categoryA, categoryB, close, ruleA: ruleA.rule.id, ruleB: ruleB.rule.id, store };
+    }
+
+    it("asks the next model rule when the first is unsure and files by the second", async () => {
+      const { categoryB, close, ruleA, store } = await twoModelRules();
+      try {
+        const asked: string[] = [];
+        shared.resolveAwaitingModel.mockImplementation(
+          (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+            const decisions = new Map<string, Map<string, "match" | "no-match" | "undecided">>();
+            const notSure = new Map<string, Map<string, { confidence: number }>>();
+            for (const entry of pending) {
+              const isA = entry.filterRuleId === ruleA;
+              asked.push(isA ? "A" : "B");
+              const byRule =
+                decisions.get(entry.capture.sourceItemId) ??
+                new Map<string, "match" | "no-match" | "undecided">();
+              if (isA) {
+                byRule.set(entry.filterRuleId, "undecided");
+                const unsure =
+                  notSure.get(entry.capture.sourceItemId) ??
+                  new Map<string, { confidence: number }>();
+                unsure.set(entry.filterRuleId, { confidence: 0.6 });
+                notSure.set(entry.capture.sourceItemId, unsure);
+              } else {
+                byRule.set(entry.filterRuleId, "match");
+              }
+              decisions.set(entry.capture.sourceItemId, byRule);
+            }
+            return Promise.resolve({ decisions, evaluated: pending.length, notSure });
+          },
+        );
+        await runLocalFilingPass();
+        expect(asked).toEqual(["A", "B"]);
+        expect(await currentCategory(store)).toBe(categoryB.id);
+        expect(
+          await store.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+            [TENANT, CAPTURE],
+          ),
+        ).toEqual({ count: 0 });
+        expect(
+          await store.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM semantic_decisions WHERE filter_rule_id = ? AND not_sure = 1",
+            [ruleA],
+          ),
+        ).toEqual({ count: 1 });
+
+        shared.resolveAwaitingModel.mockClear();
+        await runLocalFilingPass();
+        expect(shared.resolveAwaitingModel).not.toHaveBeenCalled();
+      } finally {
+        close();
+      }
+    });
+
+    it("does not ask an unsure rule again while the next rule waits", async () => {
+      const { categoryB, close, ruleA, ruleB, store } = await twoModelRules();
+      try {
+        const calls: string[][] = [];
+        shared.resolveAwaitingModel.mockImplementation(
+          (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+            calls.push(pending.map((entry) => (entry.filterRuleId === ruleA ? "A" : "B")));
+            const decisions = new Map<string, Map<string, "match" | "no-match" | "undecided">>();
+            const notSure = new Map<string, Map<string, { confidence: number }>>();
+            if (calls.length === 1) {
+              // A answers below threshold; B's request fails and stays pending.
+              decisions.set(CAPTURE, new Map([[ruleA, "undecided" as const]]));
+              notSure.set(CAPTURE, new Map([[ruleA, { confidence: 0.6 }]]));
+              return Promise.resolve({ decisions, evaluated: 2, notSure });
+            }
+            decisions.set(CAPTURE, new Map([[ruleB, "match" as const]]));
+            return Promise.resolve({ decisions, evaluated: 1, notSure });
+          },
+        );
+
+        await runLocalFilingPass();
+        expect(calls).toEqual([["A", "B"]]);
+        const waiting = await store.getAllAsync<{ filter_rule_id: string }>(
+          "SELECT filter_rule_id FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          [TENANT, CAPTURE],
+        );
+        expect(waiting).toEqual([{ filter_rule_id: ruleB }]);
+
+        await runLocalFilingPass();
+        expect(calls[1]).toEqual(["B"]);
+        expect(await currentCategory(store)).toBe(categoryB.id);
+      } finally {
+        close();
+      }
+    });
+
+    it("does not let a failing model rule block a later model rule", async () => {
+      const { categoryA, categoryB, close, ruleA, ruleB, store } = await twoModelRules();
+      try {
+        const calls: string[][] = [];
+        shared.resolveAwaitingModel.mockImplementation(
+          (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+            calls.push(pending.map((entry) => (entry.filterRuleId === ruleA ? "A" : "B")));
+            const decisions = new Map<string, Map<string, "match" | "no-match" | "undecided">>();
+            if (calls.length === 1) {
+              // A fails; B still answers and files.
+              decisions.set(CAPTURE, new Map([[ruleB, "match" as const]]));
+              return Promise.resolve({ decisions, evaluated: 1 });
+            }
+            decisions.set(CAPTURE, new Map([[ruleA, "match" as const]]));
+            return Promise.resolve({ decisions, evaluated: 1 });
+          },
+        );
+
+        await runLocalFilingPass();
+        expect(calls[0]).toEqual(["A", "B"]);
+        expect(await currentCategory(store)).toBe(categoryB.id);
+        expect(
+          await store.getAllAsync<{ filter_rule_id: string }>(
+            "SELECT filter_rule_id FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+            [TENANT, CAPTURE],
+          ),
+        ).toEqual([{ filter_rule_id: ruleA }]);
+
+        await runLocalFilingPass();
+        expect(calls[1]).toEqual(["A"]);
+        expect(await currentCategory(store)).toBe(categoryA.id);
+      } finally {
+        close();
+      }
+    });
   });
 });

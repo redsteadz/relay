@@ -27,6 +27,7 @@ import {
   type FilterPlan,
   type SemanticDisclosure,
 } from "@relay/contracts";
+import { modelHttpFailure, type ModelHttpFailure } from "./model-http-failure";
 import { ModelDeadline } from "./model-deadline";
 import {
   MAX_SEMANTIC_RESPONSE_BYTES,
@@ -48,9 +49,9 @@ export type DeviceSemanticRefusal =
   | "endpoint-unreachable"
   | "invalid-response"
   | "not-configured"
-  | "rejected"
   | "response-too-large"
-  | "timed-out";
+  | "timed-out"
+  | ModelHttpFailure;
 
 export type DeviceSemanticResult = {
   decision: FilterDecision;
@@ -97,9 +98,11 @@ export async function evaluateDeviceSemanticClause(
   const endpoint = parseSemanticBaseUrl(settings.baseUrl, { allowLocalNetwork: true });
   if (endpoint === undefined) return undecided("endpoint-invalid");
 
-  // Minimization happens once, before either protocol sees anything. What leaves the device is
-  // decided by the clause's allowlist and the redactions, never by the wire format.
-  const disclosure = minimizeSemanticDisclosure(clause, item);
+  // Minimization happens once, before either protocol sees anything. A model clause always gets
+  // sender, subject and body in addition to any field it names, even when a saved plan's allowlist
+  // names only one of them: a question about a message from someone cannot be answered from the
+  // sender alone. What leaves the device is still bounded and redacted by the shared function.
+  const disclosure = minimizeSemanticDisclosure(clause, item, { includeModelBaseFields: true });
   const systemOne = settings.protocol === "system-one";
   const body = systemOne
     ? systemOneRequestBody(clause, disclosure, { model: settings.model })
@@ -126,6 +129,8 @@ export async function evaluateDeviceSemanticClause(
           ...(settings.apiKey === undefined ? {} : { authorization: `Bearer ${settings.apiKey}` }),
         },
         method: "POST",
+        // A redirect could send captured text to an address Relay never checked.
+        redirect: "error",
         signal: deadline.signal,
       }),
     );
@@ -142,7 +147,7 @@ export async function evaluateDeviceSemanticClause(
     deadline.watchBody(response);
     if (!response.ok) {
       deadline.cancel(response);
-      return { ...undecided("rejected"), disclosure: sent };
+      return { ...undecided(modelHttpFailure(response.status)), disclosure: sent };
     }
 
     const reply = await deadline.race(() => response.text());
@@ -209,6 +214,8 @@ export async function evaluateDeviceSemanticClause(
  */
 export function deviceSemanticRefusalExplanation(refusal: DeviceSemanticRefusal): string {
   switch (refusal) {
+    case "bad-key":
+      return "Your model rejected the key (401). Check the key saved on this phone.";
     case "endpoint-invalid":
       return "That model address cannot be used. It needs a host Relay can reach, no query string, and no username or password in the URL.";
     case "endpoint-unreachable":
@@ -217,11 +224,19 @@ export function deviceSemanticRefusalExplanation(refusal: DeviceSemanticRefusal)
       return "Your model replied with something that was not a decision. Asking it for JSON output, or a different model, usually fixes this.";
     case "not-configured":
       return "No model is set up on this phone yet, so rules that ask a model cannot be decided here.";
+    case "forbidden":
+      return "Your model refused access (403). The key may not be allowed to use this model, or the request may be blocked.";
+    case "no-credit":
+      return "Your model provider says this account has no credit (402).";
+    case "rate-limited":
+      return "Your model provider is rate-limiting requests (429). Wait a moment and try again.";
     case "rejected":
       return "Your model refused the request. If it needs a key, check the one saved on this phone.";
     case "response-too-large":
       return "Your model replied with far more than a decision, so Relay ignored it.";
     case "timed-out":
       return "Your model did not answer in time, so nothing was changed.";
+    case "wrong-address-or-model":
+      return "The model address or name does not match this kind of model (400/404/405/422).";
   }
 }

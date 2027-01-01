@@ -188,17 +188,45 @@ Rules are tried in their displayed order and a deterministic match still wins ov
 semantic clause that has not answered, answered below `minimumConfidence`, or whose request failed
 is skipped rather than stopping the walk: a later rule can still file the capture. A plain rule's
 filing is never overwritten by "Not sure"; that result is written as an Unfiled semantic
-classification with the model's confidence only when no rule files the message.
+classification with the model's confidence only when no rule files the message and no rule is still
+pending.
 
-A failed or held-back model request stays pending while a later plain rule files, so a retry that
-later matches the earlier model rule takes over in rule order. A low-confidence answer is a
-settled result: it clears pending for that clause and is not asked again until the rule set
-changes. A rule reading a field the device cannot supply still stops the walk, because the walk
-would otherwise depend on what this runtime happened to be able to read.
+Every skipped model rule is tracked, not only the first. A capture's pending rows carry one entry per
+unresolved rule, so a rule that is failing or held back cannot hide the next eligible one: the next
+rule is asked and can file. A low-confidence answer is a settled result stored with its confidence
+on the semantic decision (or copied with the rule revision): it clears pending for that clause and
+is not asked again while a later rule waits, until the rule set changes. A failed attempt stays
+pending for a retry while later rules continue. A rule reading a field the device cannot supply
+still stops the walk, because the walk would otherwise depend on what this runtime happened to be
+able to read.
 
 The request deadline covers the whole reply, not only the response headers, and the same rule
 applies to the model test call. An endpoint that starts replying in time but never finishes is
-reported as timed out.
+reported as timed out. Model requests set `redirect: "error"` on both the filing path and the test
+call: Relay checks the configured address once, and a redirect could move captured text to an
+address it never checked. A refused redirect is reported as an unreachable failure.
+
+Refused HTTP responses are stored with the same specific reasons the model test call shows: 401 as
+`bad-key`, 403 as `forbidden`, 402 as `no-credit`, 429 as `rate-limited`, 400/404/405/422 as
+`wrong-address-or-model`, and anything else as `rejected`. A 403 is kept separate because it may
+mean the key is valid but not allowed to use that model, not that the key is wrong.
+
+### What a model clause sends
+
+Every model clause sends the capture's sender, subject and body, plus any other field the clause
+names (`allowedFields`). A rule compiled before this change may have only `sender` in its stored
+allowlist, and a model asked whether a message from someone is about a deadline cannot answer from
+the sender alone. The widening happens when the request and its minimized disclosure are built, so
+saved rules stay stored as they are and need no migration. The redaction, per-field bound and
+whole-disclosure bound are unchanged.
+
+### Fixing a key does not move the boundary
+
+Saving the model form keeps both the "new messages" start time and the older-messages agreement
+when the host is unchanged, so messages that arrived while a key was wrong are not held back when
+the key is corrected. Saving to a different host resets both, so a changed endpoint cannot receive
+the old archive without a fresh agreement. The host comparison uses the normalized origin
+(scheme, hostname and port).
 
 ### A rule revision is still the same series
 
@@ -206,9 +234,10 @@ Pause, enable and rename each append a revision with a new rule id and `created_
 not change the question the model is asked. Eligibility therefore uses the `created_at` of the
 series' first revision, in the filing pass and in the pending-capture query, so an older message
 waiting on the model is not discarded when the rule changes. When a new revision has an identical
-plan, its save copies the previous revision's settled match and no-match answers to the new rule
-id in the same transaction, so pause, enable and rename re-ask nothing and send nothing. A
-failed `undecided` attempt is not copied, and an edited plan copies nothing and asks again.
+plan, its save copies the previous revision's settled match and no-match answers and below-threshold
+answers to the new rule id in the same transaction, so pause, enable and rename re-ask nothing and
+send nothing. A failed `undecided` attempt is not copied, and an edited plan copies nothing and asks
+again.
 
 ## Consequences
 
@@ -216,7 +245,8 @@ failed `undecided` attempt is not copied, and an edited plan copies nothing and 
   a reader who has configured an endpoint. For a reader who has not, nothing changes.
 - The device can send notification text to an endpoint. This is the significant new privacy surface,
   and it is why local is the default, why the allowlist and redaction are reused rather than
-  reimplemented, and why the disclosure records the host that answered.
+  reimplemented, and why the disclosure records the host that answered. A model clause always sends
+  sender, subject and body plus any field it names, so the disclosure names those fields too.
 - Disclosure recording is an obligation this creates and
   [#205](https://github.com/redsteadz/relay/issues/205) shows is unmet on the existing path:
   semantic disclosures are never recorded today. The device path records its own from the start, in

@@ -209,21 +209,36 @@ describe("previewFilterOutcomes", () => {
   it("shows the exact redacted payload a semantic clause would disclose", () => {
     const outcomes = previewFilterOutcomes(semanticPlan, syntheticPreviewItems);
     const receipt = outcomes.find((outcome) => outcome.id === "synthetic-receipt");
-    expect(receipt?.disclosure?.disclosedFields).toEqual(["subject", "body"]);
+    expect(receipt?.disclosure?.disclosedFields).toEqual(["sender", "subject", "body"]);
     const body = receipt?.disclosure?.fields.find((field) => field.field === "body");
     expect(body?.value).toContain("[redacted:");
     expect(body?.value).not.toContain("4111");
     expect(body?.value).not.toContain("billing@example.test");
   });
 
-  it("discloses nothing for a field the clause does not allow", () => {
-    const outcomes = previewFilterOutcomes(
+  it("always sends sender, subject and body, and named fields on top", () => {
+    const onlySubject = previewFilterOutcomes(
       { ...semanticPlan, semantic: { ...semanticPlan.semantic!, allowedFields: ["subject"] } },
       syntheticPreviewItems,
     );
-    const receipt = outcomes.find((outcome) => outcome.id === "synthetic-receipt");
-    expect(receipt?.disclosure?.disclosedFields).toEqual(["subject"]);
-    expect(JSON.stringify(receipt?.disclosure)).not.toContain("Card ending");
+    const receipt = onlySubject.find((outcome) => outcome.id === "synthetic-receipt");
+    expect(receipt?.disclosure?.disclosedFields).toEqual(["sender", "subject", "body"]);
+    expect(JSON.stringify(receipt?.disclosure)).not.toContain("Corner Market");
+
+    const withMerchant = previewFilterOutcomes(
+      {
+        ...semanticPlan,
+        semantic: { ...semanticPlan.semantic!, allowedFields: ["subject", "attributes.merchant"] },
+      },
+      syntheticPreviewItems,
+    );
+    const named = withMerchant.find((outcome) => outcome.id === "synthetic-receipt");
+    expect(named?.disclosure?.disclosedFields).toEqual([
+      "sender",
+      "subject",
+      "body",
+      "attributes.merchant",
+    ]);
   });
 
   it("carries no disclosure when a deterministic rule already decided", () => {

@@ -198,7 +198,7 @@ describe("classifyCapture", () => {
       ).toMatchObject({
         filterRuleId: "rule-next",
         kind: "filed",
-        pendingFilterRuleId: "rule-semantic",
+        pendingFilterRuleIds: ["rule-semantic"],
       });
     });
 
@@ -209,10 +209,10 @@ describe("classifyCapture", () => {
       expect(classifyCapture([semanticRule, fallback], bankItem, ALL_FIELDS)).toMatchObject({
         filterRuleId: "rule-next",
         kind: "filed",
-        pendingFilterRuleId: "rule-semantic",
+        pendingFilterRuleIds: ["rule-semantic"],
       });
       expect(classifyCapture([semanticRule], bankItem, ALL_FIELDS)).toEqual({
-        filterRuleId: "rule-semantic",
+        filterRuleIds: ["rule-semantic"],
         kind: "awaiting-model",
       });
     });
@@ -243,6 +243,52 @@ describe("classifyCapture", () => {
       expect(classifyCapture([bodySemantic], bankItem, WITHOUT_BODY, answers)).toMatchObject({
         fields: ["body"],
         kind: "field-unavailable",
+      });
+    });
+
+    it("tracks every skipped model rule in order so a later one can still be asked", () => {
+      const second = rule({
+        id: "rule-semantic-two",
+        plan: plan({
+          deterministic: undefined,
+          semantic: {
+            question: "Is this a friend?",
+            minimumConfidence: 0.8,
+            allowedFields: ["sender"],
+          },
+        }),
+      });
+      expect(classifyCapture([semanticRule, second], bankItem, ALL_FIELDS)).toEqual({
+        filterRuleIds: ["rule-semantic", "rule-semantic-two"],
+        kind: "awaiting-model",
+      });
+      const answers = new Map([["rule-semantic", "match" as const]]);
+      expect(classifyCapture([semanticRule, second], bankItem, ALL_FIELDS, answers)).toMatchObject({
+        filterRuleId: "rule-semantic",
+        kind: "filed",
+      });
+    });
+
+    it("does not keep an unsure answer pending while a later model rule waits", () => {
+      const second = rule({
+        id: "rule-semantic-two",
+        plan: plan({
+          deterministic: undefined,
+          semantic: {
+            question: "Is this a friend?",
+            minimumConfidence: 0.8,
+            allowedFields: ["sender"],
+          },
+        }),
+      });
+      const answers = new Map([["rule-semantic", "not-sure" as const]]);
+      expect(classifyCapture([semanticRule, second], bankItem, ALL_FIELDS, answers)).toEqual({
+        filterRuleIds: ["rule-semantic-two"],
+        kind: "awaiting-model",
+      });
+      expect(classifyCapture([semanticRule], bankItem, ALL_FIELDS, answers)).toEqual({
+        filterRuleIds: ["rule-semantic"],
+        kind: "not-sure",
       });
     });
   });

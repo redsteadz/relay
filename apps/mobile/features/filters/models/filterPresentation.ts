@@ -27,6 +27,7 @@ import {
   compileFilterPlan,
   evaluateFilterPlan,
   minimizeSemanticDisclosure,
+  semanticDisclosureFields,
   type FilterCategoryDescriptor,
   type FilterDecision,
 } from "@relay/domain";
@@ -48,6 +49,13 @@ const FIELD_LABELS: Readonly<Record<FilterField, string>> = {
 
 export function filterFieldLabel(field: FilterField): string {
   return FIELD_LABELS[field];
+}
+
+/** The fields a compiled semantic clause actually sends, including the model's base fields. */
+export function semanticClauseFields(plan: FilterPlan): FilterField[] {
+  return plan.semantic === undefined
+    ? []
+    : semanticDisclosureFields(plan.semantic, { includeModelBaseFields: true });
 }
 
 const OPERATOR_LABELS: Readonly<Record<string, string>> = {
@@ -229,7 +237,7 @@ export function previewFilterOutcomes(
       decision: evaluation.decision,
       disclosure:
         evaluation.decision === "undecided" && plan.semantic !== undefined
-          ? minimizeSemanticDisclosure(plan.semantic, entry.item)
+          ? minimizeSemanticDisclosure(plan.semantic, entry.item, { includeModelBaseFields: true })
           : undefined,
       id: entry.id,
       label: entry.label,

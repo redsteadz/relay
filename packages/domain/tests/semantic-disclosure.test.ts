@@ -82,6 +82,20 @@ describe("field minimization", () => {
     expect(disclosure.disclosedFields).toEqual(["subject"]);
   });
 
+  it("includes sender, subject and body when the model base fields are requested", () => {
+    const disclosure = minimizeSemanticDisclosure(
+      clause({ allowedFields: ["attributes.merchant"] }),
+      { ...item, attributes: { merchant: "Synthetic Store" }, body: "synthetic body" },
+      { includeModelBaseFields: true },
+    );
+    expect(disclosure.disclosedFields).toEqual([
+      "sender",
+      "subject",
+      "body",
+      "attributes.merchant",
+    ]);
+  });
+
   it("never reads a field the clause did not allow", () => {
     const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["subject"] }), item);
     const serialized = JSON.stringify(disclosure);

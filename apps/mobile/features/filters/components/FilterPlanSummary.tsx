@@ -8,6 +8,7 @@ import {
   describeFilterExpression,
   explainUnsupportedClauses,
   filterFieldLabel,
+  semanticClauseFields,
 } from "../models/filterPresentation";
 
 type FilterPlanSummaryProps = {
@@ -69,7 +70,7 @@ export function FilterPlanSummary({ compilation }: FilterPlanSummaryProps) {
             </AppText>
             <AppText variant="label">Fields this clause may read</AppText>
             <View style={[styles.chips, { gap: theme.relay.spacing.sm }]}>
-              {plan.semantic.allowedFields.map((field) => (
+              {semanticClauseFields(plan).map((field) => (
                 <MonoChip key={field} value={filterFieldLabel(field)} />
               ))}
             </View>

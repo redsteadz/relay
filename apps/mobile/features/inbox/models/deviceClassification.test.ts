@@ -363,7 +363,7 @@ describe("classificationPass", () => {
 
 describe("unfiledReason", () => {
   it("says a model is needed rather than leaving a gap", () => {
-    expect(unfiledReason({ filterRuleId: RULE, kind: "awaiting-model" })).toBe(
+    expect(unfiledReason({ filterRuleIds: [RULE], kind: "awaiting-model" })).toBe(
       "A rule needs a model to decide this one.",
     );
   });

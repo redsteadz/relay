@@ -19,7 +19,7 @@ import {
   filterItem,
   type CaptureClassification,
   type ClassifiableRule,
-  type FilterDecision,
+  type SemanticDecisionAnswer,
 } from "@relay/domain";
 import type { FilterField, FilterRuleVersion } from "@relay/contracts";
 
@@ -176,17 +176,20 @@ export function classificationPass(
   captures: readonly ClassifiableCapture[],
   rules: readonly ClassifiableRule[],
   /** Answers a caller already obtained, keyed by capture and then rule. */
-  semanticDecisions?: ReadonlyMap<string, ReadonlyMap<string, FilterDecision>>,
+  semanticDecisions?: ReadonlyMap<string, ReadonlyMap<string, SemanticDecisionAnswer>>,
 ): {
   /** Rule that currently files each capture, including unchanged filings, keyed by capture id. */
   filed: Map<string, string>;
   pending: AwaitingModel[];
+  /** Settled low-confidence rules to show as Not sure when nothing files and nothing waits. */
+  notSure: AwaitingModel[];
   withdrawals: ClassificationWithdrawal[];
   writes: ClassificationWrite[];
 } {
   const writes: ClassificationWrite[] = [];
   const withdrawals: ClassificationWithdrawal[] = [];
   const pending: AwaitingModel[] = [];
+  const notSure: AwaitingModel[] = [];
   const filed = new Map<string, string>();
   const seen = new Set<string>();
 
@@ -210,10 +213,10 @@ export function classificationPass(
 
     if (outcome.kind === "filed") {
       filed.set(capture.sourceItemId, outcome.filterRuleId);
-      // An earlier semantic rule that was skipped stays pending even when a later rule files, so a
-      // model match that arrives later can take over in rule order.
-      if (outcome.pendingFilterRuleId !== undefined) {
-        pending.push({ capture, filterRuleId: outcome.pendingFilterRuleId });
+      // Every earlier semantic rule that was skipped stays pending even when a later rule files,
+      // so a model match that arrives later can take over in rule order.
+      for (const filterRuleId of outcome.pendingFilterRuleIds ?? []) {
+        pending.push({ capture, filterRuleId });
       }
       // Already filed here by this device. Rewriting would supersede a row with an identical one
       // and fill the history that explains a re-filing with entries that explain nothing.
@@ -228,9 +231,21 @@ export function classificationPass(
     }
 
     // Waiting on a model rather than undecidable in principle, so it is reported for a second phase
-    // to resolve. Only the first unresolved rule is named, because that is the one blocking the walk.
+    // to resolve. Every skipped model rule is named, in rule order, so a failing or held-back rule
+    // does not hide the next one.
     if (outcome.kind === "awaiting-model") {
-      pending.push({ capture, filterRuleId: outcome.filterRuleId });
+      for (const filterRuleId of outcome.filterRuleIds) {
+        pending.push({ capture, filterRuleId });
+      }
+      continue;
+    }
+
+    // Nothing filed and nothing waits, but a model answer fell below its threshold. Reported so a
+    // Not sure row can be written; it is not pending and will not be asked again.
+    if (outcome.kind === "not-sure") {
+      for (const filterRuleId of outcome.filterRuleIds) {
+        notSure.push({ capture, filterRuleId });
+      }
       continue;
     }
 
@@ -241,12 +256,12 @@ export function classificationPass(
     }
   }
 
-  return { filed, pending, withdrawals, writes };
+  return { filed, notSure, pending, withdrawals, writes };
 }
 
 /** Why a capture is not filed, for a card to state plainly instead of leaving a gap. */
 export function unfiledReason(outcome: CaptureClassification): string | undefined {
-  if (outcome.kind === "awaiting-model") {
+  if (outcome.kind === "awaiting-model" || outcome.kind === "not-sure") {
     return "A rule needs a model to decide this one.";
   }
   if (outcome.kind === "field-unavailable") {

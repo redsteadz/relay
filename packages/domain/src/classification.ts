@@ -80,17 +80,27 @@ export type ClassifiableRule = {
   plan: FilterPlan;
 };
 
+export type SemanticDecisionAnswer = FilterDecision | "not-sure";
+
 export type CaptureClassification =
   | {
       categoryId: string | undefined;
       filterRuleId: string;
       kind: "filed";
       matchedPredicates: readonly MatchedPredicate[];
-      /** An earlier semantic rule still waiting on a model, kept so a later match can take over. */
-      pendingFilterRuleId?: string;
+      /**
+       * Earlier semantic rules still waiting on a model, in rule order, kept so a later answer can
+       * take over.
+       */
+      pendingFilterRuleIds?: readonly string[];
     }
-  /** A rule that could have matched carries a semantic clause this runtime cannot resolve. */
-  | { filterRuleId: string; kind: "awaiting-model" }
+  /** Rules that could have matched carry a semantic clause this runtime cannot resolve yet. */
+  | { filterRuleIds: readonly string[]; kind: "awaiting-model" }
+  /**
+   * Nothing filed the capture and no rule is still waiting, but at least one model answered below
+   * its confidence threshold. Settled: these rules are not asked again until the rule set changes.
+   */
+  | { filterRuleIds: readonly string[]; kind: "not-sure" }
   /** A rule that could have matched reads a field this runtime cannot supply. */
   | { fields: readonly FilterField[]; filterRuleId: string; kind: "field-unavailable" }
   /** Every rule was evaluated and none matched. */
@@ -154,10 +164,12 @@ function unavailableFields(plan: FilterPlan, available: ReadonlySet<FilterField>
  *
  * A rule reading a field this runtime cannot supply still stops the walk, because its absence would
  * be mistaken for a failed predicate and would make the result depend on what this runtime happened
- * to be able to read. A semantic rule that is unresolved, unsure or failed does not stop the walk:
- * it is skipped so a later rule can still file the capture, while its rule id is carried as
- * `pendingFilterRuleId` so a model that answers later can take over. When nothing else files, the
- * unresolved rule is reported as `awaiting-model`. See
+ * to be able to read. A semantic rule that is unresolved or failed does not stop the walk: it is
+ * skipped so a later rule can still file the capture, and every skipped rule id is carried in
+ * `pendingFilterRuleIds` so a model that answers later can take over. A settled low-confidence
+ * answer (`not-sure`) is skipped without staying pending, so it is not asked again while a later
+ * rule waits. When nothing else files, unresolved rules are reported as `awaiting-model`, and if none
+ * are waiting but an answer was below the threshold the capture is reported as `not-sure`. See
  * [ADR-0019](../../../docs/decisions/0019-device-semantic-evaluation.md).
  *
  * `semanticDecisions` is how a runtime comes back with the answer. A caller that resolved a clause
@@ -169,9 +181,10 @@ export function classifyCapture(
   rules: readonly ClassifiableRule[],
   item: Record<string, unknown>,
   availableFields: ReadonlySet<FilterField>,
-  semanticDecisions?: ReadonlyMap<string, FilterDecision>,
+  semanticDecisions?: ReadonlyMap<string, SemanticDecisionAnswer>,
 ): CaptureClassification {
-  let pendingFilterRuleId: string | undefined;
+  const pendingFilterRuleIds: string[] = [];
+  const notSureFilterRuleIds: string[] = [];
 
   for (const rule of rules) {
     const missing = unavailableFields(rule.plan, availableFields);
@@ -186,7 +199,9 @@ export function classifyCapture(
         filterRuleId: rule.id,
         kind: "filed",
         matchedPredicates: evaluation.matchedPredicates,
-        ...(pendingFilterRuleId === undefined ? {} : { pendingFilterRuleId }),
+        ...(pendingFilterRuleIds.length === 0
+          ? {}
+          : { pendingFilterRuleIds: [...pendingFilterRuleIds] }),
       };
     }
     if (evaluation.decision === "undecided") {
@@ -197,23 +212,35 @@ export function classifyCapture(
           filterRuleId: rule.id,
           kind: "filed",
           matchedPredicates: evaluation.matchedPredicates,
-          ...(pendingFilterRuleId === undefined ? {} : { pendingFilterRuleId }),
+          ...(pendingFilterRuleIds.length === 0
+            ? {}
+            : { pendingFilterRuleIds: [...pendingFilterRuleIds] }),
         };
       }
       if (resolved === "no-match") {
         // A resolved `no-match` is a decision, so the walk continues to the next rule.
         continue;
       }
-      // No answer, an unsure answer or a failed attempt skips this rule so a later rule can still
-      // file the capture. The first such rule stays pending so a later model match can take over.
-      pendingFilterRuleId ??= rule.id;
+      if (resolved === "not-sure") {
+        // A low-confidence answer is settled for this rule set: skip the rule without keeping it
+        // pending, so it is not asked again while a later rule waits.
+        notSureFilterRuleIds.push(rule.id);
+        continue;
+      }
+      // No answer or a failed attempt skips this rule so a later rule can still file the capture.
+      // Every such rule stays pending so a later model match can take over.
+      pendingFilterRuleIds.push(rule.id);
       continue;
     }
   }
 
-  return pendingFilterRuleId === undefined
-    ? { kind: "unfiled" }
-    : { filterRuleId: pendingFilterRuleId, kind: "awaiting-model" };
+  if (pendingFilterRuleIds.length > 0) {
+    return { filterRuleIds: pendingFilterRuleIds, kind: "awaiting-model" };
+  }
+  if (notSureFilterRuleIds.length > 0) {
+    return { filterRuleIds: notSureFilterRuleIds, kind: "not-sure" };
+  }
+  return { kind: "unfiled" };
 }
 
 /**

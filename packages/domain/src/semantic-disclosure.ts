@@ -149,10 +149,37 @@ function disclosableValue(field: FilterField, raw: unknown): string | undefined 
 }
 
 /**
+ * The fields a model clause always receives, whatever its stored allowlist names.
+ *
+ * A stored plan may have been compiled with only `sender` in its allowlist, and a model asked
+ * whether a message from someone is about a deadline cannot answer from the sender alone. The
+ * device path widens the request at build time instead of rewriting saved plans, so a rule already
+ * on a phone gets the full context without a migration.
+ */
+export const MODEL_SEMANTIC_BASE_FIELDS: readonly FilterField[] = ["sender", "subject", "body"];
+
+export type SemanticDisclosureOptions = {
+  /** Add the model's base fields (sender, subject, body) to whatever the clause names. */
+  includeModelBaseFields?: boolean;
+};
+
+/** The fields a clause would disclose with the given options, in canonical order. */
+export function semanticDisclosureFields(
+  clause: Pick<SemanticClause, "allowedFields">,
+  options: SemanticDisclosureOptions = {},
+): FilterField[] {
+  const requested = new Set(clause.allowedFields);
+  if (options.includeModelBaseFields === true) {
+    for (const field of MODEL_SEMANTIC_BASE_FIELDS) requested.add(field);
+  }
+  return FIELD_ORDER.filter((field) => requested.has(field));
+}
+
+/**
  * Builds the minimized payload for one semantic clause.
  *
- * Only the clause's own `allowedFields` are read, so a clause about a subject cannot pull a body
- * along with it. Each value is stripped of control characters, redacted, and bounded, and the
+ * Only the clause's own `allowedFields` (plus the model's base fields when the caller asks for
+ * them) are read. Each value is stripped of control characters, redacted, and bounded, and the
  * running total is bounded again across fields, so one clause discloses a fixed maximum regardless
  * of how large the source item is.
  *
@@ -162,8 +189,9 @@ function disclosableValue(field: FilterField, raw: unknown): string | undefined 
 export function minimizeSemanticDisclosure(
   clause: SemanticClause,
   item: Record<string, unknown>,
+  options: SemanticDisclosureOptions = {},
 ): SemanticDisclosure {
-  const requested = new Set(clause.allowedFields);
+  const requested = new Set(semanticDisclosureFields(clause, options));
   const fields: SemanticDisclosedField[] = [];
   const redactions: SemanticRedaction[] = [];
   let remaining = MAX_SEMANTIC_DISCLOSURE_CHARACTERS;

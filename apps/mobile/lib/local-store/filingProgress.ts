@@ -49,12 +49,13 @@ export const NOT_FILED_IN_ARCHIVED_CATEGORY_SQL = `NOT EXISTS (
 )`;
 
 /**
- * The captures a pass should load to resolve model clauses, at most `limit` of them.
+ * The capture-and-rule rows a pass should load to resolve model clauses, at most `limit` of them.
  *
- * With a model configured this is the never-asked queue first and previously failed attempts after
- * it, so a few unreachable decisions cannot starve later captures. Without a model only captures
- * whose answer was already stored but not yet applied are returned: they need no model call, and
- * opening the rest would decrypt captures that cannot progress.
+ * A capture can have more than one waiting model rule. With a model configured the never-asked
+ * queue comes first and previously failed attempts after it, so a few unreachable decisions cannot
+ * starve later captures. Without a model only rows whose answer was already stored but not yet
+ * applied are returned: they need no model call, and opening the rest would decrypt captures that
+ * cannot progress.
  */
 export async function listPendingFilingCaptures(
   database: LocalStore,
@@ -88,7 +89,7 @@ export async function listPendingFilingCaptures(
         WHERE fp.tenant_id = ?
           AND fp.rules_key = ?
           AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
-          AND (? = 1 OR sd.decision IN ('match', 'no-match'))
+          AND (? = 1 OR sd.decision IN ('match', 'no-match') OR sd.not_sure = 1)
           AND (
             ? = 1
             OR (
@@ -138,9 +139,9 @@ export async function listPendingFilingCaptures(
 /**
  * Records what one pass settled and what still waits on a model, in one transaction.
  *
- * A settled capture gets its filing mark and loses any pending row; a waiting capture keeps one
- * pending row naming the rule that blocks it. Rows for older rule fingerprints are dropped so a
- * rule change cannot leave captures skipped under the new rule set.
+ * A settled capture gets its filing mark and loses every pending row; a waiting capture keeps one
+ * pending row per unresolved rule, replacing any rows for rules that settled. Rows for older rule
+ * fingerprints are dropped so a rule change cannot leave captures skipped under the new rule set.
  */
 export async function recordFilingProgress(
   database: LocalStore,
@@ -153,6 +154,12 @@ export async function recordFilingProgress(
   if (settledSourceItemIds.length === 0 && pending.length === 0) return;
   try {
     const recordedAt = now();
+    const pendingBySource = new Map<string, PendingFiling[]>();
+    for (const entry of pending) {
+      const entries = pendingBySource.get(entry.sourceItemId) ?? [];
+      entries.push(entry);
+      pendingBySource.set(entry.sourceItemId, entries);
+    }
     await withExclusiveTransaction(database, async (transaction) => {
       for (const sourceItemId of settledSourceItemIds) {
         await transaction.runAsync(
@@ -170,18 +177,24 @@ export async function recordFilingProgress(
           [tenantId, sourceItemId],
         );
       }
-      for (const entry of pending) {
+      for (const [sourceItemId, entries] of pendingBySource) {
+        // Replace the capture's waiting rules with exactly the rules still unresolved this pass.
         await transaction.runAsync(
-          `INSERT INTO filing_pending
-             (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (tenant_id, source_item_id) DO UPDATE SET
-             filter_rule_id = excluded.filter_rule_id,
-             rules_key = excluded.rules_key,
-             pending_at = excluded.pending_at,
-             profile_id = excluded.profile_id`,
-          [tenantId, entry.sourceItemId, entry.filterRuleId, rulesKey, recordedAt, tenantId],
+          "DELETE FROM filing_pending WHERE tenant_id = ? AND source_item_id = ?",
+          [tenantId, sourceItemId],
         );
+        for (const entry of entries) {
+          await transaction.runAsync(
+            `INSERT INTO filing_pending
+               (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (tenant_id, source_item_id, filter_rule_id) DO UPDATE SET
+               rules_key = excluded.rules_key,
+               pending_at = excluded.pending_at,
+               profile_id = excluded.profile_id`,
+            [tenantId, entry.sourceItemId, entry.filterRuleId, rulesKey, recordedAt, tenantId],
+          );
+        }
       }
       await transaction.runAsync(
         "DELETE FROM filing_pending WHERE tenant_id = ? AND rules_key <> ?",

@@ -42,9 +42,11 @@ export async function generateDemoCapture(input: DemoCaptureInput): Promise<Demo
   demoDatabase.touch();
 
   const ruleName =
-    filed.outcome.kind === "unfiled"
-      ? undefined
-      : nameOf("filter_rules", filed.outcome.filterRuleId);
+    filed.outcome.kind === "filed" || filed.outcome.kind === "field-unavailable"
+      ? nameOf("filter_rules", filed.outcome.filterRuleId)
+      : filed.outcome.kind === "awaiting-model" || filed.outcome.kind === "not-sure"
+        ? nameOf("filter_rules", filed.outcome.filterRuleIds[0])
+        : undefined;
   const categoryName =
     filed.outcome.kind === "filed" ? nameOf("categories", filed.outcome.categoryId) : undefined;
 

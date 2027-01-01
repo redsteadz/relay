@@ -215,6 +215,63 @@ describe.skipIf(sqlite === undefined)("local store durability", () => {
     }
   });
 
+  it("upgrades version 8 waiting rules to one row per capture and rule", async () => {
+    const { close, store } = localStoreDouble({ migrated: false });
+    const tenant = "tenant-version-eight";
+    try {
+      await store.withExclusiveTransactionAsync(async (transaction) => {
+        for (const migration of LOCAL_STORE_MIGRATIONS.slice(0, 8)) {
+          for (const statement of migration) await transaction.execAsync(statement);
+        }
+        await transaction.execAsync("PRAGMA user_version = 8");
+      });
+      await store.runAsync(
+        `INSERT INTO semantic_decisions
+           (tenant_id, source_item_id, filter_rule_id, decision, model, updated_at, profile_id)
+         VALUES (?, 'capture-1', 'rule-a', 'no-match', 'synthetic-model', ?, ?)`,
+        [tenant, NOW_ISO, tenant],
+      );
+      await store.runAsync(
+        `INSERT INTO filing_pending
+           (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+         VALUES (?, 'capture-1', 'rule-b', 'rules-key', ?, ?)`,
+        [tenant, NOW_ISO, tenant],
+      );
+
+      const version = await migrateLocalStore(store);
+      expect(version).toBe(LOCAL_STORE_SCHEMA_VERSION);
+      const decision = await store.getFirstAsync<{
+        decision: string;
+        confidence: number | null;
+        not_sure: number;
+      }>(
+        `SELECT decision, not_sure, confidence
+           FROM semantic_decisions
+          WHERE tenant_id = ? AND source_item_id = 'capture-1'`,
+        [tenant],
+      );
+      expect(decision).toEqual({ confidence: null, decision: "no-match", not_sure: 0 });
+
+      // The rebuilt table now accepts a second waiting rule for the same capture.
+      await store.runAsync(
+        `INSERT INTO filing_pending
+           (tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id)
+         VALUES (?, 'capture-1', 'rule-c', 'rules-key', ?, ?)`,
+        [tenant, NOW_ISO, tenant],
+      );
+      const pending = await store.getAllAsync<{ filter_rule_id: string }>(
+        `SELECT filter_rule_id
+           FROM filing_pending
+          WHERE tenant_id = ? AND source_item_id = 'capture-1'
+          ORDER BY filter_rule_id ASC`,
+        [tenant],
+      );
+      expect(pending).toEqual([{ filter_rule_id: "rule-b" }, { filter_rule_id: "rule-c" }]);
+    } finally {
+      close();
+    }
+  });
+
   it("clears every profile in every table and reports the profiles it cleared", async () => {
     const { close, store } = localStoreDouble();
     const profileA = "profile-a";

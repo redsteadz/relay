@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 8;
+export const LOCAL_STORE_SCHEMA_VERSION = 9;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -486,6 +486,39 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
       PRIMARY KEY (tenant_id, source_item_id)
     )`,
     `CREATE INDEX filing_pending_rules ON filing_pending (tenant_id, rules_key)`,
+  ],
+  [
+    /*
+     * Every skipped model rule is tracked, not only the first.
+     *
+     * `filing_pending` now has one row per waiting rule for a capture. A first rule that is unsure,
+     * failing or held back cannot hide the next eligible one, and a rule that returned a
+     * low-confidence answer is settled separately instead of being asked again while another waits.
+     *
+     * `semantic_decisions` gains `not_sure` and `confidence` so a settled below-threshold answer is
+     * distinguishable from a failed attempt: an `undecided` row with `not_sure = 1` is a result and
+     * is not retried until the rule set changes, while `not_sure = 0` is a failure that remains
+     * eligible for a retry.
+     */
+    `CREATE TABLE filing_pending_next (
+      tenant_id TEXT NOT NULL,
+      source_item_id TEXT NOT NULL,
+      filter_rule_id TEXT NOT NULL,
+      rules_key TEXT NOT NULL,
+      pending_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, source_item_id, filter_rule_id)
+    )`,
+    `INSERT INTO filing_pending_next (
+       tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id
+     )
+     SELECT tenant_id, source_item_id, filter_rule_id, rules_key, pending_at, profile_id
+       FROM filing_pending`,
+    `DROP TABLE filing_pending`,
+    `ALTER TABLE filing_pending_next RENAME TO filing_pending`,
+    `CREATE INDEX filing_pending_rules ON filing_pending (tenant_id, rules_key)`,
+    `ALTER TABLE semantic_decisions ADD COLUMN not_sure INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE semantic_decisions ADD COLUMN confidence REAL`,
   ],
 ];
 

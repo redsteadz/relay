@@ -72,4 +72,36 @@ describe("the device model's active boundary", () => {
     expect(saved.allowExisting).toBe(true);
     expect(saved.activeSince).toBeUndefined();
   });
+
+  it("keeps the start time and agreement when the host is unchanged", async () => {
+    await writeDeviceSemanticConfig(TENANT, CONFIG, () => SAVED_AT);
+    const keyFixed = await writeDeviceSemanticConfig(
+      TENANT,
+      { ...CONFIG, apiKey: "fixed-key", model: "openai/gpt-4o" },
+      () => LATER,
+    );
+    expect(keyFixed.activeSince).toBe(SAVED_AT);
+    expect(keyFixed.allowExisting).toBeUndefined();
+
+    await setDeviceSemanticExistingAgreement(TENANT, true, () => LATER);
+    const afterAgreement = await writeDeviceSemanticConfig(
+      TENANT,
+      { ...CONFIG, apiKey: "another-key" },
+      () => LATER,
+    );
+    expect(afterAgreement.allowExisting).toBe(true);
+    expect(afterAgreement.activeSince).toBeUndefined();
+  });
+
+  it("starts a new boundary and clears the agreement for a new host", async () => {
+    await writeDeviceSemanticConfig(TENANT, CONFIG, () => SAVED_AT);
+    await setDeviceSemanticExistingAgreement(TENANT, true, () => LATER);
+    const moved = await writeDeviceSemanticConfig(
+      TENANT,
+      { ...CONFIG, baseUrl: "https://thejevai.com/v1", apiKey: "new-key" },
+      () => LATER,
+    );
+    expect(moved.activeSince).toBe(LATER);
+    expect(moved.allowExisting).toBeUndefined();
+  });
 });
