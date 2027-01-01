@@ -459,6 +459,12 @@ function matches(item: ArchiveInboxItem, query: ArchiveInboxQuery): boolean {
   if (filter === undefined) return true;
   if (filter.applicationId !== undefined && item.applicationId !== filter.applicationId)
     return false;
+  if (
+    filter.applicationIds !== undefined &&
+    (item.applicationId === undefined || !filter.applicationIds.includes(item.applicationId))
+  ) {
+    return false;
+  }
   if (filter.sourceKind !== undefined && item.sourceKind !== filter.sourceKind) return false;
   if (filter.categoryId !== undefined && item.category?.id !== filter.categoryId) return false;
   if (filter.reason !== undefined && item.reason !== filter.reason) return false;

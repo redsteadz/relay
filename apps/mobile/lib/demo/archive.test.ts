@@ -50,6 +50,28 @@ describe("demo archive", () => {
       NOW,
     );
     expect(lufthansa.items.map((row) => row.id)).toEqual(["demo-lufthansa-checkin"]);
+    const twoApps = demoArchiveInboxPage(
+      {
+        filter: {
+          applicationIds: ["com.lufthansa.android", "com.amazon.mShop.android.shopping"],
+        },
+      },
+      STORAGE,
+      NOW,
+    );
+    const twoAppIds = twoApps.items.map((row) => row.id);
+    expect(twoAppIds).toContain("demo-amazon-parcel");
+    expect(twoAppIds).toContain("demo-lufthansa-checkin");
+    expect(twoAppIds).not.toContain("demo-sam-dinner");
+    expect(
+      twoApps.items.every(
+        (row) =>
+          row.applicationId === "com.lufthansa.android" ||
+          row.applicationId === "com.amazon.mShop.android.shopping",
+      ),
+    ).toBe(true);
+    const noApps = demoArchiveInboxPage({ filter: { applicationIds: [] } }, STORAGE, NOW);
+    expect(noApps.items).toEqual([]);
     const sms = demoArchiveInboxPage({ filter: { sourceKind: "sms" } }, STORAGE, NOW);
     expect(sms.items).toHaveLength(2);
     const travel = demoArchiveInboxPage(

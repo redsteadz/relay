@@ -76,6 +76,13 @@ export type ArchiveInboxList = "all" | "needs-you" | "quiet";
 export type ArchiveInboxFilter = {
   /** Notification package name. Texts have no package and use `sourceKind: "sms"`. */
   applicationId?: string;
+  /**
+   * Any of these notification package names, for a control that selects more than one app.
+   *
+   * An empty list matches nothing rather than everything, so an unselected picker cannot widen a
+   * read to the whole archive.
+   */
+  applicationIds?: readonly string[];
   sourceKind?: string;
   /** Category id, or `UNFILED_CATEGORY_KEY` for captures with no category. */
   categoryId?: string;
@@ -579,11 +586,26 @@ async function enrichArchiveItems(
   );
 }
 
+function applicationFilterMatches(
+  filter: Pick<ArchiveInboxFilter, "applicationId" | "applicationIds">,
+  applicationId: string | undefined,
+): boolean {
+  if (filter.applicationId !== undefined && applicationId !== filter.applicationId) return false;
+  if (
+    filter.applicationIds !== undefined &&
+    (applicationId === undefined || !filter.applicationIds.includes(applicationId))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** True when a predicate needs derived metadata or decrypted text, so the scan must continue. */
 function hasJsSideFilter(filter: ArchiveInboxFilter | undefined): boolean {
   if (filter === undefined) return false;
   return (
     filter.applicationId !== undefined ||
+    filter.applicationIds !== undefined ||
     filter.sourceKind !== undefined ||
     filter.categoryId !== undefined ||
     filter.reason !== undefined ||
@@ -602,8 +624,7 @@ function matchesQuery(
   if (list === "quiet" && !item.quiet) return false;
   const filter = query.filter;
   if (filter === undefined) return true;
-  if (filter.applicationId !== undefined && item.applicationId !== filter.applicationId)
-    return false;
+  if (!applicationFilterMatches(filter, item.applicationId)) return false;
   if (filter.sourceKind !== undefined && item.sourceKind !== filter.sourceKind) return false;
   if (filter.categoryId !== undefined) {
     if (filter.categoryId === UNFILED_CATEGORY_KEY) {
@@ -760,9 +781,9 @@ function passesLocalPrefilterMeta(
   filter: ArchiveInboxFilter | undefined,
 ): boolean {
   if (filter === undefined) return true;
-  if (filter.applicationId !== undefined) {
+  if (filter.applicationId !== undefined || filter.applicationIds !== undefined) {
     const recorded = meta.source?.application_id ?? null;
-    if (recorded !== null && recorded.length > 0 && recorded !== filter.applicationId) {
+    if (recorded !== null && recorded.length > 0 && !applicationFilterMatches(filter, recorded)) {
       return false;
     }
   }
@@ -792,9 +813,9 @@ function copyMatchesFilter(
   if (list === "quiet" && !copy.quiet) return false;
   if (filter === undefined) return true;
   if (filter.sourceKind !== undefined && copy.sourceKind !== filter.sourceKind) return false;
-  if (filter.applicationId !== undefined) {
+  if (filter.applicationId !== undefined || filter.applicationIds !== undefined) {
     const recorded = meta.source?.application_id ?? null;
-    if (recorded !== null && recorded.length > 0 && recorded !== filter.applicationId) {
+    if (recorded !== null && recorded.length > 0 && !applicationFilterMatches(filter, recorded)) {
       return false;
     }
   }
@@ -992,7 +1013,7 @@ function createGroupReader(
   };
 
   const passesHeadAppCheck = (item: ArchiveInboxItem): boolean =>
-    filter?.applicationId === undefined || item.applicationId === filter.applicationId;
+    filter === undefined || applicationFilterMatches(filter, item.applicationId);
 
   const copiesMatchQuery = (items: readonly ArchiveInboxItem[]): boolean => {
     const queryText = filter?.query;

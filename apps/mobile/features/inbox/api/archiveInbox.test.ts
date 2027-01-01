@@ -345,6 +345,27 @@ describe.skipIf(sqlite === undefined)("archive inbox read", () => {
     }
   });
 
+  it("filters to any of several applications and treats an empty list as no matches", async () => {
+    const base = Date.parse("2026-09-27T10:00:00Z");
+    native.rows = [
+      item("a-new", base + 3_000, { applicationId: "com.example.a" }),
+      item("b-new", base + 2_000, { applicationId: "com.example.b" }),
+      item("c-new", base + 1_000, { applicationId: "com.example.c" }),
+    ];
+    const { close } = localStore();
+    try {
+      const page = await listArchiveInbox({
+        filter: { applicationIds: ["com.example.a", "com.example.b"] },
+        limit: 10,
+      });
+      expect(page.items.map((row) => row.id)).toEqual(["a-new", "b-new"]);
+      const none = await listArchiveInbox({ filter: { applicationIds: [] }, limit: 10 });
+      expect(none.items).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
   it("lists each message once without grouping and skips removed rows and other days", async () => {
     const base = Date.parse("2026-09-27T10:00:00Z");
     native.rows = [

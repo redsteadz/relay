@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: architecture
-last_verified: 2026-10-31
+last_verified: 2027-01-01
 ---
 
 # Filter Model
@@ -18,6 +18,19 @@ device ([ADR-0019](../decisions/0019-device-semantic-evaluation.md)).
 Every semantic clause declares allowed fields and minimum confidence. Relay records model,
 disclosed fields, redactions, purpose, confidence, and rationale. Low confidence remains
 undecided and cannot trigger automatic effects.
+
+## Apps and a sentence
+
+The rule builder writes apps and one sentence as the intent
+`app in com.example.one, com.example.two and <sentence>`. The compiler already reads that as a
+deterministic `source.applicationId` predicate for the chosen apps and a semantic question for the
+sentence, so the stored rule format does not change. `ruleBuilder.ts` in the mobile app composes
+that intent from selected apps and a sentence and recovers both for editing; a stored intent without
+that shape opens as its text unchanged.
+
+Before a person taps Try, the builder reads recent archived messages from the chosen apps through
+the local archive, with no model call. Evaluating the sentence against those messages happens after
+Try and only discloses what the semantic clause already allows.
 
 ## Deterministic Evaluation
 
