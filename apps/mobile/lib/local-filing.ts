@@ -272,14 +272,19 @@ async function capturesForProfile(
 
   const captures = rows.map((row) => {
     archiveBySource.set(row.id, row.archive_id);
-    // An Unfiled device row still keeps its deciding rule id. Treat it as no filed decision so a
-    // rule whose category was restored writes over it; if nothing matches, the row is left as is.
+    // An Unfiled row from an archived target still carries its deciding rule id. Blank that id
+    // only when the rule now has a live target, so Restore rewrites the row; while the target is
+    // archived the same rule id skips a rewrite, no-category rules skip identical rewrites, and a
+    // paused or deleted rule still withdraws by its rule id.
+    const ruleHasLiveTarget =
+      row.class_category_id === null &&
+      rules.some((rule) => rule.id === row.class_rule_id && rule.categoryId !== undefined);
     const existing =
-      row.class_origin === null || (row.class_origin === "device" && row.class_category_id === null)
+      row.class_origin === null
         ? undefined
         : {
             confidence: undefined,
-            filterRuleId: row.class_rule_id ?? undefined,
+            filterRuleId: ruleHasLiveTarget ? undefined : (row.class_rule_id ?? undefined),
             method: row.class_method ?? "deterministic",
             name: undefined,
             origin: row.class_origin === "server" ? ("server" as const) : ("device" as const),

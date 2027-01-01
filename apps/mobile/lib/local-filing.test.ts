@@ -698,8 +698,86 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
           WHERE tenant_id = ? AND source_item_id = ? AND superseded_at IS NULL`,
         [TENANT, CAPTURE],
       );
-      expect(current.every((row) => row.category_id === null)).toBe(true);
+      expect(current).toEqual([]);
       expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+    } finally {
+      close();
+    }
+  });
+
+  it("does not rewrite a no-category rule's message after an unrelated rule save", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Needs attention", intent: "sender contains bank" },
+        () => NOW,
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      let rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: null,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+
+      const work = await createLocalCategory(store, TENANT, { slug: "work", name: "Work" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Invoice", intent: "sender contains invoice", categoryId: work.id },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 0, failed: 0, profiles: 1 });
+      rows = await allClassificationRowsFor(store, CAPTURE);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        category_id: null,
+        filter_rule_id: saved.rule.id,
+        superseded_at: null,
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it("withdraws a no-category rule's message when the rule is paused", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      await insertCapture(store);
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Needs attention", intent: "sender contains bank" },
+        () => NOW,
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      expect(await allClassificationRowsFor(store, CAPTURE)).toHaveLength(1);
+
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        {
+          name: "Needs attention",
+          intent: "sender contains bank",
+          enabled: false,
+          expectedVersion: 1,
+          seriesId: saved.rule.seriesId,
+        },
+        () => "2027-01-02T00:00:00.000Z",
+      );
+      expect(await runLocalFilingPass()).toEqual({ changed: 1, failed: 0, profiles: 1 });
+      const current = await store.getAllAsync<{ category_id: string | null }>(
+        `SELECT category_id FROM classifications
+          WHERE tenant_id = ? AND source_item_id = ? AND superseded_at IS NULL`,
+        [TENANT, CAPTURE],
+      );
+      expect(current).toEqual([]);
     } finally {
       close();
     }
