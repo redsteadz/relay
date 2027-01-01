@@ -20,7 +20,7 @@
  * Bumped for every appended migration. `PRAGMA user_version` records how far a device has run, so a
  * partially migrated database resumes rather than being rebuilt.
  */
-export const LOCAL_STORE_SCHEMA_VERSION = 5;
+export const LOCAL_STORE_SCHEMA_VERSION = 6;
 
 export const LOCAL_STORE_DATABASE_NAME = "relay-local.db";
 
@@ -403,6 +403,32 @@ export const LOCAL_STORE_MIGRATIONS: readonly (readonly string[])[] = [
         WHERE tenant_id = OLD.tenant_id AND category_id = OLD.id;
      END`,
   ],
+  [
+    /*
+     * Rules and the one-time account import move onto the phone.
+     *
+     * `filter_rules` already mirrors the server table's identity and plan, but saving a rule locally
+     * also has to carry the compiler's disclosures and the caller's creation key: the disclosures
+     * are what the editor displays after saving, and the key is what makes a retried new rule return
+     * the first revision instead of appending a second series. Both default safely so revisions
+     * copied from older builds or inserted by tests stay valid.
+     *
+     * `local_imports` records which server-to-phone imports completed for a profile. It is cleared
+     * with everything else by Delete all data, so a later signed-in phone can import again.
+     */
+    `ALTER TABLE filter_rules ADD COLUMN supported_predicates TEXT NOT NULL DEFAULT '[]'`,
+    `ALTER TABLE filter_rules ADD COLUMN unsupported_clauses TEXT NOT NULL DEFAULT '[]'`,
+    `ALTER TABLE filter_rules ADD COLUMN creation_key TEXT`,
+    `CREATE UNIQUE INDEX filter_rules_creation_key ON filter_rules (tenant_id, creation_key)
+      WHERE creation_key IS NOT NULL`,
+    `CREATE TABLE local_imports (
+      tenant_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      completed_at TEXT NOT NULL,
+      profile_id TEXT,
+      PRIMARY KEY (tenant_id, kind)
+    )`,
+  ],
 ];
 
 /**
@@ -428,4 +454,5 @@ export const LOCAL_STORE_TABLES: readonly string[] = [
   "hidden_archive_items",
   "archive_placeholder_sync",
   "ai_disclosures",
+  "local_imports",
 ];

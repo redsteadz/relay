@@ -31,6 +31,7 @@ import {
   type FilterDecision,
 } from "@relay/domain";
 
+import { FilterRuleStoreError } from "@/lib/filter-rule-errors";
 import { RelayApiError } from "@/lib/relay-api";
 
 const FIELD_LABELS: Readonly<Record<FilterField, string>> = {
@@ -409,9 +410,15 @@ const SAVE_MESSAGES: Readonly<Record<string, string>> = {
 };
 
 export function filterSaveErrorMessage(error: unknown): string {
-  if (error instanceof RelayApiError) {
-    const message = error.apiCode === undefined ? undefined : SAVE_MESSAGES[error.apiCode];
+  const apiCode =
+    error instanceof RelayApiError || error instanceof FilterRuleStoreError
+      ? error.apiCode
+      : undefined;
+  if (apiCode !== undefined) {
+    const message = SAVE_MESSAGES[apiCode];
     if (message !== undefined) return message;
+  }
+  if (error instanceof RelayApiError) {
     if (error.reason === "unauthorized") return "Your session expired. Sign in again to continue.";
     if (error.reason === "rate-limit") return "Too many saves. Wait a moment before trying again.";
     if (error.reason === "network" || error.reason === "timeout") {

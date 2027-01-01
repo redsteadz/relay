@@ -17,6 +17,9 @@ import { Platform } from "react-native";
 
 import { logMobileError } from "../observability";
 
+import { demoModeEnabled } from "../demo/mode";
+
+import { ensureBuiltInCategories } from "./categories";
 import { LOCAL_STORE_DATABASE_NAME, LOCAL_STORE_MIGRATIONS, LOCAL_STORE_TABLES } from "./schema";
 import { openSqliteDatabase } from "./driver";
 import type { PruneBounds } from "./retention";
@@ -164,9 +167,22 @@ export async function clearLocalStoreTenant(database: LocalStore, tenantId: stri
   }
 }
 
-/** Opens the store if this platform has one and clears the tenant. Used only by explicit deletion. */
+/**
+ * Opens the store if this platform has one and clears the tenant. Used only by explicit deletion.
+ *
+ * The ten built-in categories are added again in the same action, so Delete all data leaves a
+ * usable phone rather than an empty category list until something happens to read categories.
+ * A failure to seed is already logged and does not undo the successful clear; the next category
+ * read or launch retries the seed.
+ */
 export async function clearLocalStoreForTenant(tenantId: string): Promise<void> {
   if (!localStoreSupported()) return;
   const database = await openLocalStore();
   await clearLocalStoreTenant(database, tenantId);
+  if (demoModeEnabled()) return;
+  try {
+    await ensureBuiltInCategories(database, tenantId);
+  } catch {
+    // ensureBuiltInCategories logs its own terminal failure.
+  }
 }

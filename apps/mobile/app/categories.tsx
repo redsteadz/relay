@@ -81,7 +81,7 @@ export default function CategoriesScreen() {
       action={
         <AppButton
           accessibilityLabel="New category"
-          disabled={session === null}
+          disabled={!categories.available}
           label="New"
           onPress={() => {
             categories.clearError();
@@ -95,7 +95,7 @@ export default function CategoriesScreen() {
       <AppText tone="muted" variant="caption">
         Shape your own taxonomy without changing Relay's stable system vocabulary.
       </AppText>
-      {session === null ? (
+      {!categories.available ? (
         <ContextualNotice
           accessibilityLabel="Why category management is unavailable"
           tone="warning"

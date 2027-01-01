@@ -322,7 +322,7 @@ describe.skipIf(sqlite === undefined)("local category storage", () => {
     }
   });
 
-  it("upgrades v4 rows to v5 without losing categories or classifications", async () => {
+  it("upgrades v4 rows to the current schema without losing categories or classifications", async () => {
     const { close, store } = localStoreDouble({ migrated: false });
     try {
       await store.withExclusiveTransactionAsync(async (transaction) => {
@@ -346,7 +346,7 @@ describe.skipIf(sqlite === undefined)("local category storage", () => {
         [TENANT, TENANT],
       );
 
-      await expect(migrateLocalStore(store)).resolves.toBe(5);
+      await expect(migrateLocalStore(store)).resolves.toBe(6);
 
       const migrated = await store.getFirstAsync<{
         archived_at: string | null;
