@@ -110,8 +110,8 @@ internal class SmsCaptureSettings(context: Context) {
 
   /** Forgets SMS capture preferences and the synthetic source identity Relay generated. */
   fun clearAll() {
-    preferences.edit().clear().commit()
-    identityPreferences.edit().clear().commit()
+    check(preferences.edit().clear().commit()) { "sms_capture_settings_clear_failed" }
+    check(identityPreferences.edit().clear().commit()) { "sms_capture_settings_clear_failed" }
   }
 
   private fun sourceAccountId(): String {
