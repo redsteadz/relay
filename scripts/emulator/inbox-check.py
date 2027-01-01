@@ -3211,6 +3211,888 @@ VALUES
         )
         self.snapshot("rule-filed-today")
 
+    def group_category_screen(self) -> None:
+        """Lagoon Categories management screen on one fresh local-only session.
+
+        Opens Inbox -> Categories -> Manage categories, then checks the empty state, the System
+        categories disclosure and Inbox filter, create with empty/duplicate validation, draft
+        restore, move up/down, edit rename and note, filing a message through a rule into a custom
+        category, delete confirmation copy, archive, archived-rule editor caption, restore and
+        delete with messages moved to Unfiled. All state is checked in the local SQLite store.
+        """
+        self.start_group("category-screen", local_pkt(2027, 1, 2, 10, 0))
+
+        def tap_label(label: str, xml: str | None = None) -> bool:
+            current = xml if xml is not None else self.dump_xml()
+            return self.tap_text(label, current) or self.tap_desc(label, current)
+
+        def db_scalar(sql: str) -> str:
+            return self.app_sql("files/SQLite/relay-local.db", sql).strip()
+
+        def custom_count() -> str:
+            return db_scalar(
+                "SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND is_system = 0;\n"
+            )
+
+        def custom_order() -> str:
+            return db_scalar(
+                "SELECT group_concat(name || ':' || sort_order, ',') FROM ("
+                "SELECT name, sort_order FROM categories WHERE tenant_id = '" + TENANT + "' "
+                "AND is_system = 0 ORDER BY sort_order, name);\n"
+            )
+
+        def open_manage() -> str:
+            if not self.tap_inbox_list("Categories"):
+                raise CheckFailure("Inbox Categories list control not found")
+            xml = self.wait_until(
+                lambda candidate: candidate if "Manage categories" in candidate else None,
+                12,
+                overlay=False,
+            )
+            if xml is None:
+                self.snapshot("inbox-categories-list-miss", include_full_logcat=True)
+                raise CheckFailure("Inbox Categories list did not show Manage categories")
+            if not tap_label("Manage categories", xml):
+                raise CheckFailure("Manage categories button not found")
+            xml = self.wait_until(
+                lambda candidate: candidate
+                if "Saved on this phone. No account needed." in candidate
+                else None,
+                12,
+                overlay=False,
+            )
+            if xml is None:
+                self.snapshot("categories-screen-miss", include_full_logcat=True)
+                raise CheckFailure("Manage categories screen did not open")
+            return xml
+
+        def input_node(xml: str, desc: str, index: int) -> ET.Element | None:
+            node = self.find_node(xml, desc=desc)
+            if node is not None:
+                return node
+            edits = [
+                item
+                for item in self.nodes(xml)
+                if item.attrib.get("class", "").endswith("EditText")
+            ]
+            return edits[index] if index < len(edits) else None
+
+        def field_text(xml: str, desc: str, index: int) -> str:
+            node = input_node(xml, desc, index)
+            return "" if node is None else node.attrib.get("text", "")
+
+        def type_into(desc: str, index: int, text: str, clear_chars: int = 0) -> None:
+            xml = self.dump_xml()
+            node = input_node(xml, desc, index)
+            if node is None:
+                self.snapshot("category-input-miss", include_full_logcat=True)
+                raise CheckFailure(f"{desc} input not found on the category form")
+            self.tap_node(node)
+            time.sleep(0.3)
+            if clear_chars > 0:
+                self.shell("input keyevent 123")
+                self.shell(f"for i in $(seq 1 {clear_chars}); do input keyevent 67; done")
+                time.sleep(0.3)
+            self.shell("input text " + text.replace(" ", "%s"))
+            time.sleep(0.5)
+
+        def scroll_desc(desc: str, max_swipes: int = 10) -> tuple[str, ET.Element | None]:
+            if desc in self.dump_xml():
+                return self.dump_xml(), self.find_node(self.dump_xml(), desc=desc)
+            return self.scroll_detail_to(desc=desc, max_swipes=max_swipes)
+
+        # 1. Empty Categories screen.
+        xml = open_manage()
+        for needle, name in (
+            ("Categories", "header"),
+            ("Saved on this phone. No account needed.", "subtitle"),
+            ("No categories yet", "empty title"),
+            (
+                "Make one for messages your rules file into. System categories still work.",
+                "empty detail",
+            ),
+            ("10 built in · always available", "system subtitle"),
+            ("No archived categories", "archived subtitle"),
+            (
+                "Categories are used by rules and the Filter menu as soon as you save them.",
+                "footer note",
+            ),
+        ):
+            self.require(needle in xml, f"categories empty {name}", f"screen shows {name}")
+        self.require("New category" in xml, "categories new action", "New category action is shown")
+        self.require(
+            db_scalar(
+                "SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND is_system = 1;\n"
+            )
+            == "10",
+            "categories ten built-in rows",
+            "local store has the 10 built-in categories",
+        )
+        self.require(custom_count() == "0", "categories no custom rows", "no custom category yet")
+        self.snapshot("categories-empty")
+
+        # 2. System categories disclosure, and opening one filters the Inbox.
+        self.require(self.tap_desc("System categories", xml), "system categories row", "System categories row taps")
+        time.sleep(0.7)
+        names = (
+            "Transactions",
+            "Tasks",
+            "Events",
+            "Reminders",
+            "Deliveries",
+            "Travel",
+            "Security",
+            "Communication",
+            "Promotions",
+            "Other",
+        )
+        seen: set[str] = set()
+        for _ in range(12):
+            current = self.dump_xml()
+            for name in names:
+                if name in seen:
+                    continue
+                if f'content-desc="{name}. No messages yet"' in current or f'text="{name}"' in current:
+                    seen.add(name)
+            if len(seen) == len(names):
+                break
+            self.swipe("up")
+        self.require(
+            len(seen) == len(names),
+            "system categories expanded",
+            f"expanded disclosure shows {len(seen)} of 10 built-in categories",
+        )
+        for _ in range(8):
+            self.swipe("down")
+        xml, deliveries = scroll_desc("Deliveries. No messages yet", max_swipes=12)
+        self.require(deliveries is not None, "system category row", "Deliveries row is shown under System categories")
+        if deliveries is not None:
+            self.tap_node(deliveries)
+        filtered = self.wait_until(
+            lambda candidate: candidate
+            if "Search the inbox" in candidate and "Remove Deliveries filter" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if filtered is None:
+            self.snapshot("system-category-filter-miss", include_full_logcat=True)
+        self.require(
+            filtered is not None,
+            "system category opens filtered Inbox",
+            "tapping Deliveries opened Inbox with a Remove Deliveries filter chip",
+        )
+        self.snapshot("system-category-inbox")
+        if filtered is not None and self.tap_desc("Remove Deliveries filter", filtered):
+            cleared = self.wait_until(
+                lambda candidate: candidate if "Remove Deliveries filter" not in candidate else None,
+                6,
+                overlay=False,
+            )
+            self.require(cleared is not None, "system category filter cleared", "the category filter chip clears")
+        else:
+            self.require(False, "system category filter chip", "Remove Deliveries filter chip was tappable")
+
+        # 3. Create a custom category; empty name is refused.
+        self.relaunch_inbox()
+        xml = open_manage()
+        self.require(self.tap_desc("New category", xml), "new category opens", "New category opens the form")
+        new_xml = self.wait_until(
+            lambda candidate: candidate
+            if "New category" in candidate and "Save category" in candidate and "Note (optional)" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if new_xml is None:
+            self.snapshot("category-new-miss", include_full_logcat=True)
+            raise CheckFailure("New category form did not open")
+        self.require("Name" in new_xml, "category new name field", "form shows the Name field")
+        self.require(
+            "A note for yourself. Only shown when you edit this category." in new_xml,
+            "category note hint",
+            "form shows the note hint",
+        )
+        if not self.tap_text("Save category", new_xml):
+            xml, save_node = self.scroll_detail_to(label="Save category", max_swipes=8)
+            if save_node is not None:
+                self.tap_node(save_node)
+        empty_error = self.wait_until(
+            lambda candidate: candidate if "Enter a category name." in candidate else None,
+            8,
+            overlay=False,
+        )
+        self.require(
+            empty_error is not None,
+            "category empty name error",
+            "saving with an empty name shows Enter a category name.",
+        )
+        self.require(custom_count() == "0", "category empty save blocked", "no custom category stored after empty save")
+        self.snapshot("category-new-empty-error")
+        type_into("Name", 0, "Trips")
+        type_into("Note (optional)", 1, "Bookings and travel plans")
+        self.dismiss_keyboard()
+        xml = self.dump_xml()
+        self.require(
+            "Enter a category name." not in xml,
+            "category name error cleared",
+            "typing a name clears the empty-name error",
+        )
+        if not self.tap_text("Save category", xml):
+            xml, save_node = self.scroll_detail_to(label="Save category", max_swipes=8)
+            if save_node is not None:
+                self.tap_node(save_node)
+        listed = self.wait_until(
+            lambda candidate: candidate
+            if "Your categories" in candidate and "Trips" in candidate and "No categories yet" not in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if listed is None:
+            self.snapshot("category-created-miss", include_full_logcat=True)
+        self.require(listed is not None, "category created in list", "Categories screen lists Trips under Your categories")
+        self.require(
+            'content-desc="Trips. No messages yet"' in (listed or ""),
+            "category row subtitle",
+            "Trips row shows No messages yet",
+        )
+        row = db_scalar(
+            "SELECT name || '|' || slug || '|' || COALESCE(description,'') || '|' || is_system || '|' || "
+            "COALESCE(archived_at,'') || '|' || sort_order FROM categories WHERE tenant_id = '" + TENANT + "' "
+            "AND is_system = 0;\n"
+        )
+        self.require(
+            row == "Trips|trips|Bookings and travel plans|0||0",
+            "category stored locally",
+            f"stored custom category row: {row!r}",
+        )
+        self.snapshot("categories-one")
+
+        # 4. Duplicate name error, then a saved draft opens again and becomes the second category.
+        self.require(self.tap_desc("New category", listed or self.dump_xml()), "new category open again", "New category opens again")
+        new_xml = self.wait_until(
+            lambda candidate: candidate
+            if "New category" in candidate and "Save category" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if new_xml is None:
+            raise CheckFailure("New category form did not open for the duplicate check")
+        type_into("Name", 0, "Trips")
+        self.dismiss_keyboard()
+        xml = self.dump_xml()
+        if not self.tap_text("Save category", xml):
+            xml, save_node = self.scroll_detail_to(label="Save category", max_swipes=8)
+            if save_node is not None:
+                self.tap_node(save_node)
+        duplicate = self.wait_until(
+            lambda candidate: candidate if "A category with that name already exists." in candidate else None,
+            10,
+            overlay=False,
+        )
+        if duplicate is None:
+            self.snapshot("category-duplicate-miss", include_full_logcat=True)
+        self.require(
+            duplicate is not None,
+            "category duplicate name error",
+            "saving a duplicate name shows A category with that name already exists.",
+        )
+        self.require(custom_count() == "1", "category duplicate save blocked", "still one custom category after duplicate save")
+        self.snapshot("category-new-duplicate-error")
+        self.require(self.tap_desc("Go back", duplicate or self.dump_xml()), "category new back", "Go back leaves the new form")
+        back_list = self.wait_until(
+            lambda candidate: candidate if "Your categories" in candidate and "Trips" in candidate else None,
+            10,
+            overlay=False,
+        )
+        self.require(back_list is not None, "category back to list", "back returns to Categories list")
+        self.require(self.tap_desc("New category", back_list or self.dump_xml()), "new category reopen", "New category reopens")
+        reopened_new = self.wait_until(
+            lambda candidate: candidate
+            if "New category" in candidate and "Save category" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        draft_name = field_text(reopened_new or "", "Name", 0)
+        self.require(
+            draft_name == "Trips",
+            "category new draft kept",
+            f"reopened New form shows saved draft in Name: {draft_name!r}",
+        )
+        type_into("Name", 0, "Bills", clear_chars=5)
+        self.dismiss_keyboard()
+        xml = self.dump_xml()
+        if not self.tap_text("Save category", xml):
+            xml, save_node = self.scroll_detail_to(label="Save category", max_swipes=8)
+            if save_node is not None:
+                self.tap_node(save_node)
+        listed = self.wait_until(
+            lambda candidate: candidate
+            if "Your categories" in candidate and "Bills" in candidate and "Trips" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if listed is None:
+            self.snapshot("category-second-miss", include_full_logcat=True)
+        self.require(listed is not None, "second category listed", "Categories screen lists both Trips and Bills")
+        self.require(
+            custom_order() == "Trips:0,Bills:1",
+            "category saved order",
+            f"custom category order is {custom_order()!r}",
+        )
+        self.snapshot("categories-two")
+
+        # 5. Edit Bills: order, note draft kept across back, rename saved.
+        xml, bills = scroll_desc("Bills. No messages yet", max_swipes=8)
+        self.require(bills is not None, "bills row present", "Bills row is on the Categories screen")
+        if bills is not None:
+            self.tap_node(bills)
+        edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            self.snapshot("category-edit-miss", include_full_logcat=True)
+            raise CheckFailure("Edit category form did not open for Bills")
+        for needle, name in (
+            ("Order", "order heading"),
+            ("2 of 2 in Your categories.", "position caption"),
+            ("Archive category", "archive action"),
+            ("Delete category", "delete action"),
+        ):
+            self.require(needle in edit, f"category edit {name}", f"edit form shows {name}")
+        up = self.find_node(edit, desc="Move Bills up")
+        down = self.find_node(edit, desc="Move Bills down")
+        self.require(
+            up is not None and up.attrib.get("enabled") == "true",
+            "category move up enabled",
+            "Move Bills up is enabled at position 2 of 2",
+        )
+        self.require(
+            down is not None and down.attrib.get("enabled") == "false",
+            "category move down disabled",
+            "Move Bills down is disabled at position 2 of 2",
+        )
+        if up is not None:
+            self.tap_node(up)
+        moved = self.wait_until(
+            lambda candidate: candidate if "1 of 2 in Your categories." in candidate else None,
+            8,
+            overlay=False,
+        )
+        self.require(moved is not None, "category moved up", "Bills moves to position 1 of 2")
+        self.require(
+            custom_order() == "Bills:0,Trips:1",
+            "category reorder stored",
+            f"stored order after Move up is {custom_order()!r}",
+        )
+        self.snapshot("category-edit-bills")
+        type_into("Note (optional)", 1, "Monthly bills")
+        self.dismiss_keyboard()
+        self.require(self.tap_desc("Go back", moved or self.dump_xml()), "category edit back", "Go back leaves the edit form with a draft note")
+        listed = self.wait_until(
+            lambda candidate: candidate if "Your categories" in candidate and "Bills" in candidate else None,
+            10,
+            overlay=False,
+        )
+        self.require(listed is not None, "category back from edit", "back returns to Categories list")
+        xml, bills = scroll_desc("Bills. No messages yet", max_swipes=8)
+        if bills is not None:
+            self.tap_node(bills)
+        reopened_edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        draft_note = field_text(reopened_edit or "", "Note (optional)", 1)
+        self.require(
+            draft_note == "Monthly bills",
+            "category edit draft kept",
+            f"reopened Edit form shows the draft note: {draft_note!r}",
+        )
+        type_into("Name", 0, "Bills Updated", clear_chars=5)
+        self.dismiss_keyboard()
+        xml = self.dump_xml()
+        if not self.tap_text("Save changes", xml):
+            xml, save_node = self.scroll_detail_to(label="Save changes", max_swipes=8)
+            if save_node is not None:
+                self.tap_node(save_node)
+        listed = self.wait_until(
+            lambda candidate: candidate if "Your categories" in candidate and "Bills Updated" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if listed is None:
+            self.snapshot("category-renamed-miss", include_full_logcat=True)
+        self.require(listed is not None, "category renamed", "Categories screen shows Bills Updated")
+        row = db_scalar(
+            "SELECT name || '|' || COALESCE(description,'') || '|' || sort_order FROM categories "
+            "WHERE tenant_id = '" + TENANT + "' AND is_system = 0 AND slug = 'bills';\n"
+        )
+        self.require(
+            row == "Bills Updated|Monthly bills|0",
+            "category edit stored",
+            f"stored edited category row: {row!r}",
+        )
+
+        # 6. Save a rule filing into Trips, then post a matching notification.
+        self.require(self.tap_desc("Go back", listed or self.dump_xml()), "categories leave", "Go back from Categories returns to Inbox")
+        time.sleep(0.8)
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        rules_screen = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if rules_screen is None:
+            self.snapshot("category-rule-rules-miss", include_full_logcat=True)
+            raise CheckFailure("Rules screen did not open")
+        if not tap_label("New rule", rules_screen):
+            raise CheckFailure("New rule button not found")
+        editor = self.wait_until(
+            lambda candidate: candidate
+            if "What it is called" in candidate and "V1 · NEW SERIES" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("category-rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("Rule editor did not open")
+        edits = [node for node in self.nodes(editor) if node.attrib.get("class", "").endswith("EditText")]
+        self.require(len(edits) >= 2, "category rule editor fields", f"found {len(edits)} rule editor inputs")
+        if len(edits) < 2:
+            return
+        self.tap_node(edits[0])
+        time.sleep(0.4)
+        self.shell("input text TripsRule")
+        time.sleep(0.5)
+        self.tap_node(edits[1])
+        time.sleep(0.4)
+        self.shell("input text sent%by%Trip%Sender")
+        time.sleep(1.2)
+        self.dismiss_keyboard()
+        editor = self.dump_xml()
+        self.require(
+            "TripsRule" in editor and "Trip Sender" in editor,
+            "category rule compiled plan",
+            "editor shows the rule name and compiled sender predicate for Trip Sender",
+        )
+        xml, category_node = self.scroll_detail_to(label="Trips", max_swipes=14)
+        if category_node is None:
+            category_node = self.find_node(xml, contains="Trips")
+        self.require(category_node is not None, "category rule Trips target", "Trips category button is shown")
+        if category_node is not None:
+            self.tap_node(category_node)
+            time.sleep(0.5)
+        xml, save_node = self.scroll_detail_to(label="Save v1", max_swipes=12)
+        if save_node is None:
+            save_node = self.find_node(xml, desc="Save v1")
+        if save_node is not None:
+            self.tap_node(save_node)
+        elif not self.tap_text("Save v1", xml):
+            self.snapshot("category-rule-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save v1 button not found")
+        saved_rules = self.wait_until(
+            lambda candidate: candidate
+            if "TripsRule" in candidate and "Rules" in candidate and "Save v1" not in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if saved_rules is None:
+            self.snapshot("category-rule-saved-miss", include_full_logcat=True)
+        self.require(saved_rules is not None, "category rule saved", "Rules screen lists TripsRule")
+        rule_row = db_scalar(
+            "SELECT id || '|' || COALESCE(category_id,'') FROM filter_rules WHERE tenant_id = '"
+            + TENANT
+            + "' AND name = 'TripsRule' ORDER BY version DESC LIMIT 1;\n"
+        )
+        trips_id = db_scalar(
+            "SELECT id FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Trips';\n"
+        )
+        self.require(
+            rule_row.endswith("|" + trips_id) and trips_id != "",
+            "category rule stored target",
+            f"stored rule row: {rule_row!r}",
+        )
+        self.snapshot("category-rule-saved")
+        self.set_clock(local_pkt(2027, 1, 2, 10, 20))
+        created = self.post(
+            ident=1601,
+            sender="Trip Sender",
+            title="Trip booking",
+            text="Trip filed message.",
+        )
+        filed_archive_id = created[0]["id"]
+        self.relaunch_inbox()
+        deadline = time.time() + 30
+        classification = ""
+        while time.time() < deadline:
+            classification = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(c.filter_rule_id,'') || '|' || COALESCE(cat.slug,'') || '|' || "
+                "COALESCE(c.origin,'') FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{filed_archive_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            if classification.endswith("|trips|device"):
+                break
+            time.sleep(0.8)
+        if not classification.endswith("|trips|device"):
+            self.snapshot("category-rule-filing-miss", include_full_logcat=True)
+        self.require(
+            classification.endswith("|trips|device"),
+            "category rule files message",
+            f"classification for the posted message: {classification!r}",
+        )
+
+        # 7. Category row count, delete dialog copy + Cancel, then Archive keeps the message filed.
+        xml = open_manage()
+        deadline = time.time() + 12
+        while time.time() < deadline and "Trips. 1 message" not in xml:
+            time.sleep(0.7)
+            xml = self.dump_xml()
+        if "Trips. 1 message" not in xml:
+            xml, trips_row = scroll_desc("Trips. 1 message", max_swipes=8)
+        else:
+            trips_row = self.find_node(xml, desc="Trips. 1 message")
+        if trips_row is None:
+            self.snapshot("category-count-row-miss", include_full_logcat=True)
+        self.require(
+            trips_row is not None,
+            "category row message count",
+            "Trips row shows 1 message after the rule filed a capture",
+        )
+        self.require(
+            'content-desc="Bills Updated. No messages yet"' in xml,
+            "category empty row subtitle",
+            "Bills Updated row shows No messages yet",
+        )
+        self.snapshot("categories-with-message")
+        if trips_row is not None:
+            self.tap_node(trips_row)
+        edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            raise CheckFailure("Edit category form did not open for Trips")
+        xml, delete_node = self.scroll_detail_to(label="Delete category", max_swipes=10)
+        if delete_node is not None:
+            self.tap_node(delete_node)
+        dialog = self.wait_until(
+            lambda candidate: candidate if "Delete Trips?" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("category-delete-dialog-miss", include_full_logcat=True)
+        self.require(dialog is not None, "category delete dialog", "Delete category opens Delete Trips?")
+        delete_detail = (
+            "1 message filed here will move to Unfiled. This can't be undone. Archive instead to keep it filed."
+        )
+        for needle, name in (
+            (delete_detail, "message count copy"),
+            ("Cancel", "Cancel"),
+            ("Delete", "Delete"),
+        ):
+            self.require(needle in (dialog or ""), f"category delete dialog {name}", f"dialog shows {name}")
+        self.snapshot("category-delete-dialog")
+        self.require(tap_label("Cancel", dialog), "category delete cancel", "Cancel is tapped")
+        time.sleep(0.7)
+        after_cancel = self.dump_xml()
+        self.require(
+            "Delete Trips?" not in after_cancel and "Edit category" in after_cancel,
+            "category delete cancelled",
+            "Cancel returns to the edit form and keeps Trips",
+        )
+        self.require(
+            db_scalar("SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Trips';\n") == "1",
+            "category cancel keeps row",
+            "Trips still exists after Cancel",
+        )
+        xml, archive_node = self.scroll_detail_to(label="Archive category", max_swipes=10)
+        if archive_node is not None:
+            self.tap_node(archive_node)
+        listed = self.wait_until(
+            lambda candidate: candidate
+            if "Your categories" in candidate
+            and "Bills Updated" in candidate
+            and "1 category · restore or delete" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if listed is None:
+            self.snapshot("category-archived-miss", include_full_logcat=True)
+        self.require(
+            listed is not None and "Trips" not in listed,
+            "category archived",
+            "Archiving Trips returns to Categories without Trips and says 1 category · restore or delete",
+        )
+        archived_row = db_scalar(
+            "SELECT COALESCE(archived_at,'') || '|' || sort_order FROM categories WHERE tenant_id = '"
+            + TENANT
+            + "' AND name = 'Trips';\n"
+        )
+        self.require(
+            archived_row.startswith("20") and archived_row.endswith("|1"),
+            "category archive stored",
+            f"Trips archived_at/sort_order: {archived_row!r}",
+        )
+        filed_still = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
+            "JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{filed_archive_id}' AND c.superseded_at IS NULL;\n",
+        ).strip()
+        self.require(
+            filed_still == "trips",
+            "category archive keeps message filed",
+            f"message category after archive: {filed_still!r}",
+        )
+
+        # 8. Rule editor still shows an archived category target as selected.
+        self.require(self.tap_desc("Go back", listed or self.dump_xml()), "archived rule leave", "Go back returns to Inbox")
+        time.sleep(0.8)
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found after archive")
+        rules = self.wait_until(
+            lambda candidate: candidate if "TripsRule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if rules is None:
+            self.snapshot("archived-rule-list-miss", include_full_logcat=True)
+        self.require(rules is not None, "archived rule listed", "Rules screen still lists TripsRule")
+        rule_node = self.find_node(rules or "", contains="TripsRule")
+        if rule_node is not None:
+            self.tap_node(rule_node)
+        rule_editor = self.wait_until(
+            lambda candidate: candidate
+            if "Edit rule" in candidate and "What it is called" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if rule_editor is None:
+            self.snapshot("archived-rule-editor-miss", include_full_logcat=True)
+        self.require(rule_editor is not None, "archived rule editor opens", "TripsRule opens in the rule editor")
+        xml, archived_option = self.scroll_detail_to(label="Trips (archived)", max_swipes=14)
+        self.require(
+            archived_option is not None,
+            "rule editor archived option",
+            "rule editor shows Trips (archived) as the category option",
+        )
+        caption = "Trips is archived. This rule keeps it as its category, but new matches will not be filed there."
+        if caption not in xml:
+            xml, caption_node = self.scroll_detail_to(text=caption, max_swipes=8)
+        rule_editor = xml
+        self.require(
+            caption in rule_editor,
+            "rule editor archived caption",
+            "rule editor explains Trips is archived and new matches will not file there",
+        )
+        self.snapshot("rule-editor-archived-target")
+        if not self.tap_desc("Go back", rule_editor or self.dump_xml()):
+            self.shell("input keyevent 4")
+        time.sleep(0.8)
+        rules_back = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
+            8,
+            overlay=False,
+        )
+        self.require(rules_back is not None, "rule editor back to list", "back returns to the Rules list")
+
+        # 9. Archived screen: Restore returns Trips in saved order; archive again and Delete moves to Unfiled.
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found")
+        time.sleep(0.6)
+        xml = open_manage()
+        self.require(self.tap_desc("Archived categories", xml), "archived row opens", "Archived row taps")
+        archived_screen = self.wait_until(
+            lambda candidate: candidate
+            if "Restoring puts a category back in its saved order. Deleting moves its messages to Unfiled."
+            in candidate
+            and "Trips" in candidate
+            and "1 message" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if archived_screen is None:
+            self.snapshot("archived-screen-miss", include_full_logcat=True)
+        self.require(archived_screen is not None, "archived screen lists Trips", "Archived screen shows Trips")
+        for needle, name in (
+            ("1 message", "message count"),
+            ("Restore", "Restore action"),
+            ("Delete Trips", "Delete action"),
+        ):
+            self.require(needle in (archived_screen or ""), f"archived card {name}", f"card shows {name}")
+        self.snapshot("archived-one")
+        if not tap_label("Restore", archived_screen):
+            raise CheckFailure("Restore button not found on Archived")
+        empty = self.wait_until(
+            lambda candidate: candidate
+            if "No archived categories" in candidate and "Trips" not in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if empty is None:
+            self.snapshot("archived-restore-miss", include_full_logcat=True)
+        self.require(empty is not None, "category restored from archived", "Archived screen shows No archived categories after Restore")
+        self.require(self.tap_desc("Go back", empty or self.dump_xml()), "archived back", "Go back returns to Categories")
+        listed = self.wait_until(
+            lambda candidate: candidate
+            if "Your categories" in candidate and "Trips. 1 message" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if listed is None:
+            self.snapshot("category-restored-list-miss", include_full_logcat=True)
+        self.require(listed is not None, "restored category listed", "Trips is back in Your categories with 1 message")
+        restored = db_scalar(
+            "SELECT COALESCE(archived_at,'NULL') || '|' || sort_order FROM categories WHERE tenant_id = '"
+            + TENANT
+            + "' AND name = 'Trips';\n"
+        )
+        self.require(restored == "NULL|1", "category restore stored", f"Trips archived_at/sort_order after restore: {restored!r}")
+        self.require(
+            custom_order() == "Bills Updated:0,Trips:1",
+            "category restored order",
+            f"order after restore is {custom_order()!r}",
+        )
+        self.snapshot("categories-restored")
+        xml, trips_row = scroll_desc("Trips. 1 message", max_swipes=8)
+        if trips_row is not None:
+            self.tap_node(trips_row)
+        edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        self.require(edit is not None, "restored category edit opens", "Trips opens in Edit category after restore")
+        xml, archive_node = self.scroll_detail_to(label="Archive category", max_swipes=10)
+        if archive_node is not None:
+            self.tap_node(archive_node)
+        listed = self.wait_until(
+            lambda candidate: candidate
+            if "Your categories" in candidate and "1 category · restore or delete" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        self.require(listed is not None, "category archived again", "Trips archived again before deleting")
+        self.require(self.tap_desc("Archived categories", listed or self.dump_xml()), "archived row opens again", "Archived row taps again")
+        archived_screen = self.wait_until(
+            lambda candidate: candidate if "Delete Trips" in candidate and "Restore" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if archived_screen is None:
+            raise CheckFailure("Archived screen did not show Trips for delete")
+        self.require(self.tap_desc("Delete Trips", archived_screen), "archived delete action", "Delete Trips opens confirmation")
+        dialog = self.wait_until(
+            lambda candidate: candidate if "Delete Trips?" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("archived-delete-dialog-miss", include_full_logcat=True)
+        self.require(dialog is not None, "archived delete dialog", "Delete Trips opens Delete Trips?")
+        self.require(
+            delete_detail in (dialog or ""),
+            "archived delete dialog copy",
+            "dialog says the filed message moves to Unfiled and cannot be undone",
+        )
+        self.snapshot("archived-delete-dialog")
+        self.require(
+            self.tap_desc("Delete", dialog) or self.tap_text("Delete", dialog),
+            "archived delete confirm",
+            "Confirm Delete tapped",
+        )
+        empty = self.wait_until(
+            lambda candidate: candidate
+            if "No archived categories" in candidate and "Delete Trips?" not in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if empty is None:
+            self.snapshot("archived-deleted-miss", include_full_logcat=True)
+        self.require(empty is not None, "archived category deleted", "Archived becomes empty after Delete")
+        self.require(
+            db_scalar("SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Trips';\n") == "0",
+            "deleted category removed",
+            "Trips row is gone from the local store",
+        )
+        classification_after = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
+            "LEFT JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{filed_archive_id}' AND c.superseded_at IS NULL;\n",
+        ).strip()
+        self.require(
+            classification_after == "NULL",
+            "deleted category message unfiled",
+            f"message category after delete: {classification_after!r}",
+        )
+        rule_after = db_scalar(
+            "SELECT COALESCE(category_id,'NULL') FROM filter_rules WHERE tenant_id = '" + TENANT + "' "
+            "AND name = 'TripsRule' ORDER BY version DESC LIMIT 1;\n"
+        )
+        self.require(
+            rule_after == "NULL",
+            "deleted category clears rule target",
+            f"rule category_id after delete: {rule_after!r}",
+        )
+        self.require(self.tap_desc("Go back", empty or self.dump_xml()), "archived back after delete", "Go back returns to Categories")
+        listed = self.wait_until(
+            lambda candidate: candidate
+            if "Your categories" in candidate
+            and "Bills Updated" in candidate
+            and "No archived categories" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if listed is None:
+            self.snapshot("categories-final-miss", include_full_logcat=True)
+        self.require(
+            listed is not None and "Trips" not in listed,
+            "deleted category absent from list",
+            "Categories screen shows Bills Updated and No archived categories without Trips",
+        )
+        self.relaunch_inbox()
+        final = open_manage()
+        self.require(
+            "Bills Updated" in final and "Trips" not in final and "No archived categories" in final,
+            "categories persisted after relaunch",
+            "after relaunch Categories still shows Bills Updated, no Trips and no archived categories",
+        )
+        self.snapshot("categories-final")
+
     def group_settings_dark(self) -> None:
         """Dark palette on Inbox, the message screen, Settings and the tab bar."""
         self.shell("cmd uimode night yes")
@@ -4049,6 +4931,7 @@ VALUES
             "phone-update": self.group_phone_update,
             "saving-notice": self.group_saving_notice,
             "filing-rules": self.group_filing_rules,
+            "category-screen": self.group_category_screen,
         }
         for name in groups:
             self.run_group(name, mapping[name])
