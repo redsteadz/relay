@@ -2298,7 +2298,7 @@ VALUES
             if match:
                 captured = int(match.group(1))
                 continue
-            match = re.fullmatch(r"(\d+) messages? need you", desc)
+            match = re.fullmatch(r"(\d+) messages? needs? you", desc)
             if match:
                 needs = int(match.group(1))
                 continue
