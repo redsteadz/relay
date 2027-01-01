@@ -152,14 +152,17 @@ export function describeFilterExpression(
   ];
 }
 
-export type UnsupportedExplanation = { detail: string; text: string };
+export type UnsupportedExplanation = {
+  detail: string;
+  reason: FilterUnsupportedClause["reason"];
+  text: string;
+};
 
 const UNSUPPORTED_DETAIL: Readonly<Record<FilterUnsupportedClause["reason"], string>> = {
   "action-intent-not-allowed":
-    "A filter decides what matches. It cannot choose an action — that stays an explicit, separate rule.",
+    "A filter decides what matches. It cannot choose an action; that stays an explicit, separate rule.",
   "invalid-value": "Relay could not read a usable value here, so this rule will match nothing.",
-  "semantic-required":
-    "No deterministic predicate covers this, so it becomes a question for a model — and only if you have a key configured.",
+  "semantic-required": "No fixed check covers this, so the model decides this part when it cannot.",
 };
 
 export function explainUnsupportedClauses(
@@ -167,8 +170,21 @@ export function explainUnsupportedClauses(
 ): UnsupportedExplanation[] {
   return clauses.map((clause) => ({
     detail: UNSUPPORTED_DETAIL[clause.reason],
+    reason: clause.reason,
     text: clause.text,
   }));
+}
+
+/** Splits clauses a valid model rule owns from text the compiler truly could not use. */
+export function partitionUnsupportedClauses(clauses: readonly FilterUnsupportedClause[]): {
+  modelDecided: UnsupportedExplanation[];
+  notUsed: UnsupportedExplanation[];
+} {
+  const explained = explainUnsupportedClauses(clauses);
+  return {
+    modelDecided: explained.filter((clause) => clause.reason === "semantic-required"),
+    notUsed: explained.filter((clause) => clause.reason !== "semantic-required"),
+  };
 }
 
 export type FilterPreviewCompilation =

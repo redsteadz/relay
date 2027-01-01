@@ -13,9 +13,10 @@ import { fontFamilies, useRelayTheme } from "@/theme";
 import {
   decisionLabel,
   describeFilterExpression,
-  explainUnsupportedClauses,
   filterFieldLabel,
+  partitionUnsupportedClauses,
   previewFilterOutcomes,
+  semanticClauseFields,
   syntheticPreviewItems,
   type PreviewOutcome,
 } from "../models/filterPresentation";
@@ -56,7 +57,7 @@ export function BentoRuleCompiled({ compilation }: { compilation: FilterCompilat
   const scale = useBentoScale();
   const { plan, unsupportedClauses } = compilation;
   const lines = describeFilterExpression(plan.deterministic);
-  const unsupported = explainUnsupportedClauses(unsupportedClauses);
+  const { modelDecided, notUsed } = partitionUnsupportedClauses(unsupportedClauses);
 
   return (
     <PreviewCard>
@@ -116,7 +117,7 @@ export function BentoRuleCompiled({ compilation }: { compilation: FilterCompilat
               ).toString()}%.`}
             </AppText>
             <View style={[styles.tags, { gap: spacing.xs }]}>
-              {plan.semantic.allowedFields.map((field) => (
+              {semanticClauseFields(plan).map((field) => (
                 <BentoTag
                   key={field}
                   tag={{
@@ -132,9 +133,31 @@ export function BentoRuleCompiled({ compilation }: { compilation: FilterCompilat
         )}
       </View>
 
-      {unsupported.length === 0 ? null : (
+      {modelDecided.length === 0 ? null : (
         <View style={{ gap: spacing.sm }}>
-          {unsupported.map((clause) => (
+          {modelDecided.map((clause) => (
+            <View
+              key={clause.text}
+              style={{
+                backgroundColor: bento.surfaceSoft,
+                borderRadius: radii.lg,
+                flexDirection: "row",
+                gap: spacing.sm,
+                padding: spacing.sm,
+              }}
+            >
+              <Icon color={bento.muted} size={scale(sizes.icon.sm)} source="brain" />
+              <AppText style={{ color: bento.ink, flex: 1 }} variant="caption">
+                {`The model decides "${clause.text}".`}
+              </AppText>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {notUsed.length === 0 ? null : (
+        <View style={{ gap: spacing.sm }}>
+          {notUsed.map((clause) => (
             <View
               key={clause.text}
               style={{

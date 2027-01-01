@@ -2,6 +2,8 @@ import { useFocusEffect } from "expo-router";
 import { useCallback, useRef, useState } from "react";
 
 import { subscribeArchiveChanges } from "@/lib/archive-change-signal";
+import { demoLocalActivity } from "@/lib/demo/activity";
+import { demoModeEnabled } from "@/lib/demo/mode";
 import {
   deviceDisclosures,
   listLocalFilterRevisions,
@@ -45,8 +47,23 @@ export function useLocalActivity(tenantId: string | undefined) {
   const load = useCallback(
     async (mode: "focus" | "refresh") => {
       const request = ++requestRef.current;
-      if (tenantId === undefined || !localStoreSupported()) {
+      if (tenantId === undefined || (!demoModeEnabled() && !localStoreSupported())) {
         setState({ entries: [], error: false, loading: false, refreshing: false });
+        return;
+      }
+      if (demoModeEnabled()) {
+        const { disclosures, revisions, outcomes } = demoLocalActivity();
+        const ruleNames = new Map(revisions.map((revision) => [revision.id, revision.name]));
+        setState({
+          entries: mergeActivityEntries(
+            modelActivityEntries(disclosures, ruleNames),
+            ruleActivityEntries(revisions),
+            quietActivityEntries(outcomes),
+          ),
+          error: false,
+          loading: false,
+          refreshing: false,
+        });
         return;
       }
       if (mode === "refresh") {
@@ -66,9 +83,10 @@ export function useLocalActivity(tenantId: string | undefined) {
           RelayDeviceIngress.getNotificationSilenceOutcomes(tenantId, SILENCE_OUTCOME_LIMIT),
         ]);
         if (request !== requestRef.current) return;
+        const ruleNames = new Map(revisions.map((revision) => [revision.id, revision.name]));
         setState({
           entries: mergeActivityEntries(
-            modelActivityEntries(disclosures),
+            modelActivityEntries(disclosures, ruleNames),
             ruleActivityEntries(revisions),
             quietActivityEntries(outcomes),
           ),

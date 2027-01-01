@@ -6,6 +6,7 @@ import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
 import { fontFamilies, useRelayTheme } from "@/theme";
 
 type BentoFieldProps = {
+  autoCapitalize?: "none" | undefined;
   error?: string | undefined;
   hint?: string | undefined;
   label: string;
@@ -13,11 +14,13 @@ type BentoFieldProps = {
   multiline?: boolean | undefined;
   onChangeText: (value: string) => void;
   placeholder: string;
+  secureTextEntry?: boolean | undefined;
   value: string;
 };
 
 /** A Lagoon-labelled text field with its own validation line. */
 export function BentoField({
+  autoCapitalize,
   error,
   hint,
   label,
@@ -25,6 +28,7 @@ export function BentoField({
   multiline = false,
   onChangeText,
   placeholder,
+  secureTextEntry,
   value,
 }: BentoFieldProps) {
   const theme = useRelayTheme();
@@ -40,11 +44,14 @@ export function BentoField({
       </AppText>
       <TextInput
         accessibilityLabel={label}
+        autoCapitalize={autoCapitalize}
+        autoCorrect={autoCapitalize === "none" ? false : undefined}
         maxLength={maxLength}
         multiline={multiline}
         onChangeText={onChangeText}
         placeholder={placeholder}
         placeholderTextColor={bento.muted}
+        secureTextEntry={secureTextEntry}
         selectionColor={bento.blue}
         style={[
           styles.input,
@@ -140,12 +147,12 @@ export function BentoRuleNotice({
 }: {
   message: string;
   title?: string | undefined;
-  tone?: "butter" | "coral";
+  tone?: "butter" | "coral" | "mint";
 }) {
   const theme = useRelayTheme();
   const { bento, radii, spacing } = theme.relay;
-  const background = tone === "coral" ? bento.coral : bento.butter;
-  const ink = tone === "coral" ? bento.coralInk : bento.butterInk;
+  const background = tone === "coral" ? bento.coral : tone === "mint" ? bento.mint : bento.butter;
+  const ink = tone === "coral" ? bento.coralInk : tone === "mint" ? bento.mintInk : bento.butterInk;
   return (
     <View
       accessibilityLiveRegion="polite"

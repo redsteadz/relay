@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { StoredDeviceDisclosure } from "@/lib/local-store";
+import * as observability from "@/lib/observability";
 
 import { deviceDisclosureView } from "./deviceDisclosurePresentation";
 
@@ -60,16 +61,36 @@ describe("one device disclosure", () => {
         .failureMessage,
     ).toContain("refused the request");
     expect(
+      deviceDisclosureView(row({ decision: "undecided", failure_reason: "bad-key" }))
+        .failureMessage,
+    ).toContain("rejected the key");
+    expect(
+      deviceDisclosureView(row({ decision: "undecided", failure_reason: "forbidden" }))
+        .failureMessage,
+    ).toContain("403");
+    expect(
       deviceDisclosureView(row({ decision: "undecided", failure_reason: "unknown-future" }))
         .failureMessage,
     ).toBe("The model did not answer.");
   });
 
-  it("survives malformed stored JSON without throwing", () => {
+  it("survives malformed stored JSON without throwing and logs the parse failure", () => {
+    const log = vi.spyOn(observability, "logMobileError").mockImplementation(() => undefined);
     const view = deviceDisclosureView(
-      row({ disclosed_fields: "not json", redactions: '{"count":1}' }),
+      row({ disclosed_fields: "not json", redactions: "not json either" }),
     );
     expect(view.fields).toStrictEqual([]);
     expect(view.redactionLabels).toStrictEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      "privacy.device_disclosure_fields_unreadable",
+      expect.anything(),
+      expect.objectContaining({ code: "DEVICE_DISCLOSURE_FIELDS_UNREADABLE" }),
+    );
+    expect(log).toHaveBeenCalledWith(
+      "privacy.device_disclosure_redactions_unreadable",
+      expect.anything(),
+      expect.objectContaining({ code: "DEVICE_DISCLOSURE_REDACTIONS_UNREADABLE" }),
+    );
+    log.mockRestore();
   });
 });

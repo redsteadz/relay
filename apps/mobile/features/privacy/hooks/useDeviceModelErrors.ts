@@ -1,6 +1,7 @@
 import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 
+import { readDeviceSemanticErrorWatermark } from "@/lib/device-semantic-config";
 import {
   latestDeviceFailure,
   latestDeviceFailuresByRule,
@@ -69,7 +70,12 @@ export function useRuleModelErrors(tenantId: string | undefined): ReadonlyMap<st
       void (async () => {
         try {
           const database = await openLocalStore();
-          const rows = await latestDeviceFailuresByRule(database, tenantId);
+          const since = await readDeviceSemanticErrorWatermark(tenantId);
+          const rows = await latestDeviceFailuresByRule(
+            database,
+            tenantId,
+            since === undefined ? {} : { since },
+          );
           if (!active) return;
           const next = new Map<string, string>();
           for (const [ruleId, row] of rows) {

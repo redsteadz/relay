@@ -2,6 +2,7 @@ import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 
 import { deviceDisclosures, localStoreSupported, openLocalStore } from "@/lib/local-store";
+import { logMobileError } from "@/lib/observability";
 
 import type { DeviceDisclosureView } from "../models/deviceDisclosurePresentation";
 import { deviceDisclosureView } from "../models/deviceDisclosurePresentation";
@@ -52,7 +53,12 @@ export function useDeviceDisclosures(tenantId: string | undefined) {
           refreshing: false,
           rows: rows.map(deviceDisclosureView),
         });
-      } catch {
+      } catch (error: unknown) {
+        logMobileError("ui.device_disclosures_read_failed", error, {
+          code: "DEVICE_DISCLOSURES_READ_FAILED",
+          integration: "expo-sqlite",
+          operation: "deviceDisclosures",
+        });
         setState((previous) => ({ ...previous, error: true, loading: false, refreshing: false }));
       }
     },

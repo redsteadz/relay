@@ -17,6 +17,8 @@ vi.mock("expo-secure-store", () => ({
 const {
   deviceSemanticConfigKey,
   readDeviceSemanticConfig,
+  readDeviceSemanticConfigSavedAt,
+  readDeviceSemanticErrorWatermark,
   setDeviceSemanticExistingAgreement,
   writeDeviceSemanticConfig,
 } = await import("./device-semantic-config");
@@ -91,6 +93,23 @@ describe("the device model's active boundary", () => {
     );
     expect(afterAgreement.allowExisting).toBe(true);
     expect(afterAgreement.activeSince).toBeUndefined();
+  });
+
+  it("records when the settings were last saved, separately from the message boundary", async () => {
+    await writeDeviceSemanticConfig(TENANT, CONFIG, () => SAVED_AT);
+    expect(await readDeviceSemanticConfigSavedAt(TENANT)).toBe(SAVED_AT);
+
+    await writeDeviceSemanticConfig(
+      TENANT,
+      { ...CONFIG, apiKey: "fixed-key", model: "openai/gpt-4o" },
+      () => LATER,
+    );
+    expect((await readDeviceSemanticConfig(TENANT))?.activeSince).toBe(SAVED_AT);
+    expect(await readDeviceSemanticConfigSavedAt(TENANT)).toBe(LATER);
+    expect(await readDeviceSemanticErrorWatermark(TENANT)).toBe(LATER);
+
+    await setDeviceSemanticExistingAgreement(TENANT, false, () => SAVED_AT);
+    expect(await readDeviceSemanticConfigSavedAt(TENANT)).toBe(SAVED_AT);
   });
 
   it("starts a new boundary and clears the agreement for a new host", async () => {

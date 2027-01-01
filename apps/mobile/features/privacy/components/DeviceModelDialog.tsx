@@ -1,10 +1,17 @@
 import type { SemanticResponseFormat } from "@relay/contracts";
 import { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
-import { Chip } from "react-native-paper";
 
-import { AppButton, AppDialog, AppText, AppTextInput, StatusMessage } from "@/components/ui";
+import { AppText } from "@/components/ui";
+import {
+  BentoChoiceChip,
+  BentoField,
+  BentoRuleNotice,
+} from "@/features/filters/components/BentoRuleForm";
+import { SettingsButton } from "@/features/settings/components/SettingsButton";
+import { SettingsDialog } from "@/features/settings/components/SettingsDialog";
 import type { DeviceModelTestResult } from "@/lib/device-model-test";
+import { reportUnexpectedUiError } from "@/lib/observability";
 import { useRelayTheme } from "@/theme";
 
 import {
@@ -51,6 +58,7 @@ export function DeviceModelDialog({
   visible,
 }: DeviceModelDialogProps) {
   const theme = useRelayTheme();
+  const { spacing } = theme.relay;
   const [values, setValues] = useState<DeviceModelFormValues>(defaults);
   const [attempted, setAttempted] = useState(false);
   const [testPending, setTestPending] = useState(false);
@@ -87,60 +95,76 @@ export function DeviceModelDialog({
     setTestError(undefined);
     try {
       setTestResult(await onTest(values));
-    } catch {
+    } catch (error: unknown) {
+      reportUnexpectedUiError(error, "ui.device_model_test_failed", {
+        code: "DEVICE_MODEL_TEST_FAILED",
+        integration: "device-semantic",
+        operation: "testDeviceSemanticModel",
+      });
       setTestError(MODEL_TEST_UNEXPECTED_MESSAGE);
     } finally {
       setTestPending(false);
     }
   }
 
+  async function save() {
+    setAttempted(true);
+    if (deviceModelFormError(values) !== undefined) return;
+    try {
+      await onSave(values);
+    } catch (error: unknown) {
+      reportUnexpectedUiError(error, "ui.device_model_save_failed", {
+        code: "DEVICE_MODEL_SAVE_FAILED",
+        integration: "device-semantic",
+        operation: "writeDeviceSemanticConfig",
+      });
+    }
+  }
+
   return (
-    <AppDialog
+    <SettingsDialog
       actions={
         <>
           {onTest === undefined ? null : (
-            <AppButton
+            <SettingsButton
               disabled={saving || testPending}
               label={testPending ? "Testing..." : "Test"}
               loading={testPending}
               onPress={() => void runTest()}
-              tone="secondary"
+              tone="ghost"
             />
           )}
-          <AppButton
+          <SettingsButton
             disabled={saving || testPending}
             label="Cancel"
             onPress={onDismiss}
-            tone="secondary"
+            tone="ghost"
           />
-          <AppButton
+          <SettingsButton
             disabled={saving || testPending}
             label={saving ? "Saving..." : "Save"}
             loading={saving}
-            onPress={() => {
-              setAttempted(true);
-              if (deviceModelFormError(values) !== undefined) return;
-              void onSave(values);
-            }}
+            onPress={() => void save()}
+            tone="primary"
           />
         </>
       }
-      icon="brain"
+      dismissable={!saving && !testPending}
       onDismiss={onDismiss}
       title="Model on this phone"
       visible={visible}
     >
-      <View style={[styles.form, { gap: theme.relay.spacing.sm }]}>
-        <AppText tone="muted" variant="caption">
+      <View style={{ gap: spacing.sm }}>
+        <AppText style={{ color: theme.relay.bento.muted }} variant="caption">
           Relay asks this model directly from your phone. Nothing goes through Relay&apos;s servers,
           and the key stays on this device.
         </AppText>
 
-        <View style={[styles.presets, { gap: theme.relay.spacing.xxs }]}>
+        <View style={[styles.chips, { gap: spacing.xs }]}>
           {DEVICE_MODEL_PRESETS.map((preset) => (
-            <Chip
-              compact
+            <BentoChoiceChip
               key={preset.id}
+              label={preset.label}
               onPress={() => {
                 changeValues({
                   apiKey: values.apiKey,
@@ -150,9 +174,12 @@ export function DeviceModelDialog({
                   responseFormat: preset.responseFormat,
                 });
               }}
-            >
-              {preset.label}
-            </Chip>
+              selected={
+                values.baseUrl === preset.baseUrl &&
+                values.protocol === preset.protocol &&
+                values.model === preset.model
+              }
+            />
           ))}
         </View>
 
@@ -161,47 +188,46 @@ export function DeviceModelDialog({
           decision engine answers at `/systemone` and a chat model at `/chat/completions`, and the
           same host can serve either.
         */}
-        <View style={[styles.presets, { gap: theme.relay.spacing.xxs }]}>
+        <View style={[styles.chips, { gap: spacing.xs }]}>
           {DEVICE_MODEL_PROTOCOLS.map((protocol) => (
-            <Chip
-              compact
+            <BentoChoiceChip
               key={protocol.value}
+              label={protocol.label}
               onPress={() => changeValues({ ...values, protocol: protocol.value })}
               selected={values.protocol === protocol.value}
-            >
-              {protocol.label}
-            </Chip>
+            />
           ))}
         </View>
-        <AppText tone="muted" variant="caption">
+        <AppText style={{ color: theme.relay.bento.muted }} variant="caption">
           {DEVICE_MODEL_PROTOCOLS.find((entry) => entry.value === values.protocol)?.detail}
         </AppText>
 
-        <AppTextInput
+        <BentoField
           autoCapitalize="none"
-          errorMessage={baseUrlError}
+          error={baseUrlError}
           label="Where it answers"
           onChangeText={(baseUrl) => changeValues({ ...values, baseUrl })}
           placeholder="http://192.168.1.10:11434/v1"
           value={values.baseUrl}
         />
-        <AppTextInput
+        <BentoField
           autoCapitalize="none"
-          errorMessage={modelError}
+          error={modelError}
           label="Model"
           onChangeText={(model) => changeValues({ ...values, model })}
           placeholder="llama3.2:3b"
           value={values.model}
         />
-        <AppTextInput
+        <BentoField
           autoCapitalize="none"
-          errorMessage={keyError}
+          error={keyError}
           label={configured ? "Key (leave blank to keep the saved one)" : "Key (optional)"}
           onChangeText={(apiKey) => changeValues({ ...values, apiKey })}
+          placeholder="No key needed for most local models"
           secureTextEntry
           value={values.apiKey}
         />
-        <AppText tone="muted" variant="caption">
+        <AppText style={{ color: theme.relay.bento.muted }} variant="caption">
           Most models you run yourself need no key.
         </AppText>
 
@@ -210,38 +236,34 @@ export function DeviceModelDialog({
           has nothing to shape, so offering the control there would be a setting with no effect.
         */}
         {values.protocol === "system-one" ? null : (
-          <View style={[styles.presets, { gap: theme.relay.spacing.xxs }]}>
+          <View style={[styles.chips, { gap: spacing.xs }]}>
             {RESPONSE_FORMATS.map((format) => (
-              <Chip
-                compact
+              <BentoChoiceChip
                 key={format.value}
+                label={format.label}
                 onPress={() => changeValues({ ...values, responseFormat: format.value })}
                 selected={values.responseFormat === format.value}
-              >
-                {format.label}
-              </Chip>
+              />
             ))}
           </View>
         )}
 
         {errorMessage === undefined ? null : (
-          <StatusMessage tone="error">{errorMessage}</StatusMessage>
+          <BentoRuleNotice message={errorMessage} title="Not saved" tone="coral" />
         )}
-        {testPending ? (
-          <AppText accessibilityLiveRegion="polite" tone="muted" variant="caption">
-            {MODEL_TESTING_MESSAGE}
-          </AppText>
-        ) : null}
+        {testPending ? <BentoRuleNotice message={MODEL_TESTING_MESSAGE} tone="butter" /> : null}
         {outcome === undefined ? null : (
-          <StatusMessage tone={outcome.tone}>{outcome.message}</StatusMessage>
+          <BentoRuleNotice
+            message={outcome.message}
+            tone={outcome.tone === "success" ? "mint" : "coral"}
+          />
         )}
-        {testError === undefined ? null : <StatusMessage tone="error">{testError}</StatusMessage>}
+        {testError === undefined ? null : <BentoRuleNotice message={testError} tone="coral" />}
       </View>
-    </AppDialog>
+    </SettingsDialog>
   );
 }
 
 const styles = StyleSheet.create({
-  form: { width: "100%" },
-  presets: { flexDirection: "row", flexWrap: "wrap" },
+  chips: { flexDirection: "row", flexWrap: "wrap" },
 });

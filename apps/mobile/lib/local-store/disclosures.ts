@@ -127,11 +127,12 @@ export async function deviceDisclosures(
 }
 
 /**
- * The most recent failed attempt for one tenant, optionally for one rule and since a moment.
+ * The latest attempt for one tenant, optionally for one rule and since a moment, only if it failed.
  *
  * Model failures need a home in the interface: a rule that keeps waiting for a model is
  * indistinguishable from one the model rejected, so the last fixed failure explanation is what
- * Settings and the rule show. Successes are not returned here; the history screen shows those.
+ * Settings and the rule show. A later success clears it, so the query looks at the latest attempt
+ * rather than the latest failure.
  */
 export async function latestDeviceFailure(
   database: LocalStore,
@@ -139,7 +140,7 @@ export async function latestDeviceFailure(
   options: { filterRuleId?: string | undefined; since?: string | undefined } = {},
 ): Promise<StoredDeviceDisclosure | undefined> {
   const params: SqlParameter[] = [tenantId];
-  let filter = "tenant_id = ? AND failure_reason IS NOT NULL";
+  let filter = "tenant_id = ?";
   if (options.filterRuleId !== undefined) {
     filter += " AND filter_rule_id = ?";
     params.push(options.filterRuleId);
@@ -156,14 +157,21 @@ export async function latestDeviceFailure(
       LIMIT 1`,
     params,
   );
-  return row ?? undefined;
+  return row !== undefined && row !== null && row.failure_reason !== null ? row : undefined;
 }
 
-/** The last failed attempt for each rule, keyed by rule revision id, for the Rules list. */
+/** The latest attempt for each rule, only where that attempt failed, for the Rules list. */
 export async function latestDeviceFailuresByRule(
   database: LocalStore,
   tenantId: string,
+  options: { since?: string | undefined } = {},
 ): Promise<Map<string, StoredDeviceDisclosure>> {
+  const params: SqlParameter[] = [tenantId];
+  let sinceFilter = "";
+  if (options.since !== undefined) {
+    sinceFilter = " AND d.created_at >= ?";
+    params.push(options.since);
+  }
   const rows = await database.getAllAsync<StoredDeviceDisclosure>(
     `SELECT ${DISCLOSURE_COLUMNS}
        FROM ai_disclosures d
@@ -175,11 +183,10 @@ export async function latestDeviceFailuresByRule(
             FROM ai_disclosures x
            WHERE x.tenant_id = d.tenant_id
              AND x.filter_rule_id = d.filter_rule_id
-             AND x.failure_reason IS NOT NULL
            ORDER BY x.created_at DESC, x.rowid DESC
            LIMIT 1
-        )`,
-    [tenantId],
+        )${sinceFilter}`,
+    params,
   );
   return new Map(
     rows

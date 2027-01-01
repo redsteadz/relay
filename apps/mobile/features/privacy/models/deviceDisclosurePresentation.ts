@@ -2,17 +2,23 @@ import { SEMANTIC_DISCLOSURE_PURPOSE } from "@relay/contracts";
 
 import { deviceSemanticRefusalExplanation } from "@/lib/device-semantic";
 import type { StoredDeviceDisclosure } from "@/lib/local-store";
+import { logMobileError } from "@/lib/observability";
 
 import { formatPrivacyDate } from "./privacyPresentation";
 
 const REFUSALS = new Set([
+  "bad-key",
   "endpoint-invalid",
   "endpoint-unreachable",
+  "forbidden",
   "invalid-response",
+  "no-credit",
   "not-configured",
+  "rate-limited",
   "rejected",
   "response-too-large",
   "timed-out",
+  "wrong-address-or-model",
 ] as const);
 
 type Refusal = Parameters<typeof deviceSemanticRefusalExplanation>[0];
@@ -35,7 +41,12 @@ function parseStringList(value: string): string[] {
     const parsed: unknown = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((entry): entry is string => typeof entry === "string");
-  } catch {
+  } catch (error: unknown) {
+    logMobileError("privacy.device_disclosure_fields_unreadable", error, {
+      code: "DEVICE_DISCLOSURE_FIELDS_UNREADABLE",
+      integration: "expo-sqlite",
+      operation: "parseDisclosedFields",
+    });
     return [];
   }
 }
@@ -57,7 +68,12 @@ function parseRedactions(value: string): { count: number; field: string; kind: s
       }
     }
     return entries;
-  } catch {
+  } catch (error: unknown) {
+    logMobileError("privacy.device_disclosure_redactions_unreadable", error, {
+      code: "DEVICE_DISCLOSURE_REDACTIONS_UNREADABLE",
+      integration: "expo-sqlite",
+      operation: "parseRedactions",
+    });
     return [];
   }
 }

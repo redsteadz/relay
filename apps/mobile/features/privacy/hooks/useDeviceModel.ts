@@ -5,6 +5,7 @@ import type { DeviceSemanticConfig } from "@relay/contracts";
 import {
   clearDeviceSemanticConfig,
   readDeviceSemanticConfig,
+  readDeviceSemanticConfigSavedAt,
   setDeviceSemanticExistingAgreement,
   writeDeviceSemanticConfig,
 } from "@/lib/device-semantic-config";
@@ -26,6 +27,7 @@ import {
  */
 export function useDeviceModel(tenantId: string | undefined) {
   const [config, setConfig] = useState<DeviceSemanticConfig>();
+  const [savedAt, setSavedAt] = useState<string>();
   const [loading, setLoading] = useState(tenantId !== undefined);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -35,12 +37,16 @@ export function useDeviceModel(tenantId: string | undefined) {
   const refresh = useCallback(async () => {
     if (tenantId === undefined) {
       setConfig(undefined);
+      setSavedAt(undefined);
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      setConfig(await readDeviceSemanticConfig(tenantId));
+      const next = await readDeviceSemanticConfig(tenantId);
+      const saved = await readDeviceSemanticConfigSavedAt(tenantId);
+      setConfig(next);
+      setSavedAt(saved ?? next?.activeSince);
     } finally {
       setLoading(false);
     }
@@ -62,12 +68,15 @@ export function useDeviceModel(tenantId: string | undefined) {
       setSaving(true);
       setSaveError(null);
       try {
-        const next = deviceModelConfigFrom(values);
+        const form = deviceModelConfigFrom(values);
         const retained =
-          next.apiKey === undefined && config?.apiKey !== undefined
-            ? { ...next, apiKey: config.apiKey }
-            : next;
-        setConfig(await writeDeviceSemanticConfig(tenantId, retained));
+          form.apiKey === undefined && config?.apiKey !== undefined
+            ? { ...form, apiKey: config.apiKey }
+            : form;
+        const stored = await writeDeviceSemanticConfig(tenantId, retained);
+        const saved = await readDeviceSemanticConfigSavedAt(tenantId);
+        setConfig(stored);
+        setSavedAt(saved ?? stored.activeSince);
       } catch (error: unknown) {
         reportUnexpectedUiError(error, "ui.device_model_save_failed", {
           code: "DEVICE_MODEL_SAVE_FAILED",
@@ -114,7 +123,9 @@ export function useDeviceModel(tenantId: string | undefined) {
       try {
         const next = await setDeviceSemanticExistingAgreement(tenantId, allowed);
         if (next !== undefined) {
+          const saved = await readDeviceSemanticConfigSavedAt(tenantId);
           setConfig(next);
+          setSavedAt(saved ?? next.activeSince);
           return true;
         }
         return false;
@@ -140,6 +151,7 @@ export function useDeviceModel(tenantId: string | undefined) {
     try {
       await clearDeviceSemanticConfig(tenantId);
       setConfig(undefined);
+      setSavedAt(undefined);
     } finally {
       setSaving(false);
     }
@@ -152,6 +164,7 @@ export function useDeviceModel(tenantId: string | undefined) {
     refresh,
     remove,
     save,
+    savedAt,
     saveError,
     saving,
     setExistingAgreement,

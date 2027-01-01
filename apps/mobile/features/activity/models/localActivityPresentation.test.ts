@@ -70,29 +70,33 @@ function quiet(
 
 describe("local activity entries", () => {
   it("names model calls and separates failures into errors", () => {
-    const entries = modelActivityEntries([
-      disclosure(),
-      disclosure({
-        decision: "undecided",
-        disclosed: 0,
-        disclosed_fields: "[]",
-        endpoint_host: null,
-        failure_reason: "rejected",
-        id: "d2",
-        model: "jev-latest",
-      }),
-    ]);
+    const ruleNames = new Map([["rule-1", "Receipts"]]);
+    const entries = modelActivityEntries(
+      [
+        disclosure(),
+        disclosure({
+          decision: "undecided",
+          disclosed: 0,
+          disclosed_fields: "[]",
+          endpoint_host: null,
+          failure_reason: "rejected",
+          id: "d2",
+          model: "jev-latest",
+        }),
+      ],
+      ruleNames,
+    );
     expect(entries[0]).toMatchObject({
       detail: "jev-latest · Sent to openrouter.ai",
       fields: ["subject", "sender"],
       kind: "model",
-      title: "Rule checked by your model",
+      title: "Receipts · model call",
     });
     expect(entries[0]?.tags?.[0]).toMatchObject({ label: "Matched" });
     expect(entries[1]).toMatchObject({
       kind: "error",
       note: "No request left this phone.",
-      title: "Model error",
+      title: "Receipts: model error",
     });
     expect(entries[1]?.detail).toContain("refused the request");
   });

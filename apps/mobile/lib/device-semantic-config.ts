@@ -26,6 +26,34 @@ export function deviceSemanticConfigKey(tenantId: string): string {
   return `relay-semantic.${tenantId}`;
 }
 
+/**
+ * When the model settings were last saved, kept beside the configuration.
+ *
+ * `activeSince` answers when a model started checking new messages, which stays put when a key is
+ * fixed on the same host. A failure older than the last save is no longer the reader's problem, so
+ * the interface reads this timestamp instead and clears old errors once settings change.
+ */
+export function deviceSemanticConfigSavedKey(tenantId: string): string {
+  return `relay-semantic-saved.${tenantId}`;
+}
+
+export async function readDeviceSemanticConfigSavedAt(
+  tenantId: string,
+): Promise<string | undefined> {
+  const raw = await readRaw(deviceSemanticConfigSavedKey(tenantId));
+  if (raw === null) return undefined;
+  return Number.isNaN(Date.parse(raw)) ? undefined : raw;
+}
+
+/** The moment errors from before a settings change stop showing; old configs fall back to activeSince. */
+export async function readDeviceSemanticErrorWatermark(
+  tenantId: string,
+): Promise<string | undefined> {
+  const savedAt = await readDeviceSemanticConfigSavedAt(tenantId);
+  if (savedAt !== undefined) return savedAt;
+  return (await readDeviceSemanticConfig(tenantId))?.activeSince;
+}
+
 async function readRaw(key: string): Promise<string | null> {
   if (Platform.OS === "web") return volatileWebConfigs.get(key) ?? null;
   try {
@@ -107,7 +135,8 @@ export async function writeDeviceSemanticConfig(
   now: () => string = () => new Date().toISOString(),
 ): Promise<DeviceSemanticConfig> {
   const parsed = deviceSemanticConfigSchema.parse(config);
-  const previous = await readDeviceSemanticConfig(tenantId, now);
+  const savedAt = now();
+  const previous = await readDeviceSemanticConfig(tenantId, () => savedAt);
   const sameHost =
     previous !== undefined &&
     endpointOrigin(previous.baseUrl) !== undefined &&
@@ -122,14 +151,15 @@ export async function writeDeviceSemanticConfig(
       stored = { ...parsed, allowExisting: true };
       delete stored.activeSince;
     } else {
-      stored = { ...parsed, activeSince: previous.activeSince ?? parsed.activeSince ?? now() };
+      stored = { ...parsed, activeSince: previous.activeSince ?? parsed.activeSince ?? savedAt };
       delete stored.allowExisting;
     }
   } else {
-    stored = { ...parsed, activeSince: parsed.activeSince ?? now() };
+    stored = { ...parsed, activeSince: parsed.activeSince ?? savedAt };
     delete stored.allowExisting;
   }
   await writeRaw(deviceSemanticConfigKey(tenantId), JSON.stringify(stored));
+  await writeRaw(deviceSemanticConfigSavedKey(tenantId), savedAt);
   return stored;
 }
 
@@ -143,14 +173,16 @@ export async function setDeviceSemanticExistingAgreement(
   allowed: boolean,
   now: () => string = () => new Date().toISOString(),
 ): Promise<DeviceSemanticConfig | undefined> {
-  const current = await readDeviceSemanticConfig(tenantId, now);
+  const savedAt = now();
+  const current = await readDeviceSemanticConfig(tenantId, () => savedAt);
   if (current === undefined) return undefined;
   const next: DeviceSemanticConfig = allowed
     ? { ...current, allowExisting: true }
-    : { ...current, activeSince: now() };
+    : { ...current, activeSince: savedAt };
   if (allowed) delete next.activeSince;
   else delete next.allowExisting;
   await writeRaw(deviceSemanticConfigKey(tenantId), JSON.stringify(next));
+  await writeRaw(deviceSemanticConfigSavedKey(tenantId), savedAt);
   return next;
 }
 
@@ -161,14 +193,16 @@ export async function setDeviceSemanticExistingAgreement(
  * revoke the other, because neither is derivable from the other.
  */
 export async function clearDeviceSemanticConfig(tenantId: string): Promise<void> {
-  const key = deviceSemanticConfigKey(tenantId);
+  const keys = [deviceSemanticConfigKey(tenantId), deviceSemanticConfigSavedKey(tenantId)];
   if (Platform.OS === "web") {
-    volatileWebConfigs.delete(key);
+    for (const key of keys) volatileWebConfigs.delete(key);
     return;
   }
-  try {
-    await SecureStore.deleteItemAsync(key);
-  } catch {
-    // Already gone is the outcome this was asked for.
+  for (const key of keys) {
+    try {
+      await SecureStore.deleteItemAsync(key);
+    } catch {
+      // Already gone is the outcome this was asked for.
+    }
   }
 }

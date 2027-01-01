@@ -26,6 +26,7 @@ import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceC
 import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
 import { BentoCenterState } from "@/features/inbox/components/bento/BentoCenterState";
 import { useAuth } from "@/lib/auth-context";
+import { demoModeEnabled } from "@/lib/demo/mode";
 import { localStoreSupported } from "@/lib/local-store";
 import { reportUnexpectedUiError } from "@/lib/observability";
 import { fontFamilies, useRelayTheme } from "@/theme";
@@ -82,7 +83,11 @@ export default function ActivityScreen() {
   const { bento, layout, sizes, spacing } = theme.relay;
   const { client, session } = useAuth();
   const mode = useDeviceCaptureMode();
-  const localTenantId = session === null && localStoreSupported() ? mode.tenantId : undefined;
+  const localTenantId = demoModeEnabled()
+    ? mode.tenantId
+    : session === null && localStoreSupported()
+      ? mode.tenantId
+      : undefined;
   const usingLocal = localTenantId !== undefined;
 
   const local = useLocalActivity(localTenantId);

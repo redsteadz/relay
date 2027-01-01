@@ -185,7 +185,7 @@ describe("recording what the device disclosed", () => {
     }
   });
 
-  it("finds the last failure only, not a later success", async () => {
+  it("shows a failure only while the latest attempt failed", async () => {
     const { close, store: database } = store();
     try {
       await recordDeviceDisclosure(
@@ -207,7 +207,8 @@ describe("recording what the device disclosed", () => {
         { filterRuleId: RULE, id: "d2", result: answered("match"), sourceItemId: ITEM },
         "2027-01-01T10:05:00.000Z",
       );
-      expect((await latestDeviceFailure(database, TENANT))?.failure_reason).toBe("rejected");
+      expect(await latestDeviceFailure(database, TENANT)).toBeUndefined();
+      expect((await latestDeviceFailuresByRule(database, TENANT)).size).toBe(0);
       expect(await latestDeviceFailure(database, "70000000-0000-4000-8000-0000000000f2")).toBe(
         undefined,
       );
@@ -264,6 +265,15 @@ describe("recording what the device disclosed", () => {
           since: "2027-01-01T10:30:00.000Z",
         })) ?? undefined,
       ).toBeUndefined();
+      const sinceMid = await latestDeviceFailuresByRule(database, TENANT, {
+        since: "2027-01-01T10:30:00.000Z",
+      });
+      expect(sinceMid.get(RULE)?.id).toBe("d2");
+      expect(sinceMid.get(otherRule)).toBeUndefined();
+      const sinceLate = await latestDeviceFailuresByRule(database, TENANT, {
+        since: "2027-01-01T11:30:00.000Z",
+      });
+      expect(sinceLate.size).toBe(0);
     } finally {
       close();
     }

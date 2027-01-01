@@ -22,6 +22,7 @@ import {
   filterSaveErrorMessage,
   filterSaveRequest,
   latestFilterRevisions,
+  partitionUnsupportedClauses,
   previewFilterCompilation,
   previewFilterOutcomes,
   ruleCategoryChoices,
@@ -185,7 +186,16 @@ describe("explainUnsupportedClauses", () => {
     ]);
     expect(explained[0]?.detail).toContain("cannot choose an action");
     expect(explained[1]?.detail).toContain("match nothing");
-    expect(explained[2]?.detail).toContain("question for a model");
+    expect(explained[2]?.detail).toContain("model decides this part");
+  });
+
+  it("separates a valid model clause from text the compiler could not use", () => {
+    const split = partitionUnsupportedClauses([
+      { reason: "action-intent-not-allowed", text: "delete it" },
+      { reason: "semantic-required", text: "feels urgent" },
+    ]);
+    expect(split.modelDecided.map((clause) => clause.text)).toStrictEqual(["feels urgent"]);
+    expect(split.notUsed.map((clause) => clause.text)).toStrictEqual(["delete it"]);
   });
 });
 

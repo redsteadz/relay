@@ -64,12 +64,19 @@ function decisionTag(decision: string): BentoRowTag {
   return { icon: "help", key: "decision", label: "Not sure", tone: "butter" };
 }
 
-/** Model calls the phone made, from the disclosure rows. Failures are Errors; the rest are Model. */
+/**
+ * Model calls the phone made, from the disclosure rows. Failures are Errors; the rest are Model.
+ *
+ * Each entry names the rule it was asked for, because "a rule checked by your model" beside a
+ * model and a host does not say which rule kept waiting or sent the fields.
+ */
 export function modelActivityEntries(
   disclosures: readonly StoredDeviceDisclosure[],
+  ruleNames: ReadonlyMap<string, string> = new Map(),
 ): BentoActivityEntry[] {
   return disclosures.map((row) => {
     const view = deviceDisclosureView(row);
+    const ruleName = row.filter_rule_id === null ? undefined : ruleNames.get(row.filter_rule_id);
     if (row.failure_reason !== null) {
       return {
         detail: view.failureMessage ?? "The model did not answer.",
@@ -80,7 +87,7 @@ export function modelActivityEntries(
         note: view.sent ? `${view.model} · ${view.hostLabel}` : "No request left this phone.",
         occurredAt: row.created_at,
         tags: [{ icon: "alert-outline", key: "error", label: "Model error", tone: "coral" }],
-        title: "Model error",
+        title: ruleName === undefined ? "Model error" : `${ruleName}: model error`,
         tone: "coral",
       };
     }
@@ -93,7 +100,7 @@ export function modelActivityEntries(
       note: "Field names only. Prompts and message text are never recorded.",
       occurredAt: row.created_at,
       tags: [decisionTag(row.decision)],
-      title: view.purpose,
+      title: ruleName === undefined ? view.purpose : `${ruleName} · model call`,
       tone: "lilac",
     };
   });

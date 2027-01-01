@@ -26,7 +26,7 @@ export function SettingsModelCard({ tenantId }: SettingsModelCardProps) {
   const model = useDeviceModel(tenantId);
   const lastError = useLastModelError(
     model.config === undefined ? undefined : tenantId,
-    model.config?.activeSince,
+    model.savedAt,
   );
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(false);
