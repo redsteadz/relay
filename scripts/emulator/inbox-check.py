@@ -2531,6 +2531,117 @@ VALUES
     def full_logcat(self) -> str:
         return self.adb_quiet("logcat", "-d", "-v", "threadtime", timeout=120)
 
+    def group_downgrade_check(self) -> None:
+        """Open the previous build over the upgraded data and check saved messages still open."""
+        self.current_group = "downgrade-check"
+        self.log("=== group downgrade-check ===")
+        self.set_timezone()
+        self.set_clock(local_pkt(2027, 1, 1, 14, 0))
+        self.wake_screen()
+        version_before = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        archive_before = self.app_sql(
+            "databases/relay-capture.db", "SELECT COUNT(*) FROM capture_archive;\n"
+        ).strip()
+        source_before = self.app_sql(
+            "files/SQLite/relay-local.db", "SELECT COUNT(*) FROM source_items;\n"
+        ).strip()
+        self.log(
+            f"DOWNGRADE before launch: schema v{version_before}, "
+            f"{archive_before} archive rows, {source_before} source rows"
+        )
+        evidence = self.out / "evidence" / "downgrade-check"
+        evidence.mkdir(parents=True, exist_ok=True)
+        baseline_crashes = self.relay_crash_count()
+        for attempt in (1, 2):
+            self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+            self.launch_direct() if self.bundled else self.launch_dev_url()
+            self._finish_launch_to_inbox()
+            inbox = self.wait_until(
+                lambda candidate: candidate
+                if "3 copies" in candidate
+                and "Old message saved before the update." in candidate
+                and "Dinner due 2027-01-02" in candidate
+                else None,
+                15,
+                overlay=False,
+            )
+            self.require(
+                inbox is not None,
+                f"downgrade opens saved Inbox attempt {attempt}",
+                "the previous build opens to Inbox with the old repeat group and dated message",
+            )
+            if attempt == 1:
+                self.require(
+                    "Rule filed parcel update." in (inbox or ""),
+                    "downgrade shows newer saved message",
+                    "the message filed after the update is still visible in the previous build",
+                )
+        self.pass_check(
+            "downgrade opens twice",
+            "the previous build opened to saved messages on two fresh launches",
+        )
+        version_after = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        archive_after = self.app_sql(
+            "databases/relay-capture.db", "SELECT COUNT(*) FROM capture_archive;\n"
+        ).strip()
+        source_after = self.app_sql(
+            "files/SQLite/relay-local.db", "SELECT COUNT(*) FROM source_items;\n"
+        ).strip()
+        self.require(
+            version_after == version_before,
+            "downgrade keeps schema",
+            f"local store stayed at schema v{version_after} (was v{version_before})",
+        )
+        self.require(
+            archive_after == archive_before and source_after == source_before,
+            "downgrade keeps saved rows",
+            f"archive {archive_after}/{archive_before}, source_items {source_after}/{source_before}",
+        )
+        seed_path = self.out / "seed-state.json"
+        if seed_path.exists():
+            state = json.loads(seed_path.read_text(encoding="utf-8"))
+            ids = state.get("archive_ids", [])
+            if ids:
+                quoted = ",".join(f"'{row_id}'" for row_id in ids)
+                seed_archive = self.app_sql(
+                    "databases/relay-capture.db",
+                    f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+                ).strip()
+                seed_source = self.app_sql(
+                    "files/SQLite/relay-local.db",
+                    f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+                ).strip()
+                self.require(
+                    seed_archive == str(len(ids)) and seed_source == str(len(ids)),
+                    "downgrade keeps original seed rows",
+                    f"seed archive {seed_archive}/{len(ids)}, source_items {seed_source}/{len(ids)}",
+                )
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "downgrade keeps saved app choice",
+            "saved notification app and active capture survive the rollback",
+        )
+        full = self.full_logcat()
+        (evidence / "downgrade-full.log").write_text(full, encoding="utf-8")
+        db_lines = [line for line in full.splitlines() if "database." in line]
+        events = sorted(
+            set(re.findall(r'"event":"(database\.[^"]+)"', "\n".join(db_lines)))
+        )
+        if db_lines:
+            (evidence / "downgrade-database-lines.txt").write_text(
+                "\n".join(db_lines) + "\n", encoding="utf-8"
+            )
+        self.log(
+            "DOWNGRADE database events: " + (", ".join(events) if events else "none")
+        )
+        self.require(
+            self.relay_crash_count() <= baseline_crashes,
+            "downgrade no new crash",
+            "no new Relay crash appeared while opening the previous build",
+        )
+        self.snapshot("downgrade-inbox", include_full_logcat=True)
+
     def group_update_seed(self) -> None:
         """Seed aa9315a with saved messages and capture app choices before the update."""
         self.start_group("update-seed", local_pkt(2027, 1, 1, 11, 0))
@@ -3900,6 +4011,7 @@ VALUES
             "delete-all": self.group_delete_all,
             "tab-probe": self.group_tab_probe,
             "today-probe": self.group_today_probe,
+            "downgrade-check": self.group_downgrade_check,
             "update-seed": self.group_update_seed,
             "phone-update": self.group_phone_update,
             "saving-notice": self.group_saving_notice,
