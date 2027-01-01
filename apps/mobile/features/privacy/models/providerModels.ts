@@ -308,6 +308,14 @@ export function providerConfigFromForm(
   };
 }
 
+/** Replaces the saved key on the same endpoint, keeping its model, protocol and boundaries. */
+export function configWithReplacedKey(
+  config: DeviceSemanticConfig,
+  apiKey: string,
+): DeviceSemanticConfig {
+  return { ...config, apiKey: apiKey.trim() };
+}
+
 export function providerForConfig(
   config: DeviceSemanticConfig | undefined,
 ): DeviceModelProvider | undefined {

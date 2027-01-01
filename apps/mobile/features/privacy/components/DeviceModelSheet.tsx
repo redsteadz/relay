@@ -31,6 +31,7 @@ import {
 import {
   configKind,
   configTitle,
+  configWithReplacedKey,
   connectFailureMessage,
   DEVICE_MODEL_PROVIDERS,
   emptyProviderForm,
@@ -51,7 +52,7 @@ import { WhatModelSeesContent, type WhatModelSeesMessage } from "./WhatModelSees
 
 type DeviceModelController = ReturnType<typeof useDeviceModel>;
 
-type View_ = "connected" | "confirm" | "form" | "models" | "privacy" | "providers";
+type View_ = "connected" | "confirm" | "form" | "key" | "models" | "privacy" | "providers";
 
 type FieldError = { field: "address" | "key" | "model"; message: string };
 
@@ -194,7 +195,7 @@ function ChoiceRow({
   const scale = useBentoScale();
   return (
     <Pressable
-      accessibilityLabel={`${label}: ${value}, ${sub}`}
+      accessibilityLabel={sub.length > 0 ? `${label}: ${value}, ${sub}` : `${label}: ${value}`}
       accessibilityRole="button"
       onPress={onPress}
       style={({ pressed }) => [
@@ -224,9 +225,11 @@ function ChoiceRow({
         >
           {value}
         </AppText>
-        <AppText style={{ color: bento.muted, textAlign: "right" }} variant="caption">
-          {sub}
-        </AppText>
+        {sub.length > 0 ? (
+          <AppText style={{ color: bento.muted, textAlign: "right" }} variant="caption">
+            {sub}
+          </AppText>
+        ) : null}
       </View>
       <Icon color={bento.muted} size={scale(sizes.icon.md)} source="chevron-right" />
     </Pressable>
@@ -404,6 +407,7 @@ export function DeviceModelSheet({
   const [modelsFrom, setModelsFrom] = useState<"connected" | "form">("form");
   const [query, setQuery] = useState("");
   const [showKey, setShowKey] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
   const [fieldError, setFieldError] = useState<FieldError>();
   const [busy, setBusy] = useState<Busy>("none");
   const [notice, setNotice] = useState<string>();
@@ -418,6 +422,7 @@ export function DeviceModelSheet({
     setNotice(undefined);
     setBusy("none");
     setShowKey(false);
+    setKeyDraft("");
     setQuery("");
     setModels([]);
     setModelsStatus("ready");
@@ -444,6 +449,7 @@ export function DeviceModelSheet({
   }, [config, provider, view]);
 
   const host = config === undefined ? "" : modelHostLabel(config);
+  const connectedProvider = config === undefined ? undefined : providerForConfig(config);
   const busyNow = busy !== "none" || model.saving;
   const modelSelected = models.find((option) => option.id === form.modelId);
   const privacyHost = initialPrivacy?.host ?? host;
@@ -507,6 +513,11 @@ export function DeviceModelSheet({
       }));
       setStage("model");
     } catch (error: unknown) {
+      reportUnexpectedUiError(error, "ui.device_model_list_failed", {
+        code: "DEVICE_MODEL_LIST_FAILED",
+        integration: "device-semantic",
+        operation: "loadProviderModels",
+      });
       const mapped = providerModelsErrorMessage(error, nextProvider.id);
       setFieldError({ field: mapped.field, message: mapped.message });
     } finally {
@@ -620,6 +631,33 @@ export function DeviceModelSheet({
     }
   }
 
+  function openReplaceKey() {
+    if (config === undefined) return;
+    setKeyDraft("");
+    setFieldError(undefined);
+    setNotice(undefined);
+    setShowKey(false);
+    setView("key");
+  }
+
+  async function saveReplacedKey() {
+    if (config === undefined || busyNow) return;
+    const nextKey = keyDraft.trim();
+    if (nextKey.length === 0) {
+      setFieldError({ field: "key", message: "Add a key to connect." });
+      return;
+    }
+    const keyError = deviceModelKeyError(nextKey);
+    if (keyError !== undefined) {
+      setFieldError({ field: "key", message: keyError });
+      return;
+    }
+    setFieldError(undefined);
+    setNotice(undefined);
+    const currentProvider = providerForConfig(config) ?? providerById("other");
+    await testAndSave(currentProvider.id, configWithReplacedKey(config, nextKey));
+  }
+
   async function openConnectedModels() {
     if (config === undefined || busyNow) return;
     const currentProvider = providerForConfig(config);
@@ -661,6 +699,11 @@ export function DeviceModelSheet({
       setModels(loaded);
       setModelsStatus("ready");
     } catch (error: unknown) {
+      reportUnexpectedUiError(error, "ui.device_model_list_failed", {
+        code: "DEVICE_MODEL_LIST_FAILED",
+        integration: "device-semantic",
+        operation: "loadProviderModels",
+      });
       if (error instanceof RangeError) {
         setModelsStatus("error");
         return;
@@ -991,6 +1034,61 @@ export function DeviceModelSheet({
         />
       ) : null}
 
+      {view === "key" ? (
+        <>
+          <BentoSheetHeader
+            onBack={() => {
+              setFieldError(undefined);
+              setNotice(undefined);
+              setKeyDraft("");
+              setShowKey(false);
+              setView("connected");
+            }}
+            title="API key"
+          />
+          <ScrollView
+            contentContainerStyle={{ gap: spacing.md }}
+            keyboardShouldPersistTaps="handled"
+          >
+            <BentoTextField
+              autoCapitalize="none"
+              error={fieldError?.field === "key" ? fieldError.message : undefined}
+              label="API key"
+              onChangeText={(apiKey) => {
+                setKeyDraft(apiKey);
+                setFieldError(undefined);
+              }}
+              onToggleSecure={() => setShowKey((value) => !value)}
+              placeholder={
+                connectedProvider?.id === "jev"
+                  ? "Jev API key"
+                  : connectedProvider?.id === "other"
+                    ? "Optional"
+                    : "sk-or-…"
+              }
+              secureTextEntry={!showKey}
+              value={keyDraft}
+            />
+            {fieldError !== undefined && fieldError.field !== "key" ? (
+              <Notice message={fieldError.message} />
+            ) : null}
+            {notice === undefined ? null : <Notice message={notice} tone="butter" />}
+            {model.saveError === null ? null : (
+              <Notice message="That could not be saved on this phone." />
+            )}
+          </ScrollView>
+          <BentoButton
+            disabled={busyNow}
+            fullWidth
+            label={busy === "connecting" ? "Checking…" : "Save key"}
+            large
+            loading={busy === "connecting"}
+            onPress={() => void saveReplacedKey()}
+            tone="blue"
+          />
+        </>
+      ) : null}
+
       {view === "connected" && config !== undefined ? (
         <>
           <BentoSheetHeader onClose={onDismiss} title="Model" />
@@ -1063,6 +1161,15 @@ export function DeviceModelSheet({
               sub={configKind(config) === "decision" ? "Decision engine" : "Chat model"}
               value={config.model}
             />
+
+            {connectedProvider?.field === "address" ? null : (
+              <ChoiceRow
+                label="API key"
+                onPress={openReplaceKey}
+                sub=""
+                value={config.apiKey === undefined ? "Not set" : "Replace"}
+              />
+            )}
 
             <Pressable
               accessibilityLabel="What the model sees"

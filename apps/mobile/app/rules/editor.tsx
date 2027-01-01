@@ -272,6 +272,7 @@ export default function RuleEditorScreen() {
     (conditionMode === "apps"
       ? appsChanged || sentence.trim() !== initial.sentence
       : textIntent.trim() !== initial.textIntent);
+  const editedName = renaming && nameDraft.trim().length > 0 ? nameDraft.trim() : name.trim();
   const dirty = isNew
     ? apps.length > 0 || sentence.trim().length > 0 || categoryId !== undefined
     : conditionChanged ||
@@ -279,7 +280,7 @@ export default function RuleEditorScreen() {
       textIntent.trim() !== initial.textIntent ||
       categoryId !== initial.categoryId ||
       enabled !== initial.enabled ||
-      name.trim() !== initial.name;
+      editedName !== initial.name;
 
   const composedIntent = useMemo(() => {
     if (conditionMode === "text") return textIntent.trim();
@@ -319,7 +320,7 @@ export default function RuleEditorScreen() {
 
   const categoryRequired =
     categoryId === undefined && !(existing !== undefined && initial.categoryId === undefined);
-  const nameForSave = existing !== undefined ? name.trim() : ruleNameFromSentence(sentence);
+  const nameForSave = existing !== undefined ? editedName : ruleNameFromSentence(sentence);
   const builderError =
     conditionMode === "apps"
       ? (rulePartsError({ applicationIds: apps, sentence }) ??

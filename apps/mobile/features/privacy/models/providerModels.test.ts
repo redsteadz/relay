@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  configWithReplacedKey,
   connectFailureMessage,
   loadOpenRouterModels,
   loadProviderModels,
@@ -141,6 +142,28 @@ describe("provider model lists", () => {
     );
     const options = await loadOpenRouterModels(fetcher);
     expect(options.map((option) => option.id)).toStrictEqual(["typesafe/jev-1.16"]);
+  });
+
+  it("replaces a saved key without changing the model or older-messages choice", () => {
+    const replaced = configWithReplacedKey(
+      {
+        allowExisting: true,
+        apiKey: "old-key",
+        baseUrl: "https://openrouter.ai/api/v1",
+        model: "typesafe/jev-1.16",
+        protocol: "system-one",
+        responseFormat: "json-object",
+      },
+      " new-key ",
+    );
+    expect(replaced).toStrictEqual({
+      allowExisting: true,
+      apiKey: "new-key",
+      baseUrl: "https://openrouter.ai/api/v1",
+      model: "typesafe/jev-1.16",
+      protocol: "system-one",
+      responseFormat: "json-object",
+    });
   });
 
   it("identifies the provider of a saved config and explains connect failures", () => {
