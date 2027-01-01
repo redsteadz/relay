@@ -79,9 +79,11 @@ function probability(value: unknown): number | undefined {
  * A reply carrying other answers, or the right answer under a different name, is a reply to a
  * different question.
  *
- * `noul` is the yes/no probability. Confidence is its distance from undecided rather than the
- * probability itself -- a `noul` of 0.02 is a *confident* no-match, and reporting 0.02 as the
+ * `noul` is the yes/no probability. Confidence is the probability of the answer actually given:
+ * `max(noul, 1 - noul)`. A `noul` of 0.02 is a *confident* no-match, so reporting 0.02 as the
  * confidence would make `resolveSemanticDecision` discard the clearest answers the model gives.
+ * A plain `max` also keeps the clause's own `minimumConfidence` meaning the same thing for a
+ * decision engine and a chat model: 0.8 accepts a yes at p >= 0.8, not only at p >= 0.9.
  *
  * `confidence` is read in preference where the endpoint supplies one, because an endpoint that
  * reports its own certainty knows more about it than this arithmetic does.
@@ -105,7 +107,7 @@ export function parseSystemOneEvaluation(payload: unknown): SystemOneParse {
 
   const reported = probability(record.confidence);
   const matched = noul >= 0.5;
-  // Distance from undecided, rescaled to 0..1: 0.5 is no information, 0 and 1 are certainty.
-  const derived = Math.abs(noul - 0.5) * 2;
+  // Probability of the answer given: 0.5 is no information, 0 and 1 are certainty.
+  const derived = Math.max(noul, 1 - noul);
   return { confidence: reported ?? derived, matched, status: "ok" };
 }

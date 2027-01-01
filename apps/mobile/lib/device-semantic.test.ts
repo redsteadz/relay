@@ -66,6 +66,28 @@ describe("deciding on the device", () => {
     expect(result.decision).toBe("undecided");
   });
 
+  it("applies the same 0.8 threshold to a decision engine's probability", async () => {
+    const systemOne = {
+      ...CONFIG,
+      model: "jev-latest",
+      protocol: "system-one" as const,
+    };
+    const systemReply = (noul: number) =>
+      new Response(JSON.stringify({ answers: { relayFilterMatch: { noul, type: "noul" } } }), {
+        status: 200,
+      });
+
+    const atThreshold = await evaluateDeviceSemanticClause(clause(), ITEM, systemOne, {
+      fetcher: () => Promise.resolve(systemReply(0.8)),
+    });
+    expect(atThreshold.decision).toBe("match");
+
+    const below = await evaluateDeviceSemanticClause(clause(), ITEM, systemOne, {
+      fetcher: () => Promise.resolve(systemReply(0.79)),
+    });
+    expect(below.decision).toBe("undecided");
+  });
+
   it("posts to the configured endpoint's chat-completions route", async () => {
     const fetcher = vi.fn().mockResolvedValue(reply("no-match", 0.9));
     await evaluateDeviceSemanticClause(clause(), ITEM, CONFIG, { fetcher });

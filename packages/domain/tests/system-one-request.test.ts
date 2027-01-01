@@ -70,16 +70,26 @@ describe("reading a decision engine's answer", () => {
 
   // The subtle one. A `noul` of 0.02 is a *confident* no-match; reporting 0.02 as the confidence
   // would make `resolveSemanticDecision` discard the clearest answers the model ever gives.
-  it("reads confidence as distance from undecided, not as the probability", () => {
+  it("reads confidence as the probability of the answer given", () => {
     const no = parseSystemOneEvaluation(reply({ noul: 0.02, type: "noul" }));
     const yes = parseSystemOneEvaluation(reply({ noul: 0.98, type: "noul" }));
     if (no.status !== "ok" || yes.status !== "ok") throw new Error("expected both to parse");
-    expect(no.confidence).toBeCloseTo(0.96);
-    expect(yes.confidence).toBeCloseTo(0.96);
+    expect(no.confidence).toBeCloseTo(0.98);
+    expect(yes.confidence).toBeCloseTo(0.98);
 
     const unsure = parseSystemOneEvaluation(reply({ noul: 0.5, type: "noul" }));
     if (unsure.status !== "ok") throw new Error("expected a parse");
-    expect(unsure.confidence).toBe(0);
+    expect(unsure.confidence).toBeCloseTo(0.5);
+  });
+
+  // 0.8 means the same thing on both protocols: a decision engine at p = 0.8 clears a clause whose
+  // minimumConfidence is 0.8, instead of needing p = 0.9 as the old distance mapping did.
+  it("clears a 0.8 threshold at a probability of 0.8", () => {
+    const atThreshold = parseSystemOneEvaluation(reply({ noul: 0.8, type: "noul" }));
+    const below = parseSystemOneEvaluation(reply({ noul: 0.79, type: "noul" }));
+    if (atThreshold.status !== "ok" || below.status !== "ok") throw new Error("expected parses");
+    expect(atThreshold).toMatchObject({ confidence: 0.8, matched: true });
+    expect(below.confidence).toBeCloseTo(0.79);
   });
 
   // An endpoint that reports its own certainty knows more about it than the arithmetic does.
