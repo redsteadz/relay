@@ -13,6 +13,7 @@ and activity exit-info. Any new Relay crash entry seen in the crash buffer is lo
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -2261,6 +2262,600 @@ VALUES
             f"{passes}/{trials} clean Settings opens with visible Inbox icon",
         )
 
+    # ---- phone update: seed old build, then check the upgraded install ------------------------
+    def resume_session(self, name: str, clock_epoch: int) -> None:
+        """Start a group on data the previous install or group already saved (never pm clear)."""
+        self.current_group = name
+        self.log(f"=== group {name} ===")
+        self.set_timezone()
+        self.set_clock(clock_epoch)
+        self.wake_screen()
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+
+    def open_today(self) -> str:
+        if not self.tap_tab("Today"):
+            raise CheckFailure("Today tab not found")
+        xml = self.wait_until(
+            lambda candidate: candidate
+            if "captured" in candidate and "filed" in candidate and "Top sources" in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot(f"today-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("Today screen did not open")
+        return xml
+
+    @staticmethod
+    def today_tile_counts(xml: str) -> tuple[int | None, int | None, int | None]:
+        captured = needs = filed = None
+        for element in ET.fromstring(xml).iter("node"):
+            desc = element.attrib.get("content-desc", "")
+            match = re.fullmatch(r"(\d+) messages? captured today", desc)
+            if match:
+                captured = int(match.group(1))
+                continue
+            match = re.fullmatch(r"(\d+) messages? need you", desc)
+            if match:
+                needs = int(match.group(1))
+                continue
+            match = re.fullmatch(r"(\d+) filed today", desc)
+            if match:
+                filed = int(match.group(1))
+        return captured, needs, filed
+
+    def wait_today_counts(
+        self, name: str, captured: int, needs: int, filed: int
+    ) -> str:
+        deadline = time.time() + 20
+        last = ""
+        counts: tuple[int | None, int | None, int | None] = (None, None, None)
+        while time.time() < deadline:
+            last = self.dump_xml()
+            counts = self.today_tile_counts(last)
+            if counts == (captured, needs, filed):
+                break
+            time.sleep(0.8)
+        self.require(
+            counts == (captured, needs, filed),
+            name,
+            f"Today shows captured/needs you/filed {counts} (expected {captured}/{needs}/{filed})",
+        )
+        return last
+
+    def group_update_seed(self) -> None:
+        """Seed aa9315a with saved messages and capture app choices before the update."""
+        self.start_group("update-seed", local_pkt(2027, 1, 1, 11, 0))
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        self.require(version == "4", "seed old schema v4", f"local store schema version {version}")
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "seed saved app choice",
+            "old build saved the fixture app and capture is active before seeding",
+        )
+        ids: list[str] = []
+        for index in range(3):
+            self.set_clock(local_pkt(2027, 1, 1, 11, 1 + index))
+            created = self.post(
+                ident=1500 + index,
+                conversation="Repeat Before Update",
+                sender="Repeat Before Update",
+                title="Repeat before update",
+                text="Repeated old message before update.",
+            )
+            ids += [row["id"] for row in created]
+        self.set_clock(local_pkt(2027, 1, 1, 11, 4))
+        ids += [
+            row["id"]
+            for row in self.post(
+                ident=1510,
+                sender="Old Sender",
+                title="Saved before update",
+                text="Old message saved before the update.",
+            )
+        ]
+        self.set_clock(local_pkt(2027, 1, 1, 11, 5))
+        ids += [
+            row["id"]
+            for row in self.post(
+                ident=1511,
+                sender="Old Sender",
+                title="Old dated plan",
+                text="Dinner due 2027-01-02, table for two at 7",
+            )
+        ]
+        self.relaunch_inbox()
+        quoted = ",".join(f"'{row_id}'" for row_id in ids)
+        deadline = time.time() + 30
+        derived = 0
+        while time.time() < deadline:
+            output = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COUNT(DISTINCT source_item_id) FROM ("
+                "SELECT source_item_id FROM relay_events WHERE source_item_id IN "
+                f"({quoted}) UNION SELECT source_item_id FROM source_facts "
+                f"WHERE source_item_id IN ({quoted}));\n",
+            ).strip()
+            derived = int(output or "0")
+            if derived == len(ids):
+                break
+            time.sleep(0.8)
+        self.require(
+            derived == len(ids),
+            "seed old messages derived",
+            f"{derived} of {len(ids)} old captures have derived rows before updating",
+        )
+        inbox = self.dump_xml()
+        self.require(
+            "3 copies" in inbox and "Saved before update" in inbox and "Old dated plan" in inbox,
+            "seed old messages visible",
+            "old Inbox shows the repeat group and both single messages before updating",
+        )
+        state = {
+            "archive_ids": sorted(ids),
+            "archive_count": len(ids),
+            "source_item_count": len(ids),
+        }
+        (self.out / "seed-state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.snapshot("update-seed-inbox")
+
+    def group_phone_update(self) -> None:
+        """Check the efc81ff update preserves old data, then Today counts repeats and oversize."""
+        state_path = self.out / "seed-state.json"
+        if not state_path.exists():
+            raise CheckFailure("seed-state.json missing; run the update-seed group on aa9315a first")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        old_ids = state["archive_ids"]
+        self.resume_session("phone-update", local_pkt(2027, 1, 1, 11, 30))
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        self.require(version == "8", "update schema v8", f"local store schema version after update is {version}")
+        tables = set(
+            self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT name FROM sqlite_master WHERE type='table';\n",
+            ).splitlines()
+        )
+        expected_tables = {"filing_marks", "filing_pending", "semantic_decisions", "local_imports"}
+        self.require(
+            expected_tables.issubset(tables),
+            "update new tables present",
+            f"new tables {sorted(expected_tables & tables)} present",
+        )
+        quoted = ",".join(f"'{row_id}'" for row_id in old_ids)
+        archive_present = self.app_sql(
+            "databases/relay-capture.db",
+            f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+        ).strip()
+        source_present = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+        ).strip()
+        self.require(
+            archive_present == str(len(old_ids)) and source_present == str(len(old_ids)),
+            "update old rows preserved",
+            f"after update {archive_present}/{len(old_ids)} archive rows and "
+            f"{source_present}/{len(old_ids)} local source rows remain",
+        )
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "update saved app choice kept",
+            "saved notification app and active capture survive the update",
+        )
+        today = self.open_today()
+        self.wait_today_counts("update Today old counts", 5, 1, 4)
+        self.require(
+            f"{FIXTURE_LABEL}, 5 today, needs you" in today,
+            "update Today old source count",
+            f"Today source card shows {FIXTURE_LABEL} with 5 messages and needs you",
+        )
+        self.snapshot("update-today-before-oversize")
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found")
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "3 copies" in candidate and "Saved before update" in candidate and "Old dated plan" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if inbox is None:
+            self.snapshot("update-inbox-miss", include_full_logcat=True)
+            raise CheckFailure("old messages did not appear in Inbox after the update")
+        self.require(
+            True,
+            "update old inbox messages visible",
+            "Inbox shows the repeat group and both old messages after the update",
+        )
+        # Oversized message: capture normally, then make its archived size exceed the read limit.
+        self.set_clock(local_pkt(2027, 1, 1, 11, 45))
+        created = self.post(
+            ident=1520,
+            sender="Old Sender",
+            title="Oversized after update",
+            text="This saved message is too large to read on the phone.",
+        )
+        oversized_id = created[0]["id"]
+        deadline = time.time() + 20
+        local_present = False
+        while time.time() < deadline:
+            count = self.app_sql(
+                "files/SQLite/relay-local.db",
+                f"SELECT COUNT(*) FROM source_items WHERE archive_id = '{oversized_id}';\n",
+            ).strip()
+            if count == "1":
+                local_present = True
+                break
+            time.sleep(0.8)
+        self.require(
+            local_present,
+            "oversize candidate derived",
+            "new message has a local row before its archived size is raised",
+        )
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        time.sleep(0.5)
+        self.app_sql(
+            "databases/relay-capture.db",
+            f"UPDATE capture_archive SET byte_count = 1600000 WHERE envelope_id = '{oversized_id}';\n",
+        )
+        self.set_clock(local_pkt(2027, 1, 1, 11, 50))
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        today = self.open_today()
+        self.wait_today_counts("update Today repeat and oversized counts", 6, 1, 4)
+        self.require(
+            f"{FIXTURE_LABEL}, 6 today, needs you" in today,
+            "update Today source counts repeat and oversized",
+            f"Today source card counts all 6 messages ({FIXTURE_LABEL})",
+        )
+        self.snapshot("update-today-after-oversize")
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found")
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "Oversized after update" in candidate and "Too large" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        self.require(
+            inbox is not None,
+            "update oversized row Too large",
+            "Inbox shows the oversized message with its Too large tag",
+        )
+        self.snapshot("update-inbox-oversize")
+
+    def find_switch(self, xml: str, label: str) -> ET.Element | None:
+        for node in self.nodes(xml):
+            combined = f"{node.attrib.get('text', '')} {node.attrib.get('content-desc', '')}"
+            if node.attrib.get("class", "").endswith("Switch") and label in combined:
+                return node
+        return None
+
+    def open_notification_source(self) -> str:
+        if not self.tap_tab("Sources"):
+            raise CheckFailure("Sources tab not found")
+        sources = self.wait_until(
+            lambda candidate: candidate if "Android notifications" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if sources is None:
+            self.snapshot("sources-miss", include_full_logcat=True)
+            raise CheckFailure("Sources did not show Android notifications")
+        row = None
+        for node in self.nodes(sources):
+            if node.attrib.get("content-desc", "").startswith("Android notifications."):
+                row = node
+                break
+        if row is None:
+            row = self.find_node(sources, contains="Android notifications")
+        if row is None:
+            raise CheckFailure("Android notifications row not found")
+        self.tap_node(row)
+        screen = self.wait_until(
+            lambda candidate: candidate if "Manage apps" in candidate and "Capture" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if screen is None:
+            self.snapshot("notification-source-miss", include_full_logcat=True)
+            raise CheckFailure("Android notifications source screen did not open")
+        return screen
+
+    def select_app_in_manage_apps(self, package: str, label: str) -> None:
+        selector = self.wait_until(
+            lambda candidate: candidate if "Search apps" in candidate and "Save apps" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if selector is None:
+            self.snapshot("manage-apps-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps screen did not open")
+        search_field = None
+        for node in self.nodes(selector):
+            if node.attrib.get("class", "").endswith("EditText"):
+                search_field = node
+                break
+        if search_field is None:
+            search_field = self.find_node(selector, desc="Search apps")
+        if search_field is None:
+            raise CheckFailure("Search apps field not found in Manage apps")
+        self.tap_node(search_field)
+        time.sleep(0.4)
+        self.shell(f"input text {package}")
+        time.sleep(1.2)
+        selector = self.dump_xml()
+        row = None
+        for node in self.nodes(selector):
+            desc = node.attrib.get("content-desc", "")
+            if package in desc or label in desc:
+                row = node
+                if node.attrib.get("class", "").endswith("Button"):
+                    break
+        if row is None:
+            self.snapshot("manage-app-row-miss", include_full_logcat=True)
+            raise CheckFailure(f"app row not found for {package}")
+        self.tap_node(row)
+        time.sleep(0.8)
+        self.dismiss_keyboard()
+        selector = self.dump_xml()
+        if "Save apps" not in selector:
+            self.snapshot("manage-apps-closed-miss", include_full_logcat=True)
+            raise CheckFailure("Manage apps screen closed while dismissing the keyboard")
+        if not self.tap_text("Save apps", selector):
+            self.snapshot("save-apps-miss", include_full_logcat=True)
+            raise CheckFailure("Save apps button not found")
+
+    def group_saving_notice(self) -> None:
+        """Saving apps while paused shows the notice; resuming capture clears it."""
+        self.resume_session("saving-notice", local_pkt(2027, 1, 1, 12, 0))
+        screen = self.open_notification_source()
+        self.snapshot("saving-notice-active")
+        switch = self.find_switch(screen, "Capturing")
+        self.require(switch is not None, "saving notice pause switch", "capture switch reads Capturing")
+        if switch is not None:
+            self.tap_node(switch)
+        deadline = time.time() + 15
+        paused = False
+        while time.time() < deadline:
+            if 'name="paused" value="true"' in self.sanitized_prefs():
+                paused = True
+                break
+            time.sleep(0.7)
+        self.require(paused, "saving notice capture paused", "capture preferences show paused=true")
+        screen = self.wait_until(
+            lambda candidate: candidate
+            if "Paused" in candidate and "Manage apps" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if screen is None:
+            self.snapshot("saving-notice-paused-miss", include_full_logcat=True)
+            raise CheckFailure("notification screen did not show Paused after pausing")
+        if not self.tap_text("Manage apps", screen):
+            raise CheckFailure("Manage apps button not found")
+        # Add a second app so Save apps is enabled while paused.
+        self.select_app_in_manage_apps("com.android.settings", "Settings")
+        notice = "Apps saved. Saving is still paused. Turn on the switch below and confirm consent to start saving."
+        with_notice = self.wait_until(
+            lambda candidate: candidate
+            if "Android notifications" in candidate
+            and "Save apps" not in candidate
+            and "Search apps" not in candidate
+            and notice in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if with_notice is None:
+            self.snapshot("saving-notice-missing", include_full_logcat=True)
+            raise CheckFailure("saving-paused notice did not appear after Save apps")
+        self.require(
+            notice in with_notice,
+            "saving notice shown",
+            f"screen says {notice!r} after saving apps while paused",
+        )
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs
+            and "com.android.settings" in prefs
+            and 'name="paused" value="true"' in prefs,
+            "saving notice apps saved while paused",
+            "saved apps include fixture and Settings; capture stays paused",
+        )
+        self.snapshot("saving-notice-visible")
+        switch = self.find_switch(with_notice, "Paused")
+        self.require(switch is not None, "saving notice resume switch", "Paused switch is shown below the notice")
+        if switch is not None:
+            self.tap_node(switch)
+        consent = self.wait_until(
+            lambda candidate: candidate
+            if "Authorize Android notifications" in candidate and "Resume capture" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if consent is None:
+            self.snapshot("saving-notice-consent-miss", include_full_logcat=True)
+            raise CheckFailure("consent dialog did not open from the Paused switch")
+        checkbox = None
+        for node in self.nodes(consent):
+            desc = node.attrib.get("content-desc", "")
+            if "I understand what Android notifications" in desc:
+                checkbox = node
+                if node.attrib.get("class", "").endswith(("Button", "CheckBox")):
+                    break
+        if checkbox is None:
+            checkbox = self.find_node(consent, contains="I understand what Android notifications")
+        self.require(checkbox is not None, "saving notice consent checkbox", "consent checkbox is shown")
+        if checkbox is not None:
+            self.tap_node(checkbox)
+        time.sleep(0.8)
+        dialog = self.dump_xml()
+        if not self.tap_text("Resume capture", dialog):
+            self.snapshot("saving-notice-resume-miss", include_full_logcat=True)
+            raise CheckFailure("Resume capture button not found after consent")
+        resumed = self.wait_until(
+            lambda candidate: candidate
+            if "Notification capture resumed." in candidate or "Status: Active" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if resumed is None:
+            self.snapshot("saving-notice-resume-failed", include_full_logcat=True)
+            raise CheckFailure("capture did not resume after confirming consent")
+        self.require(
+            notice not in resumed,
+            "saving notice cleared after resume",
+            "the saving-paused notice disappears once capture resumes",
+        )
+        prefs = self.sanitized_prefs()
+        self.require(
+            'name="paused" value="false"' in prefs and FIXTURE_PACKAGE in prefs,
+            "saving notice capture active",
+            "capture preferences show paused=false with fixture app saved",
+        )
+        self.snapshot("saving-notice-cleared")
+
+    def group_filing_rules(self) -> None:
+        """Save a local rule, post a matching message, and check deterministic filing."""
+        self.resume_session("filing-rules", local_pkt(2027, 1, 1, 13, 0))
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        rules_screen = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if rules_screen is None:
+            self.snapshot("rules-screen-miss", include_full_logcat=True)
+            raise CheckFailure("Rules screen did not open")
+        if not self.tap_text("New rule", rules_screen):
+            raise CheckFailure("New rule button not found")
+        editor = self.wait_until(
+            lambda candidate: candidate if "What it is called" in candidate and "Save v1" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("Rule editor did not open")
+        edits = [node for node in self.nodes(editor) if node.attrib.get("class", "").endswith("EditText")]
+        self.require(len(edits) >= 2, "rule editor fields", f"found {len(edits)} rule editor inputs")
+        if len(edits) < 2:
+            return
+        self.tap_node(edits[0])
+        time.sleep(0.4)
+        self.shell("input text ProbeRule")
+        time.sleep(0.5)
+        self.tap_node(edits[1])
+        time.sleep(0.4)
+        intent = "sent by Probe Sender"
+        self.shell(f"input text {intent.replace(' ', '%s')}")
+        time.sleep(1.2)
+        self.dismiss_keyboard()
+        editor = self.dump_xml()
+        self.require(
+            "ProbeRule" in editor and "sender" in editor.lower(),
+            "rule editor compiled plan",
+            "editor shows the rule name and the compiled sender predicate",
+        )
+        category_node = None
+        xml, category_node = self.scroll_detail_to(label="Deliveries", max_swipes=12)
+        if category_node is None:
+            category_node = self.find_node(xml, contains="Deliveries")
+        self.require(category_node is not None, "rule category Deliveries", "Deliveries category button is shown")
+        if category_node is not None:
+            self.tap_node(category_node)
+            time.sleep(0.5)
+        xml, save_node = self.scroll_detail_to(label="Save v1", max_swipes=12)
+        if save_node is None:
+            save_node = self.find_node(xml, desc="Save v1")
+        if save_node is None and not self.tap_text("Save v1", xml):
+            self.snapshot("rule-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save v1 button not found")
+        elif save_node is not None:
+            self.tap_node(save_node)
+        saved = self.wait_until(
+            lambda candidate: candidate
+            if "ProbeRule" in candidate and "Rules" in candidate and "Save v1" not in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("rule-save-result-miss", include_full_logcat=True)
+            raise CheckFailure("Rules list did not show the saved ProbeRule")
+        self.require("ProbeRule" in saved, "rule saved in list", "Rules screen lists ProbeRule")
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || COALESCE(category_id, '') || '|' || plan "
+            "FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND name = 'ProbeRule' "
+            "ORDER BY version DESC LIMIT 1;\n",
+        ).strip()
+        parts = rule_row.split("|", 3)
+        self.require(
+            len(parts) == 4 and parts[1] == "1" and "Probe Sender" in parts[3],
+            "rule stored active",
+            f"stored rule row: {rule_row[:200]!r}",
+        )
+        rule_id = parts[0] if parts else ""
+        self.snapshot("rule-saved")
+        self.set_clock(local_pkt(2027, 1, 1, 13, 5))
+        created = self.post(
+            ident=1530,
+            sender="Probe Sender",
+            title="Rule test package",
+            text="Rule filed parcel update.",
+        )
+        filed_id = created[0]["id"]
+        self.relaunch_inbox()
+        deadline = time.time() + 30
+        classification = ""
+        while time.time() < deadline:
+            classification = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+                "COALESCE(c.origin, '') FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{filed_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            if classification:
+                break
+            time.sleep(0.8)
+        self.require(
+            classification == f"{rule_id}|delivery|device",
+            "rule files matching message",
+            f"classification for the matching message: {classification!r} (rule {rule_id!r})",
+        )
+        inbox = self.dump_xml()
+        filed_row = next(
+            (desc for desc in self.row_descs(inbox) if "Rule test package" in desc),
+            "",
+        )
+        self.require(
+            "Deliveries" in filed_row,
+            "inbox row shows Deliveries",
+            f"filed inbox row: {filed_row[:300]!r}",
+        )
+        self.snapshot("rule-filed-inbox")
+        today = self.open_today()
+        self.wait_today_counts("rule filing Today counts", 7, 1, 5)
+        self.require(
+            f"{FIXTURE_LABEL}, 7 today, needs you" in today,
+            "rule filing Today source count",
+            f"Today source card counts the newly filed message ({FIXTURE_LABEL})",
+        )
+        self.snapshot("rule-filed-today")
+
     def group_settings_dark(self) -> None:
         """Dark palette on Inbox, the message screen, Settings and the tab bar."""
         self.shell("cmd uimode night yes")
@@ -3093,6 +3688,10 @@ VALUES
             "settings-dark": self.group_settings_dark,
             "delete-all": self.group_delete_all,
             "tab-probe": self.group_tab_probe,
+            "update-seed": self.group_update_seed,
+            "phone-update": self.group_phone_update,
+            "saving-notice": self.group_saving_notice,
+            "filing-rules": self.group_filing_rules,
         }
         for name in groups:
             self.run_group(name, mapping[name])
