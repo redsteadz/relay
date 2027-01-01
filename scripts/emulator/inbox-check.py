@@ -2341,10 +2341,27 @@ VALUES
         self.wake_screen()
         evidence = self.out / "evidence" / "today-probe"
         evidence.mkdir(parents=True, exist_ok=True)
-        expected_counts = (5, 1, 4)
-        expected_source = f"{FIXTURE_LABEL}, 5 today, needs you"
+        seed_state: dict[str, object] = {}
+        seed_path = self.out / "seed-state.json"
+        if seed_path.exists():
+            seed_state = json.loads(seed_path.read_text(encoding="utf-8"))
+        configured_counts = seed_state.get("today_counts", [5, 1, 4])
+        if isinstance(configured_counts, dict):
+            expected_counts = (
+                int(configured_counts.get("captured", 5)),
+                int(configured_counts.get("needs", 1)),
+                int(configured_counts.get("filed", 4)),
+            )
+        else:
+            values = list(configured_counts)  # type: ignore[arg-type]
+            expected_counts = (int(values[0]), int(values[1]), int(values[2]))
+        expected_source = str(
+            seed_state.get("source_card", f"{FIXTURE_LABEL}, 5 today, needs you")
+        )
+        strict_db = os.environ.get("RELAY_TODAY_PROBE_STRICT_DB", "") == "1"
         results: list[tuple[int, str, str]] = []
         database_events: list[str] = []
+        database_trials: list[int] = []
         retry_notes: list[str] = []
         for trial in range(1, trials + 1):
             self.current_group = f"today-probe-{trial}"
@@ -2454,6 +2471,7 @@ VALUES
                 (evidence / f"trial-{trial}-database-lines.txt").write_text(
                     "\n".join(db_lines) + "\n", encoding="utf-8"
                 )
+                database_trials.append(trial)
             database_events.extend(events)
             if outcome == "error" or archive_events:
                 # On any archive error or Try again screen, tap Try again once before closing
@@ -2535,14 +2553,18 @@ VALUES
             if outcome in ("miss", "wrong-numbers", "dead-after-open")
         )
         archive_errors = sum(1 for _, outcome, _ in results if outcome == "archive-error")
+        db_trial_count = len(database_trials)
         summary = (
             f"TODAYPROBE SUMMARY: trials={trials} passes={passes} crashes={crashes} "
             f"errors={errors} recovered_after_retry={recovered} archive_errors={archive_errors} "
-            f"misses={misses}\n"
+            f"misses={misses} trials_with_database_lines={db_trial_count} strict_db={strict_db}\n"
             + "\n".join(f"{trial}\t{outcome}\t{detail}" for trial, outcome, detail in results)
             + "\n"
             + "database events: "
             + (", ".join(sorted(set(database_events))) if database_events else "none")
+            + "\n"
+            + "database line trials: "
+            + (", ".join(str(trial) for trial in database_trials) if database_trials else "none")
             + "\n"
             + "retries: "
             + ("; ".join(retry_notes) if retry_notes else "none")
@@ -2555,21 +2577,24 @@ VALUES
             and crashes == 0
             and errors == 0
             and archive_errors == 0
-            and misses == 0,
+            and misses == 0
+            and (not strict_db or (db_trial_count == 0 and not database_events)),
             "today probe",
             f"{passes}/{trials} passes with real counts, {crashes} crash(es), {errors} error screen(s), "
-            f"{archive_errors} archive log error(s), {misses} miss(es)",
+            f"{archive_errors} archive log error(s), {misses} miss(es), "
+            f"{db_trial_count} trial(s) with database.* lines"
+            + (" (strict zero database.* required)" if strict_db else ""),
         )
 
     def full_logcat(self) -> str:
         return self.adb_quiet("logcat", "-d", "-v", "threadtime", timeout=120)
 
     def group_downgrade_check(self) -> None:
-        """Open the previous build over the upgraded data and check saved messages still open."""
+        """Open the previous build over the upgraded data and check every saved message opens."""
         self.current_group = "downgrade-check"
         self.log("=== group downgrade-check ===")
         self.set_timezone()
-        self.set_clock(local_pkt(2027, 1, 1, 14, 0))
+        self.set_clock(local_pkt(2027, 1, 2, 11, 0))
         self.wake_screen()
         version_before = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
         archive_before = self.app_sql(
@@ -2585,15 +2610,29 @@ VALUES
         evidence = self.out / "evidence" / "downgrade-check"
         evidence.mkdir(parents=True, exist_ok=True)
         baseline_crashes = self.relay_crash_count()
+        ledger_path = self.out / "message-ledger.json"
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
+        ledger_texts = [text for text in ledger.get("message_texts", []) if isinstance(text, str)]
+        seed_state = {}
+        seed_path = self.out / "seed-state.json"
+        if seed_path.exists():
+            seed_state = json.loads(seed_path.read_text(encoding="utf-8"))
+        required_texts: list[str] = []
+        for needle in [
+            "3 copies",
+            "Old message saved before the update.",
+            "Dinner due 2027-01-02",
+            "Rule filed parcel update.",
+        ] + ledger_texts:
+            if needle not in required_texts:
+                required_texts.append(needle)
         for attempt in (1, 2):
             self.adb_quiet("shell", f"am force-stop {PACKAGE}")
             self.launch_direct() if self.bundled else self.launch_dev_url()
             self._finish_launch_to_inbox()
             inbox = self.wait_until(
                 lambda candidate: candidate
-                if "3 copies" in candidate
-                and "Old message saved before the update." in candidate
-                and "Dinner due 2027-01-02" in candidate
+                if "Search the inbox" in candidate and "All" in candidate
                 else None,
                 15,
                 overlay=False,
@@ -2601,14 +2640,37 @@ VALUES
             self.require(
                 inbox is not None,
                 f"downgrade opens saved Inbox attempt {attempt}",
-                "the previous build opens to Inbox with the old repeat group and dated message",
+                "the previous build opens to Inbox on the saved data",
             )
-            if attempt == 1:
+            if attempt == 1 and inbox is not None:
+                chunks = [inbox]
+                seen: set[str] = set()
+                for _ in range(16):
+                    current = self.dump_xml()
+                    chunks.append(current)
+                    for desc in self.row_descs(current):
+                        seen.add(desc)
+                    self.swipe("up")
+                    after = self.dump_xml()
+                    if "No older messages" in after and all(
+                        desc in seen for desc in self.row_descs(after)
+                    ):
+                        chunks.append(after)
+                        break
+                collected = "\n".join(chunks)
+                missing = [needle for needle in required_texts if needle not in collected]
                 self.require(
-                    "Rule filed parcel update." in (inbox or ""),
-                    "downgrade shows newer saved message",
-                    "the message filed after the update is still visible in the previous build",
+                    not missing,
+                    "downgrade keeps every saved message visible",
+                    f"Inbox shows {len(required_texts) - len(missing)}/{len(required_texts)} "
+                    f"expected messages" + (f"; missing: {missing[:6]!r}" if missing else ""),
                 )
+                for index, needle in enumerate(ledger_texts, start=1):
+                    self.require(
+                        needle in collected,
+                        f"downgrade shows gate message {index}",
+                        f"Inbox shows {needle!r} after rollback",
+                    )
         self.pass_check(
             "downgrade opens twice",
             "the previous build opened to saved messages on two fresh launches",
@@ -2630,25 +2692,61 @@ VALUES
             "downgrade keeps saved rows",
             f"archive {archive_after}/{archive_before}, source_items {source_after}/{source_before}",
         )
-        seed_path = self.out / "seed-state.json"
-        if seed_path.exists():
-            state = json.loads(seed_path.read_text(encoding="utf-8"))
-            ids = state.get("archive_ids", [])
-            if ids:
-                quoted = ",".join(f"'{row_id}'" for row_id in ids)
-                seed_archive = self.app_sql(
-                    "databases/relay-capture.db",
-                    f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
-                ).strip()
-                seed_source = self.app_sql(
-                    "files/SQLite/relay-local.db",
-                    f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
-                ).strip()
-                self.require(
-                    seed_archive == str(len(ids)) and seed_source == str(len(ids)),
-                    "downgrade keeps original seed rows",
-                    f"seed archive {seed_archive}/{len(ids)}, source_items {seed_source}/{len(ids)}",
-                )
+        if ledger.get("archive_ids"):
+            ledger_ids = ledger["archive_ids"]
+            quoted = ",".join(f"'{row_id}'" for row_id in ledger_ids)
+            ledger_archive = self.app_sql(
+                "databases/relay-capture.db",
+                f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+            ).strip()
+            ledger_source = self.app_sql(
+                "files/SQLite/relay-local.db",
+                f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+            ).strip()
+            self.require(
+                ledger_archive == str(len(ledger_ids)) and ledger_source == str(len(ledger_ids)),
+                "downgrade keeps category gate messages",
+                f"ledger archive {ledger_archive}/{len(ledger_ids)}, "
+                f"source_items {ledger_source}/{len(ledger_ids)}",
+            )
+        if seed_state.get("archive_ids"):
+            ids = seed_state.get("archive_ids", [])
+            quoted = ",".join(f"'{row_id}'" for row_id in ids)
+            seed_archive = self.app_sql(
+                "databases/relay-capture.db",
+                f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+            ).strip()
+            seed_source = self.app_sql(
+                "files/SQLite/relay-local.db",
+                f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+            ).strip()
+            self.require(
+                seed_archive == str(len(ids)) and seed_source == str(len(ids)),
+                "downgrade keeps original seed rows",
+                f"seed archive {seed_archive}/{len(ids)}, source_items {seed_source}/{len(ids)}",
+            )
+        rule_name = ledger.get("rule_name", "TripsArchiveRule")
+        rule_count = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND name = '"
+            + rule_name + "';\n",
+        ).strip()
+        self.require(
+            int(rule_count or "0") >= 1,
+            "downgrade keeps renamed rule",
+            f"filter_rules still has {rule_count} {rule_name} row(s) after rollback",
+        )
+        active_category = ledger.get("active_category", "Bills Updated")
+        category_count = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = '"
+            + active_category + "';\n",
+        ).strip()
+        self.require(
+            category_count == "1",
+            "downgrade keeps active custom category",
+            f"category {active_category} still exists after rollback",
+        )
         prefs = self.sanitized_prefs()
         self.require(
             FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
@@ -3211,16 +3309,354 @@ VALUES
         )
         self.snapshot("rule-filed-today")
 
-    def group_category_screen(self) -> None:
-        """Lagoon Categories management screen on one fresh local-only session.
+    def group_category_seed(self) -> None:
+        """Seed 819784a with messages and a saved rule filing before the update."""
+        self.start_group("category-seed", local_pkt(2027, 1, 1, 11, 0))
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        self.require(version == "8", "seed old schema v8", f"local store schema version {version}")
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "seed saved app choice",
+            "old build saved the fixture app and capture is active before seeding",
+        )
+        ids: list[str] = []
+        for index in range(3):
+            self.set_clock(local_pkt(2027, 1, 1, 11, 1 + index))
+            created = self.post(
+                ident=1500 + index,
+                conversation="Repeat Before Update",
+                sender="Repeat Before Update",
+                title="Repeat before update",
+                text="Repeated old message before update.",
+            )
+            ids += [row["id"] for row in created]
+        self.set_clock(local_pkt(2027, 1, 1, 11, 4))
+        ids += [
+            row["id"]
+            for row in self.post(
+                ident=1510,
+                sender="Old Sender",
+                title="Saved before update",
+                text="Old message saved before the update.",
+            )
+        ]
+        self.set_clock(local_pkt(2027, 1, 1, 11, 5))
+        ids += [
+            row["id"]
+            for row in self.post(
+                ident=1511,
+                sender="Old Sender",
+                title="Old dated plan",
+                text="Dinner due 2027-01-02, table for two at 7",
+            )
+        ]
+        self.relaunch_inbox()
+        quoted = ",".join(f"'{row_id}'" for row_id in ids)
+        deadline = time.time() + 30
+        derived = 0
+        while time.time() < deadline:
+            output = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COUNT(DISTINCT source_item_id) FROM ("
+                "SELECT source_item_id FROM relay_events WHERE source_item_id IN "
+                f"({quoted}) UNION SELECT source_item_id FROM source_facts "
+                f"WHERE source_item_id IN ({quoted}));\n",
+            ).strip()
+            derived = int(output or "0")
+            if derived == len(ids):
+                break
+            time.sleep(0.8)
+        self.require(
+            derived == len(ids),
+            "seed old messages derived",
+            f"{derived} of {len(ids)} old captures have derived rows before updating",
+        )
+        inbox = self.dump_xml()
+        self.require(
+            "3 copies" in inbox
+            and "Old message saved before the update." in inbox
+            and "Dinner due 2027-01-02" in inbox,
+            "seed old messages visible",
+            "old Inbox shows the repeat group and both single messages before updating",
+        )
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found during seed")
+        rules_screen = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if rules_screen is None:
+            self.snapshot("seed-rules-miss", include_full_logcat=True)
+            raise CheckFailure("Rules screen did not open during seed")
+        if not self.tap_text("New rule", rules_screen) and not self.tap_desc("New rule", rules_screen):
+            raise CheckFailure("New rule button not found during seed")
+        editor = self.wait_until(
+            lambda candidate: candidate
+            if "What it is called" in candidate and "V1 · NEW SERIES" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("seed-rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("Rule editor did not open during seed")
+        edits = [node for node in self.nodes(editor) if node.attrib.get("class", "").endswith("EditText")]
+        self.require(len(edits) >= 2, "seed rule editor fields", f"found {len(edits)} rule editor inputs")
+        if len(edits) < 2:
+            return
+        self.tap_node(edits[0])
+        time.sleep(0.4)
+        self.shell("input text ProbeRule")
+        time.sleep(0.5)
+        self.tap_node(edits[1])
+        time.sleep(0.4)
+        self.shell("input text sent%by%Probe%Sender")
+        time.sleep(1.2)
+        self.dismiss_keyboard()
+        editor = self.dump_xml()
+        self.require(
+            "ProbeRule" in editor and "Probe Sender" in editor,
+            "seed rule compiled plan",
+            "editor shows ProbeRule and the compiled sender predicate for Probe Sender",
+        )
+        xml, category_node = self.scroll_detail_to(label="Deliveries", max_swipes=14)
+        if category_node is None:
+            category_node = self.find_node(xml, contains="Deliveries")
+        self.require(
+            category_node is not None,
+            "seed rule Deliveries target",
+            "Deliveries category button is shown",
+        )
+        if category_node is not None:
+            self.tap_node(category_node)
+            time.sleep(0.5)
+        xml, save_node = self.scroll_detail_to(label="Save v1", max_swipes=12)
+        if save_node is None:
+            save_node = self.find_node(xml, desc="Save v1")
+        if save_node is not None:
+            self.tap_node(save_node)
+        elif not self.tap_text("Save v1", xml):
+            self.snapshot("seed-rule-save-miss", include_full_logcat=True)
+            raise CheckFailure("Save v1 button not found during seed")
+        saved = self.wait_until(
+            lambda candidate: candidate
+            if "ProbeRule" in candidate and "Rules" in candidate and "Save v1" not in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if saved is None:
+            self.snapshot("seed-rule-saved-miss", include_full_logcat=True)
+        self.require(saved is not None, "seed rule saved", "Rules screen lists ProbeRule before the update")
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT fr.id || '|' || fr.enabled || '|' || fr.version || '|' || COALESCE(cat.slug, '') "
+            "FROM filter_rules fr LEFT JOIN categories cat ON cat.tenant_id = fr.tenant_id "
+            "AND cat.id = fr.category_id WHERE fr.tenant_id = '" + TENANT + "' AND fr.name = 'ProbeRule' "
+            "ORDER BY fr.version DESC LIMIT 1;\n",
+        ).strip()
+        parts = rule_row.split("|")
+        self.require(
+            len(parts) == 4 and parts[1] == "1" and parts[3] == "delivery",
+            "seed rule stored active",
+            f"stored rule row: {rule_row!r}",
+        )
+        rule_id = parts[0] if parts else ""
+        rule_version = parts[2] if len(parts) > 2 else ""
+        self.set_clock(local_pkt(2027, 1, 1, 11, 6))
+        created = self.post(
+            ident=1530,
+            sender="Probe Sender",
+            title="Rule test package",
+            text="Rule filed parcel update.",
+        )
+        filed_id = created[0]["id"]
+        all_ids = ids + [filed_id]
+        self.relaunch_inbox()
+        deadline = time.time() + 30
+        classification = ""
+        while time.time() < deadline:
+            classification = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+                "COALESCE(c.origin, '') FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{filed_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            if classification.endswith("|delivery|device"):
+                break
+            time.sleep(0.8)
+        self.require(
+            classification.startswith(rule_id + "|") and classification.endswith("|delivery|device"),
+            "seed rule files message",
+            f"classification for the seeded rule match: {classification!r} (rule {rule_id!r})",
+        )
+        inbox = self.dump_xml()
+        filed_row = next((desc for desc in self.row_descs(inbox) if "Rule filed parcel update." in desc), "")
+        self.require(
+            "Deliveries" in filed_row,
+            "seed filed row shows Deliveries",
+            f"filed inbox row: {filed_row[:300]!r}",
+        )
+        self.snapshot("category-seed-inbox")
+        self.open_today()
+        today = self.wait_today_counts("seed Today counts", 6, 1, 5)
+        self.require(
+            f"{FIXTURE_LABEL}, 6 today, needs you" in today,
+            "seed Today source count",
+            "Today source card counts the 6 seeded messages and old source card",
+        )
+        self.snapshot("category-seed-today")
+        state = {
+            "archive_ids": sorted(all_ids),
+            "archive_count": len(all_ids),
+            "source_item_count": len(all_ids),
+            "today_counts": [6, 1, 5],
+            "source_card": f"{FIXTURE_LABEL}, 6 today, needs you",
+            "filed_archive_id": filed_id,
+            "filed_classification": classification,
+            "rule_id": rule_id,
+            "rule_name": "ProbeRule",
+            "rule_version": rule_version,
+            "schema_version": version,
+            "seed_texts": [
+                "Old message saved before the update.",
+                "Dinner due 2027-01-02",
+                "Rule filed parcel update.",
+            ],
+        }
+        (self.out / "seed-state.json").write_text(json.dumps(state), encoding="utf-8")
 
-        Opens Inbox -> Categories -> Manage categories, then checks the empty state, the System
-        categories disclosure and Inbox filter, create with empty/duplicate validation, draft
-        restore, move up/down, edit rename and note, filing a message through a rule into a custom
-        category, delete confirmation copy, archive, archived-rule editor caption, restore and
-        delete with messages moved to Unfiled. All state is checked in the local SQLite store.
+    def group_category_update(self) -> None:
+        """Check 9d8a63a over the 819784a seed keeps every message, filing and the saved rule."""
+        state_path = self.out / "seed-state.json"
+        if not state_path.exists():
+            raise CheckFailure("seed-state.json missing; run category-seed on 819784a first")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        old_ids = state["archive_ids"]
+        self.resume_session("category-update", local_pkt(2027, 1, 1, 11, 30))
+        version = self.app_sql("files/SQLite/relay-local.db", "PRAGMA user_version;\n").strip()
+        self.require(
+            version == state.get("schema_version", "8"),
+            "update schema version kept",
+            f"local store schema version after update is {version}",
+        )
+        tables = set(
+            self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT name FROM sqlite_master WHERE type='table';\n",
+            ).splitlines()
+        )
+        expected_tables = {"filing_marks", "filing_pending", "semantic_decisions", "local_imports"}
+        self.require(
+            expected_tables.issubset(tables),
+            "update filing tables present",
+            f"filing tables {sorted(expected_tables & tables)} present",
+        )
+        quoted = ",".join(f"'{row_id}'" for row_id in old_ids)
+        archive_present = self.app_sql(
+            "databases/relay-capture.db",
+            f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+        ).strip()
+        source_present = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT COUNT(*) FROM source_items WHERE archive_id IN ({quoted});\n",
+        ).strip()
+        self.require(
+            archive_present == str(len(old_ids)) and source_present == str(len(old_ids)),
+            "update old rows preserved",
+            f"after update {archive_present}/{len(old_ids)} archive rows and "
+            f"{source_present}/{len(old_ids)} local source rows remain",
+        )
+        prefs = self.sanitized_prefs()
+        self.require(
+            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
+            "update saved app choice kept",
+            "saved notification app and active capture survive the update",
+        )
+        filed_id = state["filed_archive_id"]
+        classification = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+            "COALESCE(c.origin, '') FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{filed_id}' AND c.superseded_at IS NULL;\n",
+        ).strip()
+        self.require(
+            classification == state.get("filed_classification")
+            and classification.endswith("|delivery|device"),
+            "update filing kept",
+            f"filed classification after update: {classification!r}",
+        )
+        rule_id = state.get("rule_id", "")
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT fr.id || '|' || fr.enabled || '|' || fr.name || '|' || COALESCE(cat.slug, '') || "
+            "'|' || fr.version FROM filter_rules fr LEFT JOIN categories cat ON cat.tenant_id = fr.tenant_id "
+            "AND cat.id = fr.category_id WHERE fr.tenant_id = '" + TENANT + "' AND fr.id = '"
+            + rule_id + "' ORDER BY fr.version DESC LIMIT 1;\n",
+        ).strip()
+        self.require(
+            rule_row
+            == f"{rule_id}|1|{state.get('rule_name', 'ProbeRule')}|delivery|{state.get('rule_version', '1')}",
+            "update saved rule kept",
+            f"rule row after update: {rule_row!r}",
+        )
+        self.open_today()
+        counts = state.get("today_counts", [6, 1, 5])
+        today = self.wait_today_counts(
+            "update Today counts", int(counts[0]), int(counts[1]), int(counts[2])
+        )
+        self.require(
+            state.get("source_card", f"{FIXTURE_LABEL}, 6 today, needs you") in today,
+            "update Today source card",
+            "Today source card keeps the seeded count after the update",
+        )
+        self.snapshot("category-update-today")
+        if not self.tap_tab("Inbox"):
+            raise CheckFailure("Inbox tab not found after update")
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "3 copies" in candidate
+            and "Old message saved before the update." in candidate
+            and "Rule filed parcel update." in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if inbox is None:
+            self.snapshot("category-update-inbox-miss", include_full_logcat=True)
+        self.require(
+            inbox is not None,
+            "update old inbox messages visible",
+            "Inbox shows the seeded repeat group, saved message and rule-filed message after update",
+        )
+        filed_row = next(
+            (desc for desc in self.row_descs(inbox or "") if "Rule filed parcel update." in desc),
+            "",
+        )
+        self.require(
+            "Deliveries" in filed_row,
+            "update inbox filed row still Deliveries",
+            f"filed inbox row after update: {filed_row[:300]!r}",
+        )
+        self.snapshot("category-update-inbox")
+
+    def group_category_screen(self) -> None:
+        """Lagoon category management gate on the updated install with seeded data retained.
+
+        Runs on the seeded 819784a upgrade: creates and edits custom categories, refuses a
+        duplicate name, moves up and down with order held over relaunch, filters through a system
+        category, files a message through a rule, archives keeping messages filed and hidden from
+        Filter, sends a new archived-rule match to Unfiled, pauses, resumes and renames that rule,
+        restores to saved order, deletes with the right message count, captures light, dark and
+        200% font screens, and records every message for the rollback check.
         """
-        self.start_group("category-screen", local_pkt(2027, 1, 2, 10, 0))
+        self.resume_session("category-screen", local_pkt(2027, 1, 2, 10, 0))
 
         def tap_label(label: str, xml: str | None = None) -> bool:
             current = xml if xml is not None else self.dump_xml()
@@ -3298,10 +3734,187 @@ VALUES
 
         def scroll_desc(desc: str, max_swipes: int = 10) -> tuple[str, ET.Element | None]:
             if desc in self.dump_xml():
-                return self.dump_xml(), self.find_node(self.dump_xml(), desc=desc)
+                current = self.dump_xml()
+                return current, self.find_node(current, desc=desc)
             return self.scroll_detail_to(desc=desc, max_swipes=max_swipes)
 
-        # 1. Empty Categories screen.
+        def scroll_desc_prefix(prefix: str, max_swipes: int = 14) -> tuple[str, ET.Element | None]:
+            xml = self.dump_xml()
+            for _ in range(max_swipes + 1):
+                for node in self.nodes(xml):
+                    if node.attrib.get("content-desc", "").startswith(prefix):
+                        return xml, node
+                self.shell("input swipe 540 1950 540 350 220")
+                time.sleep(0.55)
+                xml = self.dump_xml()
+            return xml, None
+
+        def open_filter() -> str:
+            xml = self.dump_xml()
+            node = next(
+                (
+                    item
+                    for item in self.nodes(xml)
+                    if item.attrib.get("content-desc", "") == "Filter"
+                    or item.attrib.get("content-desc", "").startswith("Filter, ")
+                ),
+                None,
+            )
+            if node is None and not self.tap_desc("Filter", xml):
+                raise CheckFailure("Filter button not found")
+            elif node is not None:
+                self.tap_node(node)
+            sheet = self.wait_until(
+                lambda candidate: candidate if "Close filter" in candidate else None,
+                8,
+                overlay=False,
+            )
+            if sheet is None:
+                self.snapshot("filter-sheet-miss", include_full_logcat=True)
+                raise CheckFailure("Filter sheet did not open")
+            return sheet
+
+        def close_filter() -> str:
+            xml = self.dump_xml()
+            if not self.tap_desc("Close filter", xml):
+                raise CheckFailure("Close filter button not found")
+            cleared = self.wait_until(
+                lambda candidate: candidate if "Close filter" not in candidate else None,
+                8,
+                overlay=False,
+            )
+            return cleared or self.dump_xml()
+
+        def tap_archived_row() -> str:
+            xml, node = self.scroll_detail_to(label="Archived categories", max_swipes=12)
+            if node is None:
+                self.snapshot("archived-row-miss", include_full_logcat=True)
+                raise CheckFailure("Archived categories row not found")
+            self.tap_node(node)
+            archived = self.wait_until(
+                lambda candidate: candidate
+                if "Restoring puts a category back in its saved order." in candidate
+                else None,
+                12,
+                overlay=False,
+            )
+            if archived is None:
+                self.snapshot("archived-screen-open-miss", include_full_logcat=True)
+                raise CheckFailure("Archived categories screen did not open")
+            return archived
+
+        def tap_system_row() -> None:
+            xml, node = self.scroll_detail_to(label="System categories", max_swipes=12)
+            if node is None:
+                self.snapshot("system-row-miss", include_full_logcat=True)
+                raise CheckFailure("System categories row not found")
+            self.tap_node(node)
+            time.sleep(0.7)
+
+        def scroll_rules_top() -> None:
+            for _ in range(8):
+                self.swipe("down")
+
+        def find_rule_row(needle: str) -> tuple[str, ET.Element | None]:
+            scroll_rules_top()
+            return self.scroll_detail_to(contains=needle, max_swipes=14)
+
+        def row_switch(xml: str, row: ET.Element) -> ET.Element | None:
+            row_bounds = parse_bounds(row)
+            if row_bounds is None:
+                return None
+            for node in self.nodes(xml):
+                if not node.attrib.get("class", "").endswith("Switch"):
+                    continue
+                bounds = parse_bounds(node)
+                if bounds is None:
+                    continue
+                cx = (bounds[0] + bounds[2]) // 2
+                cy = (bounds[1] + bounds[3]) // 2
+                if row_bounds[0] <= cx <= row_bounds[2] and row_bounds[1] <= cy <= row_bounds[3]:
+                    return node
+            return None
+
+        def toggle_rule_switch(
+            row_needle: str,
+            dialog_title: str,
+            dialog_detail: str,
+            confirm_label: str,
+            next_needle: str,
+            expected_enabled: str,
+            expected_version: str,
+            expected_name: str,
+            category_id: str,
+            snapshot_name: str | None = None,
+        ) -> str:
+            xml, row = find_rule_row(row_needle)
+            self.require(row is not None, f"rule row {row_needle}", f"Rules shows {row_needle}")
+            switch = row_switch(xml, row) if row is not None else None
+            self.require(switch is not None, f"rule switch {row_needle}", "row has a reachable switch")
+            if switch is None:
+                raise CheckFailure(f"switch not found in rule row {row_needle}")
+            self.tap_node(switch)
+            dialog = self.wait_until(
+                lambda candidate: candidate if dialog_title in candidate else None,
+                10,
+                overlay=False,
+            )
+            if dialog is None:
+                self.snapshot(f"{dialog_title.lower().replace(' ', '-')}-miss", include_full_logcat=True)
+            self.require(dialog is not None, f"rule dialog {dialog_title}", f"switch opens {dialog_title}")
+            self.require(
+                dialog_detail in (dialog or ""),
+                f"rule dialog detail {dialog_title}",
+                f"dialog explains: {dialog_detail}",
+            )
+            if snapshot_name is not None:
+                self.snapshot(snapshot_name)
+            self.require(
+                tap_label(confirm_label, dialog or self.dump_xml()),
+                f"rule dialog confirm {confirm_label}",
+                f"{confirm_label} tapped",
+            )
+            xml, row = find_rule_row(next_needle)
+            self.require(row is not None, f"rule row after {confirm_label}", f"Rules shows {next_needle}")
+            state = db_scalar(
+                "SELECT version || '|' || enabled || '|' || name || '|' || COALESCE(category_id, 'NULL') "
+                "FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND series_id = '"
+                + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
+            )
+            self.require(
+                state
+                == f"{expected_version}|{expected_enabled}|{expected_name}|{category_id}",
+                f"rule stored after {confirm_label}",
+                f"latest rule revision: {state!r}",
+            )
+            versions = db_scalar(
+                "SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '" + TENANT
+                + "' AND series_id = '" + trips_rule_series + "';\n"
+            )
+            self.require(
+                versions == expected_version,
+                f"rule versions after {confirm_label}",
+                f"{versions} revisions kept after saving version {expected_version}",
+            )
+            return xml
+
+        def check_no_overflow(xml: str, name: str) -> None:
+            width, _ = self.screen_size()
+            clipped: list[str] = []
+            for candidate in self.nodes(xml):
+                bounds = parse_bounds(candidate)
+                if bounds is None:
+                    continue
+                label = candidate.attrib.get("text", "") or candidate.attrib.get("content-desc", "")
+                if label and (bounds[0] < 0 or bounds[2] > width + 1):
+                    clipped.append(f"{label[:40]!r} {bounds}")
+            self.require(
+                not clipped,
+                name,
+                f"no labelled node exceeds the {width}px width" if not clipped else f"overflow: {clipped[:3]}",
+            )
+
+        # 1. Empty custom categories screen with the seeded messages still present.
         xml = open_manage()
         for needle, name in (
             ("Categories", "header"),
@@ -3331,9 +3944,9 @@ VALUES
         self.require(custom_count() == "0", "categories no custom rows", "no custom category yet")
         self.snapshot("categories-empty")
 
-        # 2. System categories disclosure, and opening one filters the Inbox.
-        self.require(self.tap_desc("System categories", xml), "system categories row", "System categories row taps")
-        time.sleep(0.7)
+        # 2. System categories disclosure, and opening Deliveries filters the Inbox.
+        tap_system_row()
+        self.pass_check("system categories row", "System categories row taps")
         names = (
             "Transactions",
             "Tasks",
@@ -3347,12 +3960,15 @@ VALUES
             "Other",
         )
         seen: set[str] = set()
-        for _ in range(12):
+        for _ in range(14):
             current = self.dump_xml()
             for name in names:
                 if name in seen:
                     continue
-                if f'content-desc="{name}. No messages yet"' in current or f'text="{name}"' in current:
+                if any(
+                    node.attrib.get("content-desc", "").startswith(name + ". ")
+                    for node in self.nodes(current)
+                ):
                     seen.add(name)
             if len(seen) == len(names):
                 break
@@ -3362,11 +3978,18 @@ VALUES
             "system categories expanded",
             f"expanded disclosure shows {len(seen)} of 10 built-in categories",
         )
-        for _ in range(8):
+        for _ in range(10):
             self.swipe("down")
-        xml, deliveries = scroll_desc("Deliveries. No messages yet", max_swipes=12)
+        time.sleep(0.4)
+        xml, deliveries = scroll_desc_prefix("Deliveries. ", max_swipes=14)
         self.require(deliveries is not None, "system category row", "Deliveries row is shown under System categories")
         if deliveries is not None:
+            desc = deliveries.attrib.get("content-desc", "")
+            self.require(
+                "1 message" in desc,
+                "system category row count",
+                f"Deliveries row shows the seeded filed message count: {desc!r}",
+            )
             self.tap_node(deliveries)
         filtered = self.wait_until(
             lambda candidate: candidate
@@ -3382,7 +4005,13 @@ VALUES
             "system category opens filtered Inbox",
             "tapping Deliveries opened Inbox with a Remove Deliveries filter chip",
         )
-        self.snapshot("system-category-inbox")
+        self.require(
+            "Rule filed parcel update." in (filtered or "")
+            and "Old message saved before the update." not in (filtered or ""),
+            "system category filter narrows Inbox",
+            "filtered Inbox shows the Deliveries message and hides other messages",
+        )
+        self.snapshot("system-category-inbox-light")
         if filtered is not None and self.tap_desc("Remove Deliveries filter", filtered):
             cleared = self.wait_until(
                 lambda candidate: candidate if "Remove Deliveries filter" not in candidate else None,
@@ -3469,7 +4098,7 @@ VALUES
         )
         self.snapshot("categories-one")
 
-        # 4. Duplicate name error, then a saved draft opens again and becomes the second category.
+        # 4. Duplicate name error, then the saved New draft reopens and becomes the second category.
         self.require(self.tap_desc("New category", listed or self.dump_xml()), "new category open again", "New category opens again")
         new_xml = self.wait_until(
             lambda candidate: candidate
@@ -3546,7 +4175,7 @@ VALUES
         )
         self.snapshot("categories-two")
 
-        # 5. Edit Bills: order, note draft kept across back, rename saved.
+        # 5. Edit Bills: move up and down, note draft across back, rename saved, order holds over relaunch.
         xml, bills = scroll_desc("Bills. No messages yet", max_swipes=8)
         self.require(bills is not None, "bills row present", "Bills row is on the Categories screen")
         if bills is not None:
@@ -3590,8 +4219,53 @@ VALUES
         self.require(moved is not None, "category moved up", "Bills moves to position 1 of 2")
         self.require(
             custom_order() == "Bills:0,Trips:1",
-            "category reorder stored",
+            "category reorder up stored",
             f"stored order after Move up is {custom_order()!r}",
+        )
+        up = self.find_node(moved or "", desc="Move Bills up")
+        down = self.find_node(moved or "", desc="Move Bills down")
+        self.require(
+            up is not None and up.attrib.get("enabled") == "false",
+            "category move up disabled at top",
+            "Move Bills up is disabled at position 1 of 2",
+        )
+        self.require(
+            down is not None and down.attrib.get("enabled") == "true",
+            "category move down enabled after moving up",
+            "Move Bills down is enabled at position 1 of 2",
+        )
+        if down is not None:
+            self.tap_node(down)
+        moved_down = self.wait_until(
+            lambda candidate: candidate if "2 of 2 in Your categories." in candidate else None,
+            8,
+            overlay=False,
+        )
+        self.require(moved_down is not None, "category moved down", "Bills moves back to position 2 of 2")
+        self.require(
+            custom_order() == "Trips:0,Bills:1",
+            "category reorder down stored",
+            f"stored order after Move down is {custom_order()!r}",
+        )
+        up = self.find_node(moved_down or "", desc="Move Bills up")
+        down = self.find_node(moved_down or "", desc="Move Bills down")
+        self.require(
+            down is not None and down.attrib.get("enabled") == "false",
+            "category move down disabled at bottom",
+            "Move Bills down is disabled at position 2 of 2 again",
+        )
+        if up is not None:
+            self.tap_node(up)
+        moved = self.wait_until(
+            lambda candidate: candidate if "1 of 2 in Your categories." in candidate else None,
+            8,
+            overlay=False,
+        )
+        self.require(moved is not None, "category moved up again", "Bills moves to position 1 of 2")
+        self.require(
+            custom_order() == "Bills:0,Trips:1",
+            "category reorder final stored",
+            f"stored order after second Move up is {custom_order()!r}",
         )
         self.snapshot("category-edit-bills")
         type_into("Note (optional)", 1, "Monthly bills")
@@ -3643,9 +4317,29 @@ VALUES
             "category edit stored",
             f"stored edited category row: {row!r}",
         )
+        self.relaunch_inbox()
+        xml = open_manage()
+        self.require(
+            "Bills Updated" in xml and "Trips" in xml,
+            "categories survive relaunch",
+            "Categories screen still lists Bills Updated and Trips after relaunch",
+        )
+        self.require(
+            custom_order() == "Bills Updated:0,Trips:1",
+            "category order holds after relaunch",
+            f"stored order after relaunch is {custom_order()!r}",
+        )
+        bills_index = xml.find('content-desc="Bills Updated.')
+        trips_index = xml.find('content-desc="Trips.')
+        self.require(
+            bills_index != -1 and trips_index != -1 and bills_index < trips_index,
+            "category order shown after relaunch",
+            "Categories screen draws Bills Updated above Trips after relaunch",
+        )
+        self.snapshot("categories-after-relaunch")
 
         # 6. Save a rule filing into Trips, then post a matching notification.
-        self.require(self.tap_desc("Go back", listed or self.dump_xml()), "categories leave", "Go back from Categories returns to Inbox")
+        self.require(self.tap_desc("Go back", xml), "categories leave", "Go back from Categories returns to Inbox")
         time.sleep(0.8)
         if not self.tap_tab("Rules"):
             raise CheckFailure("Rules tab not found")
@@ -3714,18 +4408,23 @@ VALUES
             self.snapshot("category-rule-saved-miss", include_full_logcat=True)
         self.require(saved_rules is not None, "category rule saved", "Rules screen lists TripsRule")
         rule_row = db_scalar(
-            "SELECT id || '|' || COALESCE(category_id,'') FROM filter_rules WHERE tenant_id = '"
-            + TENANT
-            + "' AND name = 'TripsRule' ORDER BY version DESC LIMIT 1;\n"
+            "SELECT id || '|' || COALESCE(category_id,'') || '|' || series_id FROM filter_rules "
+            "WHERE tenant_id = '" + TENANT + "' AND name = 'TripsRule' ORDER BY version DESC LIMIT 1;\n"
         )
         trips_id = db_scalar(
             "SELECT id FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Trips';\n"
         )
+        rule_parts = rule_row.split("|")
         self.require(
-            rule_row.endswith("|" + trips_id) and trips_id != "",
+            len(rule_parts) == 3
+            and rule_parts[1] == trips_id
+            and trips_id != ""
+            and rule_parts[2] != "",
             "category rule stored target",
             f"stored rule row: {rule_row!r}",
         )
+        trips_rule_id = rule_parts[0] if rule_parts else ""
+        trips_rule_series = rule_parts[2] if len(rule_parts) > 2 else ""
         self.snapshot("category-rule-saved")
         self.set_clock(local_pkt(2027, 1, 2, 10, 20))
         created = self.post(
@@ -3753,10 +4452,23 @@ VALUES
         if not classification.endswith("|trips|device"):
             self.snapshot("category-rule-filing-miss", include_full_logcat=True)
         self.require(
-            classification.endswith("|trips|device"),
+            classification.startswith(trips_rule_id + "|")
+            and classification.endswith("|trips|device"),
             "category rule files message",
             f"classification for the posted message: {classification!r}",
         )
+
+        # Filter lists both custom categories before Trips is archived.
+        sheet = open_filter()
+        for label in ("Trips", "Bills Updated", "Deliveries"):
+            self.require(
+                self.find_node(sheet, desc=label) is not None
+                or self.find_node(sheet, text=label) is not None,
+                f"filter shows {label} before archive",
+                f"Filter sheet has the {label} category chip",
+            )
+        self.snapshot("filter-before-archive-light")
+        close_filter()
 
         # 7. Category row count, delete dialog copy + Cancel, then Archive keeps the message filed.
         xml = open_manage()
@@ -3868,64 +4580,175 @@ VALUES
             f"message category after archive: {filed_still!r}",
         )
 
-        # 8. Rule editor still shows an archived category target as selected.
-        self.require(self.tap_desc("Go back", listed or self.dump_xml()), "archived rule leave", "Go back returns to Inbox")
-        time.sleep(0.8)
+        # Archive hides the category from the Inbox Filter.
+        self.relaunch_inbox()
+        sheet = open_filter()
+        self.require(
+            self.find_node(sheet, desc="Trips") is None and self.find_node(sheet, text="Trips") is None,
+            "archived category hidden from Filter",
+            "Filter sheet no longer offers the archived Trips category",
+        )
+        for label in ("Bills Updated", "Deliveries"):
+            self.require(
+                self.find_node(sheet, desc=label) is not None
+                or self.find_node(sheet, text=label) is not None,
+                f"filter keeps {label} after archive",
+                f"Filter sheet still has the {label} category chip",
+            )
+        self.snapshot("filter-archived-light")
+        close_filter()
+
+        # A new match for the archived category's rule goes to Unfiled.
+        self.set_clock(local_pkt(2027, 1, 2, 10, 25))
+        created = self.post(
+            ident=1602,
+            sender="Trip Sender",
+            title="Trip while archived",
+            text="Second trip message while Trips is archived.",
+        )
+        archived_match_id = created[0]["id"]
+        self.relaunch_inbox()
+        deadline = time.time() + 30
+        archived_class = ""
+        while time.time() < deadline:
+            archived_class = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(c.filter_rule_id,'') || '|' || COALESCE(cat.slug,'') || '|' || "
+                "COALESCE(c.origin,'') FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{archived_match_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            if archived_class == f"{trips_rule_id}||device":
+                break
+            time.sleep(0.8)
+        self.require(
+            archived_class == f"{trips_rule_id}||device",
+            "archived category rule sends new match to Unfiled",
+            f"classification for the new match while archived: {archived_class!r}",
+        )
+        self.require(
+            self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
+                "JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{filed_archive_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            == "trips",
+            "archived category keeps earlier message filed",
+            "the already filed message stays under Trips after the new match lands in Unfiled",
+        )
+
+        # 8. The archived category's rule can still be paused, resumed and renamed.
         if not self.tap_tab("Rules"):
             raise CheckFailure("Rules tab not found after archive")
-        rules = self.wait_until(
-            lambda candidate: candidate if "TripsRule" in candidate else None,
+        rules_wait = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate else None,
             12,
             overlay=False,
         )
-        if rules is None:
-            self.snapshot("archived-rule-list-miss", include_full_logcat=True)
-        self.require(rules is not None, "archived rule listed", "Rules screen still lists TripsRule")
-        rule_node = self.find_node(rules or "", contains="TripsRule")
-        if rule_node is not None:
-            self.tap_node(rule_node)
-        rule_editor = self.wait_until(
+        self.require(rules_wait is not None, "rules opens after archive", "Rules screen opens with rules")
+        toggle_rule_switch(
+            "TripsRule, version 1, enabled",
+            "Pause this rule?",
+            "A paused rule stops deciding anything from now on. Its versions and past decisions are kept, and you can enable it again.",
+            "Pause rule",
+            "TripsRule, version 2, paused",
+            "0",
+            "2",
+            "TripsRule",
+            trips_id,
+            snapshot_name="rule-pause-dialog-light",
+        )
+        toggle_rule_switch(
+            "TripsRule, version 2, paused",
+            "Enable this rule?",
+            "This rule starts deciding again from now on. It does not reprocess anything already handled.",
+            "Enable rule",
+            "TripsRule, version 3, enabled",
+            "1",
+            "3",
+            "TripsRule",
+            trips_id,
+        )
+        xml, row = find_rule_row("TripsRule, version 3, enabled")
+        self.require(row is not None, "renamable archived rule row", "TripsRule is openable for rename")
+        if row is not None:
+            self.tap_node(row)
+        editor = self.wait_until(
             lambda candidate: candidate
             if "Edit rule" in candidate and "What it is called" in candidate
             else None,
             12,
             overlay=False,
         )
-        if rule_editor is None:
-            self.snapshot("archived-rule-editor-miss", include_full_logcat=True)
-        self.require(rule_editor is not None, "archived rule editor opens", "TripsRule opens in the rule editor")
+        if editor is None:
+            self.snapshot("rule-rename-editor-miss", include_full_logcat=True)
+            raise CheckFailure("Rule editor did not open for TripsRule")
+        edits = [node for node in self.nodes(editor) if node.attrib.get("class", "").endswith("EditText")]
+        self.require(len(edits) >= 2, "rule rename fields", f"found {len(edits)} rule editor inputs")
+        if len(edits) >= 2:
+            self.tap_node(edits[0])
+            time.sleep(0.3)
+            self.shell("input keyevent 123")
+            self.shell("for i in $(seq 1 9); do input keyevent 67; done")
+            time.sleep(0.3)
+            self.shell("input text TripsArchiveRule")
+            time.sleep(0.5)
+        self.dismiss_keyboard()
+        editor = self.dump_xml()
+        self.require(
+            "TripsArchiveRule" in editor,
+            "rule renamed in editor",
+            "rule editor shows the new name TripsArchiveRule",
+        )
         xml, archived_option = self.scroll_detail_to(label="Trips (archived)", max_swipes=14)
         self.require(
             archived_option is not None,
-            "rule editor archived option",
-            "rule editor shows Trips (archived) as the category option",
+            "rule editor archived option after rename",
+            "rule editor still shows Trips (archived) as the category option",
         )
         caption = "Trips is archived. This rule keeps it as its category, but new matches will not be filed there."
         if caption not in xml:
             xml, caption_node = self.scroll_detail_to(text=caption, max_swipes=8)
-        rule_editor = xml
         self.require(
-            caption in rule_editor,
-            "rule editor archived caption",
+            caption in xml,
+            "rule editor archived caption after rename",
             "rule editor explains Trips is archived and new matches will not file there",
         )
-        self.snapshot("rule-editor-archived-target")
-        if not self.tap_desc("Go back", rule_editor or self.dump_xml()):
-            self.shell("input keyevent 4")
-        time.sleep(0.8)
-        rules_back = self.wait_until(
-            lambda candidate: candidate if "New rule" in candidate else None,
-            8,
-            overlay=False,
+        xml, save_node = self.scroll_detail_to(label="Save as v4", max_swipes=14)
+        if save_node is None:
+            save_node = self.find_node(xml, desc="Save as v4")
+        if save_node is not None:
+            self.tap_node(save_node)
+        elif not self.tap_text("Save as v4", xml):
+            raise CheckFailure("Save as v4 button not found")
+        xml, row = find_rule_row("TripsArchiveRule, version 4, enabled")
+        self.require(row is not None, "renamed rule listed", "Rules shows TripsArchiveRule at version 4 enabled")
+        rule_state = db_scalar(
+            "SELECT version || '|' || enabled || '|' || name || '|' || COALESCE(category_id, 'NULL') "
+            "FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND series_id = '"
+            + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
         )
-        self.require(rules_back is not None, "rule editor back to list", "back returns to the Rules list")
+        self.require(
+            rule_state == f"4|1|TripsArchiveRule|{trips_id}",
+            "renamed rule stored with archived category",
+            f"latest rule revision after rename: {rule_state!r}",
+        )
+        versions = db_scalar(
+            "SELECT COUNT(*) FROM filter_rules WHERE tenant_id = '" + TENANT
+            + "' AND series_id = '" + trips_rule_series + "';\n"
+        )
+        self.require(versions == "4", "renamed rule keeps revisions", f"{versions} revisions kept")
+        self.snapshot("rule-renamed-light")
 
-        # 9. Archived screen: Restore returns Trips in saved order; archive again and Delete moves to Unfiled.
+        # 9. Restore returns Trips to its saved order, and filing resumes.
         if not self.tap_tab("Inbox"):
             raise CheckFailure("Inbox tab not found")
         time.sleep(0.6)
         xml = open_manage()
-        self.require(self.tap_desc("Archived categories", xml), "archived row opens", "Archived row taps")
+        tap_archived_row()
         archived_screen = self.wait_until(
             lambda candidate: candidate
             if "Restoring puts a category back in its saved order. Deleting moves its messages to Unfiled."
@@ -3938,7 +4761,7 @@ VALUES
         )
         if archived_screen is None:
             self.snapshot("archived-screen-miss", include_full_logcat=True)
-        self.require(archived_screen is not None, "archived screen lists Trips", "Archived screen shows Trips")
+        self.require(archived_screen is not None, "archived screen lists Trips", "Archived screen shows Trips with 1 message")
         for needle, name in (
             ("1 message", "message count"),
             ("Restore", "Restore action"),
@@ -3980,8 +4803,233 @@ VALUES
             "category restored order",
             f"order after restore is {custom_order()!r}",
         )
-        self.snapshot("categories-restored")
-        xml, trips_row = scroll_desc("Trips. 1 message", max_swipes=8)
+        self.require(self.tap_desc("Go back", listed or self.dump_xml()), "categories leave for restored filing", "Go back returns to Inbox")
+        self.set_clock(local_pkt(2027, 1, 2, 10, 40))
+        created = self.post(
+            ident=1603,
+            sender="Trip Sender",
+            title="Trip after restore",
+            text="Third trip message after Trips is restored.",
+        )
+        restored_match_id = created[0]["id"]
+        self.relaunch_inbox()
+        deadline = time.time() + 30
+        restored_class = ""
+        while time.time() < deadline:
+            restored_class = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(c.filter_rule_id,'') || '|' || COALESCE(cat.slug,'') || '|' || "
+                "COALESCE(c.origin,'') FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{restored_match_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            if restored_class == f"{trips_rule_id}|trips|device":
+                break
+            time.sleep(0.8)
+        self.require(
+            restored_class == f"{trips_rule_id}|trips|device",
+            "restored category files new matches again",
+            f"classification after restore: {restored_class!r}",
+        )
+        xml = open_manage()
+        deadline = time.time() + 12
+        while time.time() < deadline and "Trips. 2 messages" not in xml:
+            time.sleep(0.7)
+            xml = self.dump_xml()
+        if "Trips. 2 messages" not in xml:
+            xml, trips_two = scroll_desc("Trips. 2 messages", max_swipes=8)
+        else:
+            trips_two = self.find_node(xml, desc="Trips. 2 messages")
+        self.require(trips_two is not None, "restored category message count", "Trips row shows 2 messages after restore and refiling")
+
+        # 10. Light, dark and 200% font screenshots while both categories are active.
+        self.shell("cmd uimode night no")
+        self.shell("settings put system font_scale 1.0")
+        time.sleep(0.8)
+        self.relaunch_inbox()
+        xml = open_manage()
+        self.snapshot("category-light-list")
+        self.light_palette_checks("category-light-list", "categories")
+        tap_system_row()
+        self.snapshot("category-light-system-expanded")
+        current = self.dump_xml()
+        if self.find_node(current, desc="System categories") is not None:
+            self.tap_desc("System categories", current)
+            time.sleep(0.6)
+        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=10)
+        self.require(trips_row is not None, "light trips row", "Trips row is reachable in light mode")
+        if trips_row is not None:
+            self.tap_node(trips_row)
+        edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            raise CheckFailure("Edit category did not open in light mode")
+        self.snapshot("category-light-edit")
+        self.light_palette_checks("category-light-edit", "category edit")
+        self.require(self.tap_desc("Go back", edit), "light edit back", "Go back returns to Categories")
+        time.sleep(0.6)
+        self.require(self.tap_desc("Go back", self.dump_xml()), "light categories back", "Go back returns to Inbox")
+        time.sleep(0.6)
+        xml = open_manage()
+        archived_screen = tap_archived_row()
+        archived_screen = self.wait_until(
+            lambda candidate: candidate if "No archived categories" in candidate else None,
+            10,
+            overlay=False,
+        )
+        self.snapshot("category-light-archived-empty")
+        self.require(archived_screen is not None, "light archived empty", "Archived screen shows empty state in light")
+        if archived_screen is not None:
+            self.tap_desc("Go back", archived_screen)
+            time.sleep(0.6)
+        if self.find_node(self.dump_xml(), desc="Go back") is not None:
+            self.tap_desc("Go back", self.dump_xml())
+            time.sleep(0.6)
+        self.wait_inbox_ready(12)
+        sheet = open_filter()
+        self.snapshot("category-light-filter")
+        close_filter()
+
+        self.shell("cmd uimode night yes")
+        time.sleep(1.0)
+        self.relaunch_inbox()
+        xml = open_manage()
+        self.snapshot("category-dark-list")
+        self.dark_palette_checks("category-dark-list", "categories", accent=True)
+        archived_screen = tap_archived_row()
+        archived_screen = self.wait_until(
+            lambda candidate: candidate
+            if "Restoring puts a category back in its saved order." in candidate
+            and "No archived categories" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if archived_screen is None:
+            raise CheckFailure("Archived screen did not open in dark mode")
+        self.snapshot("category-dark-archived")
+        self.dark_palette_checks("category-dark-archived", "archived", accent=False)
+        self.require(self.tap_desc("Go back", archived_screen), "dark archived back", "Go back returns to Categories")
+        time.sleep(0.7)
+        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=10)
+        if trips_row is not None:
+            self.tap_node(trips_row)
+        edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            raise CheckFailure("Edit category did not open in dark mode")
+        self.snapshot("category-dark-edit")
+        self.dark_palette_checks("category-dark-edit", "edit", accent=False)
+        self.require(self.tap_desc("Go back", edit), "dark edit back", "Go back returns to Categories")
+        time.sleep(0.7)
+        self.require(self.tap_desc("Go back", self.dump_xml()), "dark categories back", "Go back returns to Inbox")
+        time.sleep(0.7)
+        self.wait_inbox_ready(12)
+        sheet = open_filter()
+        self.snapshot("category-dark-filter")
+        self.require(
+            "Category" in sheet and "Close filter" in sheet,
+            "category dark filter content",
+            "Filter sheet shows its Category section in dark mode",
+        )
+        close_filter()
+        self.shell("cmd uimode night no")
+        time.sleep(1.0)
+
+        self.shell("settings put system font_scale 2.0")
+        time.sleep(1.0)
+        self.relaunch_inbox()
+        xml = open_manage()
+        self.snapshot("category-font200-list")
+        check_no_overflow(xml, "category list font200 no overflow")
+        self.require(
+            "Your categories" in xml and "Bills Updated" in xml,
+            "category font200 list content",
+            "Categories screen shows Your categories and Bills Updated at 200% font",
+        )
+        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=12)
+        self.require(trips_row is not None, "category font200 trips row", "Trips row is reachable at 200% font")
+        if trips_row is not None:
+            self.tap_node(trips_row)
+        edit = self.wait_until(
+            lambda candidate: candidate
+            if "Edit category" in candidate and "Save changes" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if edit is None:
+            raise CheckFailure("Edit category did not open at 200% font")
+        self.snapshot("category-font200-edit")
+        check_no_overflow(edit, "category edit font200 no overflow")
+        self.require(
+            "Name" in edit and "Note (optional)" in edit,
+            "category font200 edit content",
+            "Edit screen shows Name and Note fields at 200% font",
+        )
+        xml, save_node = self.scroll_button_fully_visible("Save changes", max_swipes=16)
+        self.require(save_node is not None, "category font200 save visible", "Save changes button is fully visible at 200% font")
+        save_bounds = parse_bounds(save_node) if save_node is not None else None
+        _, screen_height = self.screen_size()
+        width, _ = self.screen_size()
+        self.require(
+            save_bounds is not None
+            and save_bounds[3] - save_bounds[1] >= 90
+            and save_bounds[3] <= screen_height - 64
+            and save_bounds[2] <= width + 1,
+            "category font200 save target",
+            f"Save changes bounds {save_bounds} inside the safe area",
+        )
+        self.snapshot("category-font200-edit-bottom")
+        for _ in range(6):
+            self.swipe("down")
+        xml, delete_node = self.scroll_detail_to(label="Delete category", max_swipes=12)
+        if delete_node is not None:
+            self.tap_node(delete_node)
+        dialog = self.wait_until(
+            lambda candidate: candidate if "Delete Trips?" in candidate else None,
+            10,
+            overlay=False,
+        )
+        self.require(dialog is not None, "category font200 delete dialog", "Delete dialog opens at 200% font")
+        self.snapshot("category-font200-delete-dialog")
+        if dialog is not None:
+            self.require(tap_label("Cancel", dialog), "category font200 delete cancel", "Cancel is tappable at 200% font")
+            time.sleep(0.7)
+        for _ in range(6):
+            self.swipe("down")
+        current = self.dump_xml()
+        self.require(self.tap_desc("Go back", current), "category font200 edit back", "Go back leaves Edit at 200% font")
+        time.sleep(0.7)
+        self.require(self.tap_desc("Go back", self.dump_xml()), "category font200 categories back", "Go back leaves Categories at 200% font")
+        time.sleep(0.7)
+        self.wait_inbox_ready(12)
+        sheet = open_filter()
+        self.snapshot("category-font200-filter")
+        self.require(
+            self.find_node(sheet, desc="Close filter") is not None,
+            "category font200 filter close",
+            "Filter sheet is usable at 200% font",
+        )
+        close_filter()
+        self.shell("settings put system font_scale 1.0")
+        time.sleep(1.0)
+        self.relaunch_inbox()
+
+        # 11. Archive again, then delete from Archived with the right 2-message count dialog.
+        xml = open_manage()
+        xml, trips_row = scroll_desc("Trips. 2 messages", max_swipes=10)
         if trips_row is not None:
             self.tap_node(trips_row)
         edit = self.wait_until(
@@ -4003,14 +5051,18 @@ VALUES
             overlay=False,
         )
         self.require(listed is not None, "category archived again", "Trips archived again before deleting")
-        self.require(self.tap_desc("Archived categories", listed or self.dump_xml()), "archived row opens again", "Archived row taps again")
+        tap_archived_row()
         archived_screen = self.wait_until(
-            lambda candidate: candidate if "Delete Trips" in candidate and "Restore" in candidate else None,
+            lambda candidate: candidate
+            if "Delete Trips" in candidate and "Restore" in candidate and "2 messages" in candidate
+            else None,
             12,
             overlay=False,
         )
         if archived_screen is None:
-            raise CheckFailure("Archived screen did not show Trips for delete")
+            self.snapshot("archived-two-miss", include_full_logcat=True)
+            raise CheckFailure("Archived screen did not show Trips with 2 messages")
+        self.snapshot("archived-two-light")
         self.require(self.tap_desc("Delete Trips", archived_screen), "archived delete action", "Delete Trips opens confirmation")
         dialog = self.wait_until(
             lambda candidate: candidate if "Delete Trips?" in candidate else None,
@@ -4020,12 +5072,15 @@ VALUES
         if dialog is None:
             self.snapshot("archived-delete-dialog-miss", include_full_logcat=True)
         self.require(dialog is not None, "archived delete dialog", "Delete Trips opens Delete Trips?")
-        self.require(
-            delete_detail in (dialog or ""),
-            "archived delete dialog copy",
-            "dialog says the filed message moves to Unfiled and cannot be undone",
+        plural_detail = (
+            "2 messages filed here will move to Unfiled. This can't be undone. Archive instead to keep them filed."
         )
-        self.snapshot("archived-delete-dialog")
+        self.require(
+            plural_detail in (dialog or ""),
+            "archived delete dialog copy count",
+            "dialog says 2 messages filed here move to Unfiled and cannot be undone",
+        )
+        self.snapshot("delete-dialog-two-light")
         self.require(
             self.tap_desc("Delete", dialog) or self.tap_text("Delete", dialog),
             "archived delete confirm",
@@ -4046,21 +5101,31 @@ VALUES
             "deleted category removed",
             "Trips row is gone from the local store",
         )
-        classification_after = self.app_sql(
-            "files/SQLite/relay-local.db",
-            "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
-            "LEFT JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
-            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
-            f"WHERE si.archive_id = '{filed_archive_id}' AND c.superseded_at IS NULL;\n",
-        ).strip()
         self.require(
-            classification_after == "NULL",
-            "deleted category message unfiled",
-            f"message category after delete: {classification_after!r}",
+            db_scalar("SELECT COUNT(*) FROM categories WHERE tenant_id = '" + TENANT + "' AND name = 'Bills Updated';\n") == "1",
+            "other category kept after delete",
+            "Bills Updated still exists after deleting Trips",
         )
+        for label, archive_id in (
+            ("original", filed_archive_id),
+            ("archived match", archived_match_id),
+            ("restored match", restored_match_id),
+        ):
+            category_after = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(cat.slug,'NULL') FROM classifications c "
+                "LEFT JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{archive_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            self.require(
+                category_after == "NULL",
+                f"deleted category unfiles message ({label})",
+                f"message category after delete: {category_after!r}",
+            )
         rule_after = db_scalar(
-            "SELECT COALESCE(category_id,'NULL') FROM filter_rules WHERE tenant_id = '" + TENANT + "' "
-            "AND name = 'TripsRule' ORDER BY version DESC LIMIT 1;\n"
+            "SELECT COALESCE(category_id,'NULL') FROM filter_rules WHERE tenant_id = '" + TENANT
+            + "' AND series_id = '" + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
         )
         self.require(
             rule_after == "NULL",
@@ -4084,6 +5149,45 @@ VALUES
             "deleted category absent from list",
             "Categories screen shows Bills Updated and No archived categories without Trips",
         )
+
+        # 12. A system category opens the Inbox filtered, then persistence after relaunch.
+        tap_system_row()
+        self.pass_check("final system categories row", "System categories row taps")
+        xml, deliveries = scroll_desc_prefix("Deliveries. ", max_swipes=14)
+        self.require(deliveries is not None, "final system category row", "Deliveries row is shown under System categories")
+        if deliveries is not None:
+            self.tap_node(deliveries)
+        filtered = self.wait_until(
+            lambda candidate: candidate
+            if "Search the inbox" in candidate and "Remove Deliveries filter" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if filtered is None:
+            self.snapshot("final-system-category-filter-miss", include_full_logcat=True)
+        self.require(
+            filtered is not None,
+            "system category opens filtered Inbox after delete",
+            "tapping Deliveries opened Inbox with a Remove Deliveries filter chip",
+        )
+        self.require(
+            "Rule filed parcel update." in (filtered or "")
+            and "Trip filed message." not in (filtered or ""),
+            "system category filter narrows Inbox after delete",
+            "filtered Inbox shows the Deliveries message and hides the unfiled Trip messages",
+        )
+        self.snapshot("system-category-inbox-final-light")
+        if filtered is not None and self.tap_desc("Remove Deliveries filter", filtered):
+            cleared = self.wait_until(
+                lambda candidate: candidate if "Remove Deliveries filter" not in candidate else None,
+                6,
+                overlay=False,
+            )
+            self.require(cleared is not None, "final category filter cleared", "the category filter chip clears")
+        else:
+            self.require(False, "final category filter chip", "Remove Deliveries filter chip was tappable")
+
         self.relaunch_inbox()
         final = open_manage()
         self.require(
@@ -4091,7 +5195,64 @@ VALUES
             "categories persisted after relaunch",
             "after relaunch Categories still shows Bills Updated, no Trips and no archived categories",
         )
-        self.snapshot("categories-final")
+        self.require(
+            db_scalar(
+                "SELECT name || '|' || COALESCE(description,'') || '|' || sort_order || '|' || "
+                "COALESCE(archived_at,'NULL') FROM categories WHERE tenant_id = '" + TENANT + "' AND slug = 'bills';\n"
+            )
+            == "Bills Updated|Monthly bills|0|NULL",
+            "active category persisted",
+            "Bills Updated name, note, order and active state persisted after relaunch",
+        )
+        rule_final = db_scalar(
+            "SELECT version || '|' || enabled || '|' || name || '|' || COALESCE(category_id,'NULL') "
+            "FROM filter_rules WHERE tenant_id = '" + TENANT + "' AND series_id = '"
+            + trips_rule_series + "' ORDER BY version DESC LIMIT 1;\n"
+        )
+        self.require(
+            rule_final == "4|1|TripsArchiveRule|NULL",
+            "renamed rule persisted unfiled after delete",
+            f"latest rule revision after relaunch: {rule_final!r}",
+        )
+        self.snapshot("categories-final-relaunch-light")
+        archive_ids = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "databases/relay-capture.db",
+                "SELECT envelope_id FROM capture_archive ORDER BY envelope_id;\n",
+            ).splitlines()
+            if line.strip()
+        )
+        source_ids = sorted(
+            line.strip()
+            for line in self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT archive_id FROM source_items ORDER BY archive_id;\n",
+            ).splitlines()
+            if line.strip()
+        )
+        self.require(
+            len(archive_ids) == len(source_ids)
+            and set(archive_ids) == set(source_ids)
+            and len(archive_ids) >= 9,
+            "message ledger complete",
+            f"archive has {len(archive_ids)} rows matching {len(source_ids)} source rows",
+        )
+        ledger = {
+            "archive_ids": archive_ids,
+            "source_item_count": len(source_ids),
+            "message_texts": [
+                "Old message saved before the update.",
+                "Dinner due 2027-01-02",
+                "Rule filed parcel update.",
+                "Trip filed message.",
+                "Second trip message while Trips is archived.",
+                "Third trip message after Trips is restored.",
+            ],
+            "rule_name": "TripsArchiveRule",
+            "active_category": "Bills Updated",
+        }
+        (self.out / "message-ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
 
     def group_settings_dark(self) -> None:
         """Dark palette on Inbox, the message screen, Settings and the tab bar."""
@@ -4927,6 +6088,8 @@ VALUES
             "tab-probe": self.group_tab_probe,
             "today-probe": self.group_today_probe,
             "downgrade-check": self.group_downgrade_check,
+            "category-seed": self.group_category_seed,
+            "category-update": self.group_category_update,
             "update-seed": self.group_update_seed,
             "phone-update": self.group_phone_update,
             "saving-notice": self.group_saving_notice,
