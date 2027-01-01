@@ -142,6 +142,10 @@ assert.equal(component(developmentApplication, "service", sms.syncServiceClass),
 // The generated manifest is what Android reads, so check the attribute there as well as in config.
 for (const application of [sideloadApplication, developmentApplication]) {
   assert.equal(application.$["android:allowBackup"], "false");
+  // Local model servers are plain HTTP; Relay's address check (parseSemanticBaseUrl with
+  // allowLocalNetwork) is what keeps public hosts on HTTPS. Without this attribute Android blocks
+  // every local model preset before Relay's check even runs.
+  assert.equal(application.$["android:usesCleartextTraffic"], "true");
 }
 
 assert.deepEqual(eas, {

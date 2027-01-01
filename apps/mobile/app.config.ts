@@ -45,6 +45,22 @@ const withRelaySms: ConfigPlugin<{ enabled: boolean }> = (config, { enabled }) =
     return manifestConfig;
   });
 
+/**
+ * A model server on the reader's own network almost never has a certificate, and Android blocks
+ * cleartext traffic app-wide by default from targetSdk 28. Allow plain HTTP at the transport layer
+ * so Relay's own address check can decide which hosts may use it.
+ *
+ * This opens the transport, not the destination: `parseSemanticBaseUrl` with
+ * `{ allowLocalNetwork: true }` still refuses plain HTTP to every public host and permits it only
+ * for the private ranges a self-hosted model runs on (ADR-0019).
+ */
+const withRelayLocalModelHttp: ConfigPlugin = (config) =>
+  withAndroidManifest(config, (manifestConfig) => {
+    const application = AndroidConfig.Manifest.getMainApplicationOrThrow(manifestConfig.modResults);
+    application.$["android:usesCleartextTraffic"] = "true";
+    return manifestConfig;
+  });
+
 const buildVariant = process.env.RELAY_BUILD_VARIANT ?? buildVariants.development;
 if (!Object.values(buildVariants).includes(buildVariant)) {
   throw new Error(`RELAY_BUILD_VARIANT must be ${Object.values(buildVariants).join(" or ")}`);
@@ -130,4 +146,4 @@ const config: ExpoConfig = {
   },
 };
 
-export default withRelaySms(config, { enabled: isSideload });
+export default withRelayLocalModelHttp(withRelaySms(config, { enabled: isSideload }));
