@@ -2311,6 +2311,18 @@ class ModelRunner(InboxRunner):
             "Delete stops filing new messages",
             f"new message category after delete: {filed_after!r}",
         )
+        classified_after_pass = self.db(
+            "SELECT COALESCE(cat.slug, '') FROM classifications c LEFT JOIN categories cat "
+            "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+            f"WHERE si.archive_id = '{match_archive}' AND c.superseded_at IS NULL "
+            "ORDER BY c.created_at DESC LIMIT 1;"
+        )
+        self.check(
+            classified_after_pass == "delivery",
+            "Delete keeps filed messages after the next sorting pass",
+            f"previously filed message category after next pass: {classified_after_pass!r}",
+        )
         self.snapshot("rule-screens-after-delete")
         self.pass_check("rule screens checks complete", "call-them-back sentence and Delete verified")
 
