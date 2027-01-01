@@ -80,6 +80,13 @@ class ModelRunner(InboxRunner):
         self.test_visibility_blocked = False
         self.model_ui = "old"
 
+    def launch_to_inbox(self, fresh: bool = False) -> None:
+        # A fresh install clears app data, so messages recorded by an earlier group no longer exist
+        # for the rollback ledger.
+        if fresh:
+            self.expected_messages = []
+        super().launch_to_inbox(fresh=fresh)
+
     # ---- fake endpoint helpers ----------------------------------------------------------------
     def set_control(self, **values) -> None:
         self.control.write_text(json.dumps(values), encoding="utf-8")
