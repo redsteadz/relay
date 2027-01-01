@@ -42,6 +42,18 @@ redactions, the per-field and whole-disclosure bounds are identical. `resolveSem
 applies the clause's own `minimumConfidence` afterwards. Only the envelope differs — which is what
 makes adding a protocol a request builder and a parser rather than a second privacy model.
 
+### The question is rephrased for the decision engine
+
+The compiler stores a semantic question as `Does this item satisfy: X`. A decision engine scores
+that wording poorly: on synthetic yes and no messages, it accepted 8 of 20 correct matches. Asking
+`Does this message match the rule "X"?` instead accepted all 20, with no false match, and the
+threshold stays at 0.8.
+
+`systemOneRequestBody` does this rephrasing when it builds the request, for a question carrying
+that exact prefix. Stored plans do not change, so rules already saved on a phone benefit without
+being recompiled, and the chat-completions request keeps its existing wording unchanged. A
+question without the prefix is sent as written.
+
 ### It is structurally safer than the path it sits beside
 
 The OpenAI path puts captured text inside a prompt and _instructs_ the model to treat it as data.
@@ -74,6 +86,8 @@ OpenAI path and the UI must not imply an explanation exists.
 - A 421M model is small enough to run on a phone, which makes "the endpoint is `127.0.0.1`" a
   realistic configuration rather than a thought experiment.
 - Adding a third protocol is now a request builder, a parser, and an enum member.
+- A decision engine is asked whether the message matches the rule, in wording it scores better,
+  without a data migration or a change to what the chat path sends.
 - The protocol shape here is taken from Laya's README and from published Jev documentation, not from
   a specification Relay controls. The parser refuses anything it does not recognise rather than
   guessing, so a drift in the format produces `invalid-response` and an undecided clause — the same

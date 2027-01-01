@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { filterPlanSchema, type SemanticDisclosure } from "@relay/contracts";
 
+import { semanticEvaluationRequestBody } from "../src/semantic-request";
 import {
   parseSystemOneEvaluation,
   systemOneRequestBody,
@@ -49,6 +50,56 @@ describe("the request a decision engine is sent", () => {
     const body = systemOneRequestBody(clause, disclosure(), { model: "jev-latest" });
     const questions = body.questions as Record<string, { instructions: string }>;
     expect(questions[SYSTEM_ONE_QUESTION_KEY]?.instructions).toContain("[redacted:");
+  });
+
+  it("rephrases the compiler's legacy question for a decision engine without changing the clause", () => {
+    const legacy = filterPlanSchema.parse({
+      compilerVersion: 1,
+      intent: "marketing",
+      schemaVersion: 1,
+      semantic: {
+        allowedFields: ["subject"],
+        minimumConfidence: 0.8,
+        question: "Does this item satisfy: Marketing or promotional material",
+      },
+    }).semantic!;
+    const body = systemOneRequestBody(legacy, disclosure(), { model: "jev-latest" });
+    const questions = body.questions as Record<string, { instructions: string }>;
+    const instructions = questions[SYSTEM_ONE_QUESTION_KEY]?.instructions;
+    expect(instructions).toContain(
+      'Does this message match the rule "Marketing or promotional material"?',
+    );
+    expect(instructions).not.toContain("Does this item satisfy:");
+    expect(legacy.question).toBe("Does this item satisfy: Marketing or promotional material");
+  });
+
+  it("leaves a question without the legacy prefix unchanged", () => {
+    const body = systemOneRequestBody(clause, disclosure(), { model: "jev-latest" });
+    const questions = body.questions as Record<string, { instructions: string }>;
+    const instructions = questions[SYSTEM_ONE_QUESTION_KEY]?.instructions;
+    expect(instructions).toContain("Is this marketing?");
+    expect(instructions).not.toContain("Does this message match the rule");
+  });
+
+  it("leaves the chat-completions request wording unchanged", () => {
+    const legacy = filterPlanSchema.parse({
+      compilerVersion: 1,
+      intent: "marketing",
+      schemaVersion: 1,
+      semantic: {
+        allowedFields: ["subject"],
+        minimumConfidence: 0.8,
+        question: "Does this item satisfy: Marketing or promotional material",
+      },
+    }).semantic!;
+    const body = semanticEvaluationRequestBody(
+      legacy,
+      disclosure({ field: "subject", value: "50% off" }),
+      { model: "gpt-4o-mini", responseFormat: "json-schema" },
+    );
+    const messages = body.messages as { content: string; role: string }[];
+    const user = JSON.parse(messages[1]!.content) as { question: string };
+    expect(user.question).toBe("Does this item satisfy: Marketing or promotional material");
   });
 });
 

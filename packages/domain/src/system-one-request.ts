@@ -33,6 +33,20 @@ export type SystemOneEndpoint = {
 };
 
 /**
+ * The compiler's original wording for a semantic question. Decision engines score a direct
+ * `Does this message match the rule "X"?` much better, so the request builder rephrases that one
+ * known prefix at request time rather than changing stored plans or the chat-completions path.
+ * Every rule already saved on a phone benefits without being recompiled.
+ */
+const LEGACY_QUESTION_PREFIX = "Does this item satisfy: ";
+
+function systemOneQuestion(question: string): string {
+  if (!question.startsWith(LEGACY_QUESTION_PREFIX)) return question;
+  const rule = question.slice(LEGACY_QUESTION_PREFIX.length);
+  return `Does this message match the rule "${rule}"?`;
+}
+
+/**
  * One `noul` question over the disclosed fields.
  *
  * `noul` is the protocol's yes/no probability. A `choice` question would need Relay to invent
@@ -54,7 +68,7 @@ export function systemOneRequestBody(
     model: endpoint.model,
     questions: {
       [SYSTEM_ONE_QUESTION_KEY]: {
-        instructions: `${clause.question} Values shown as [redacted:...] were removed before you saw them; be less certain when they mattered rather than guessing what they held.`,
+        instructions: `${systemOneQuestion(clause.question)} Values shown as [redacted:...] were removed before you saw them; be less certain when they mattered rather than guessing what they held.`,
         type: "noul",
       },
     },
