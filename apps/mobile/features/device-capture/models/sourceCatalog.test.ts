@@ -7,6 +7,9 @@ describe("local-only data disclosure", () => {
     const text = notificationDisclosure(true);
     expect(text).toContain("Messages stay on this phone");
     expect(text).toContain("An AI model sees only what a rule you write sends it");
+    expect(text).toContain(
+      "Relay tries to remove phone numbers, card numbers, email addresses and similar details first.",
+    );
     expect(text).not.toContain("seven days");
     expect(text).not.toContain("server");
     expect(text).not.toContain("diagnostic queue");
@@ -17,6 +20,9 @@ describe("local-only data disclosure", () => {
     const text = smsDisclosure(true);
     expect(text).toContain("Messages stay on this phone");
     expect(text).toContain("An AI model sees only what a rule you write sends it");
+    expect(text).toContain(
+      "Relay tries to remove phone numbers, card numbers, email addresses and similar details first.",
+    );
     expect(text).not.toContain("seven days");
     expect(text).not.toContain("server");
     expect(text).not.toContain("diagnostic queue");
