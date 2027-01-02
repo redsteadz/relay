@@ -3,7 +3,7 @@ import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { AppButton, AppDialog, AppText, StatusMessage } from "@/components/ui";
-import { useBackgroundDelivery } from "@/features/device-capture/hooks/useBackgroundDelivery";
+import { useBatteryOptimizationExemption } from "@/features/device-capture/hooks/useBatteryOptimizationExemption";
 import { useDeviceCaptureCapabilities } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
 import { notificationDisclosure } from "@/features/device-capture/models/sourceCatalog";
 import { logMobileError } from "@/lib/observability";
@@ -28,20 +28,28 @@ import { PermissionCard } from "./PermissionCard";
  * owns the actual grant, so returning from its settings refreshes the rows on their own.
  *
  * Continuing waits on notification access, the one permission without which Relay reads nothing.
- * Skipping stays available: a setup that cannot be left is a wall, and every row here is also in
- * Sources for later.
+ * Running in the background asks for Android's battery exemption and never gates setup: declining
+ * loses nothing but possible speed on an idle phone. Skipping stays available as well, because a
+ * setup that cannot be left is a wall.
  */
 export function SetupStep({ onFinish }: { onFinish: () => void }) {
   const theme = useRelayTheme();
   const { colors, layout, spacing } = theme.relay;
   const capture = useDeviceCaptureCapabilities();
-  const delivery = useBackgroundDelivery();
+  const battery = useBatteryOptimizationExemption();
   const [opening, setOpening] = useState(false);
   const [openFailed, setOpenFailed] = useState(false);
   const [disclosureVisible, setDisclosureVisible] = useState(false);
 
   const notifications = notificationPermission(capture.capabilities, capture.error !== undefined);
-  const rows = visibleRows([notifications, backgroundPermission(delivery)]);
+  const rows = visibleRows([
+    notifications,
+    backgroundPermission({
+      available: battery.available,
+      checking: battery.checking,
+      enabled: battery.enabled,
+    }),
+  ]);
   const complete = setupComplete(notifications);
 
   async function allowNotifications() {
@@ -62,10 +70,10 @@ export function SetupStep({ onFinish }: { onFinish: () => void }) {
   }
 
   const allow: Record<PermissionId, () => void> = {
-    background: () => void delivery.setEnabled(true),
+    background: () => void battery.openPrompt(),
     notifications: () => void allowNotifications(),
   };
-  const busy: Record<PermissionId, boolean> = { background: delivery.busy, notifications: opening };
+  const busy: Record<PermissionId, boolean> = { background: battery.busy, notifications: opening };
 
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]}>
@@ -95,10 +103,10 @@ export function SetupStep({ onFinish }: { onFinish: () => void }) {
         {capture.error === undefined ? null : (
           <StatusMessage tone="error">{capture.error}</StatusMessage>
         )}
-        {openFailed ? (
+        {openFailed || battery.problem === "prompt" ? (
           <StatusMessage tone="error">
-            Could not open Android settings. Try again, or allow Relay under notification access in
-            your phone&apos;s settings.
+            Could not open Android settings. Try again, or allow Relay in your phone&apos;s
+            settings.
           </StatusMessage>
         ) : null}
       </ScrollView>

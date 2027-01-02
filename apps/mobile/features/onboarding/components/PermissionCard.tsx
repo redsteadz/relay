@@ -44,9 +44,11 @@ export function PermissionCard({
       <TintTile icon={row.icon} label={row.title} tint={TINT[row.id]} />
       <View style={[styles.text, { gap: spacing.xxs }]}>
         <AppText variant="bodyStrong">{row.title}</AppText>
-        <AppText tone={row.state === "restricted" ? "warning" : "muted"} variant="caption">
-          {row.detail}
-        </AppText>
+        {row.detail.length === 0 ? null : (
+          <AppText tone="muted" variant="caption">
+            {row.detail}
+          </AppText>
+        )}
       </View>
       {granted ? (
         <StatusPill label="Allowed" tone="success" />
@@ -54,7 +56,7 @@ export function PermissionCard({
         <StatusPill label="Checking" tone="muted" />
       ) : (
         <AppButton
-          accessibilityHint={row.detail}
+          accessibilityHint={row.detail.length > 0 ? row.detail : undefined}
           accessibilityLabel={`Allow: ${row.title}`}
           disabled={busy}
           label="Allow"

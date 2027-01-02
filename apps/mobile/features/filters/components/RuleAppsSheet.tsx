@@ -6,6 +6,7 @@ import { AppText } from "@/components/ui";
 import { BentoAppIcon } from "@/features/inbox/components/bento/BentoAppIcon";
 import { BentoSheet } from "@/features/inbox/components/bento/BentoSheet";
 import { BentoSheetHeader } from "@/features/inbox/components/bento/BentoSheetHeader";
+import { BentoTag } from "@/features/inbox/components/bento/BentoTag";
 import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
 import { fontFamilies, useRelayTheme } from "@/theme";
 
@@ -18,6 +19,7 @@ export type RuleAppChoice = {
 
 type RuleAppsSheetProps = {
   apps: readonly RuleAppChoice[];
+  disabled: readonly string[];
   error: boolean;
   icons: ReadonlyMap<string, string>;
   labels: ReadonlyMap<string, string>;
@@ -32,6 +34,7 @@ type RuleAppsSheetProps = {
 /** The app picker bottom sheet: searchable two-column app tiles, multi-select. */
 export function RuleAppsSheet({
   apps,
+  disabled,
   error,
   icons,
   labels,
@@ -47,6 +50,7 @@ export function RuleAppsSheet({
   const scale = useBentoScale();
   const [query, setQuery] = useState("");
   const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const disabledSet = useMemo(() => new Set(disabled), [disabled]);
   const labelMap = useMemo(() => {
     const next = new Map(labels);
     for (const app of apps) next.set(app.packageName, app.label);
@@ -135,9 +139,10 @@ export function RuleAppsSheet({
           style={{ maxHeight: sizes.touchTarget * 8 }}
           renderItem={({ item }) => {
             const on = selectedSet.has(item.packageName);
+            const off = disabledSet.has(item.packageName);
             return (
               <Pressable
-                accessibilityLabel={item.label}
+                accessibilityLabel={`${item.label}${off ? ", off" : ""}`}
                 accessibilityRole="button"
                 accessibilityState={{ selected: on }}
                 onPress={() => onToggle(item.packageName)}
@@ -162,13 +167,27 @@ export function RuleAppsSheet({
                   identity={ruleAppIdentity(item.packageName, labelMap)}
                   size={scale(30)}
                 />
-                <AppText
-                  numberOfLines={2}
-                  style={{ color: bento.ink, flex: 1, fontFamily: fontFamilies.bodyStrong }}
-                  variant="caption"
-                >
-                  {labelMap.get(item.packageName) ?? item.label}
-                </AppText>
+                <View style={{ flex: 1, gap: spacing.xxs, minWidth: 0 }}>
+                  <AppText
+                    numberOfLines={2}
+                    style={{ color: bento.ink, fontFamily: fontFamilies.bodyStrong }}
+                    variant="caption"
+                  >
+                    {labelMap.get(item.packageName) ?? item.label}
+                  </AppText>
+                  {off ? (
+                    <View style={{ alignItems: "flex-start" }}>
+                      <BentoTag
+                        tag={{
+                          icon: "bell-off-outline",
+                          key: "off",
+                          label: "Off",
+                          tone: "butter",
+                        }}
+                      />
+                    </View>
+                  ) : null}
+                </View>
                 {on ? (
                   <View
                     style={[

@@ -8,19 +8,18 @@ import { localOnlyBuildEnabled, localOnlyOpensOnInbox } from "@/lib/development-
 import { fontFamilies, useRelayTheme } from "@/theme";
 
 /**
- * The five places a person can be.
+ * The four places a person can be: Today, Inbox, Rules and Settings.
  *
  * Relay's own icon set rather than the Material family, because the tab bar is the most-seen surface
  * in the app and the tray, the rule graph and the mark all belong to one hand.
  *
- * Selection is now stated with a filled pill behind the glyph as well as with the accent. Colour
- * alone was legible in isolation and not in use: at a glance down a dark bar, one orange line
- * drawing among five grey ones is a weaker signal than one lit shape, and it was the only thing
- * saying which of five screens a person was on.
+ * Selection is stated with a filled pill behind the glyph as well as with the accent. Colour alone
+ * was legible in isolation and not in use: at a glance down a dark bar, one line drawing among four
+ * muted ones is a weaker signal than one lit shape, and it was the only thing saying which of four
+ * screens a person was on.
  */
 const symbols: Record<string, RelayIconName> = {
   automations: "rules",
-  connections: "sources",
   inbox: "inbox",
   index: "activity",
   settings: "settings",
@@ -28,7 +27,6 @@ const symbols: Record<string, RelayIconName> = {
 
 const titles: Record<string, string> = {
   automations: "Rules",
-  connections: "Sources",
   inbox: "Inbox",
   index: "Today",
   settings: "Settings",
@@ -99,7 +97,6 @@ export default function TabsLayout() {
       <Tabs.Screen name="index" options={{ title: "Today" }} />
       <Tabs.Screen name="inbox" options={{ title: "Inbox" }} />
       <Tabs.Screen name="automations" options={{ title: "Rules" }} />
-      <Tabs.Screen name="connections" options={{ title: "Sources" }} />
       <Tabs.Screen name="settings" options={{ title: "Settings" }} />
     </Tabs>
   );

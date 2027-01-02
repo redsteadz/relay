@@ -182,6 +182,7 @@ function AuthenticatedStack() {
           <Stack.Screen name="inbox/app/[applicationId]" />
           <Stack.Screen name="inbox/category/[slug]" />
           <Stack.Screen name="rules/editor" />
+          <Stack.Screen name="settings/apps" />
           <Stack.Screen name="sources" />
           <Stack.Screen name="categories" />
           <Stack.Screen name="categories/edit" />

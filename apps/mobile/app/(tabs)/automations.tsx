@@ -1,8 +1,7 @@
 import type { FilterRuleVersion } from "@relay/contracts";
 import { router } from "expo-router";
 import { useMemo, useState, type ReactNode } from "react";
-import { Pressable, ScrollView, StyleSheet, View } from "react-native";
-import { Icon } from "react-native-paper";
+import { ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText } from "@/components/ui";
@@ -19,7 +18,6 @@ import {
 import { ruleApplicationIds } from "@/features/filters/models/rulePresentation";
 import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
 import { BentoCenterState } from "@/features/inbox/components/bento/BentoCenterState";
-import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
 import { useArchiveVisuals } from "@/features/inbox/hooks/useArchiveVisuals";
 import { useRuleModelErrors } from "@/features/privacy/hooks/useDeviceModelErrors";
 import { useAuth } from "@/lib/auth-context";
@@ -111,8 +109,7 @@ function StateCard({ children }: { children: ReactNode }) {
 export default function AutomationsScreen() {
   const theme = useRelayTheme();
   const insets = useSafeAreaInsets();
-  const { bento, borders, interaction, layout, radii, sizes, spacing } = theme.relay;
-  const scale = useBentoScale();
+  const { bento, layout, sizes, spacing } = theme.relay;
   const { client, session } = useAuth();
   const mode = useDeviceCaptureMode();
   const filters = useFilterRules(client, session?.user.id, session?.access_token);
@@ -178,25 +175,6 @@ export default function AutomationsScreen() {
           {countLabel}
         </AppText>
       </View>
-      <Pressable
-        accessibilityLabel="Settings"
-        accessibilityRole="button"
-        onPress={() => router.push("/settings")}
-        style={({ pressed }) => [
-          styles.square,
-          {
-            backgroundColor: bento.surface,
-            borderColor: bento.line,
-            borderRadius: radii.lg,
-            borderWidth: borders.hairline,
-            height: sizes.touchTarget,
-            opacity: pressed ? interaction.pressedOpacity : 1,
-            width: sizes.touchTarget,
-          },
-        ]}
-      >
-        <Icon color={bento.ink} size={scale(sizes.icon.md + 1)} source="cog-outline" />
-      </Pressable>
       <BentoButton
         accessibilityLabel="New rule"
         disabled={!filters.available}
@@ -331,5 +309,4 @@ const styles = StyleSheet.create({
   content: { alignSelf: "center", width: "100%" },
   header: { alignItems: "center", flexDirection: "row", width: "100%" },
   root: { flex: 1 },
-  square: { alignItems: "center", justifyContent: "center" },
 });

@@ -8,10 +8,12 @@ import type { DeviceCapabilities } from "@/modules/relay-device-ingress";
  * rather than behind it, so the person reads what they are allowing before they allow it.
  *
  * App selection is not a row. Every app is on unless turned off later (ADR-0027), so the only
- * thing onboarding needs is the system access the listener itself requires.
+ * thing onboarding needs is the system access the listener itself requires. Running in background
+ * asks Android for its battery exemption (ADR-0029); it is offered without a helper paragraph and
+ * never gates continuing.
  */
 
-export type PermissionState = "checking" | "needed" | "granted" | "restricted" | "unavailable";
+export type PermissionState = "checking" | "needed" | "granted" | "unavailable";
 
 export type PermissionId = "background" | "notifications";
 
@@ -23,11 +25,10 @@ export type PermissionRow = {
   title: string;
 };
 
-export type BackgroundDeliveryInput = {
-  busy: boolean;
+export type BackgroundPermissionInput = {
+  available: boolean;
+  checking: boolean;
   enabled: boolean;
-  restricted: boolean;
-  supported: boolean;
 };
 
 export function notificationPermission(
@@ -55,25 +56,21 @@ export function notificationPermission(
   };
 }
 
-export function backgroundPermission(delivery: BackgroundDeliveryInput): PermissionRow {
-  const state: PermissionState = !delivery.supported
+export function backgroundPermission(input: BackgroundPermissionInput): PermissionRow {
+  const state: PermissionState = !input.available
     ? "unavailable"
-    : delivery.restricted
-      ? "restricted"
-      : delivery.enabled
+    : input.checking
+      ? "checking"
+      : input.enabled
         ? "granted"
-        : delivery.busy
-          ? "checking"
-          : "needed";
+        : "needed";
   return {
-    detail:
-      state === "restricted"
-        ? "Android is blocking this. Allow Relay in battery settings, then try again."
-        : "Keeps sorting while Relay is closed.",
+    // No helper paragraph: the row says what Android's prompt asks for.
+    detail: "",
     icon: "lightning-bolt-outline",
     id: "background",
     state,
-    title: "Run in the background",
+    title: "Run in background",
   };
 }
 
@@ -85,8 +82,9 @@ export function visibleRows(rows: readonly PermissionRow[]): PermissionRow[] {
 /**
  * Whether setup is done.
  *
- * Only notification access gates it, because without it Relay has nothing to read. Background
- * delivery is offered, not required: captures still upload whenever Relay is open.
+ * Only notification access gates it, because without it Relay has nothing to read. Running in the
+ * background is offered, not required: messages are still captured and sorted without it, just
+ * possibly later on an idle phone.
  */
 export function setupComplete(notifications: PermissionRow): boolean {
   return notifications.state === "granted" || notifications.state === "unavailable";

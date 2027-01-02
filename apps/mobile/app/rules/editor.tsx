@@ -17,7 +17,10 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText, KeyboardAwareView } from "@/components/ui";
 import { useCategoryManagement } from "@/features/categories/hooks/useCategoryManagement";
-import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
+import {
+  useDeviceCaptureCapabilities,
+  useDeviceCaptureMode,
+} from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
 import { useSelectableNotificationApps } from "@/features/device-capture/hooks/useSelectableNotificationApps";
 import { RuleAppStack } from "@/features/filters/components/RuleAppStack";
 import { RuleAppsSheet, type RuleAppChoice } from "@/features/filters/components/RuleAppsSheet";
@@ -144,6 +147,7 @@ export default function RuleEditorScreen() {
   const { seriesId } = useLocalSearchParams<{ seriesId?: string }>();
   const { client, session } = useAuth();
   const mode = useDeviceCaptureMode();
+  const captureCapabilities = useDeviceCaptureCapabilities();
   const filters = useFilterRules(client, session?.user.id, session?.access_token);
   const categories = useCategoryManagement(client, session?.user.id);
   const modelErrors = useRuleModelErrors(mode.tenantId);
@@ -1065,6 +1069,7 @@ export default function RuleEditorScreen() {
 
       <RuleAppsSheet
         apps={appChoices}
+        disabled={captureCapabilities.capabilities?.notificationDisabledPackages ?? []}
         error={installed.error !== undefined}
         icons={visuals.icons}
         labels={labels}

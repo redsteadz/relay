@@ -8,7 +8,7 @@ import {
   notificationPermission,
   setupComplete,
   visibleRows,
-  type BackgroundDeliveryInput,
+  type BackgroundPermissionInput,
 } from "./setupPresentation";
 
 function capabilities(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabilities {
@@ -31,8 +31,8 @@ function capabilities(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabi
   };
 }
 
-function delivery(overrides: Partial<BackgroundDeliveryInput> = {}): BackgroundDeliveryInput {
-  return { busy: false, enabled: false, restricted: false, supported: true, ...overrides };
+function battery(overrides: Partial<BackgroundPermissionInput> = {}): BackgroundPermissionInput {
+  return { available: true, checking: false, enabled: false, ...overrides };
 }
 
 describe("notification permission", () => {
@@ -67,18 +67,26 @@ describe("notification permission", () => {
   });
 });
 
-describe("background permission", () => {
-  it("reports each delivery state", () => {
-    expect(backgroundPermission(delivery({ supported: false })).state).toBe("unavailable");
-    expect(backgroundPermission(delivery({ busy: true })).state).toBe("checking");
-    expect(backgroundPermission(delivery()).state).toBe("needed");
-    expect(backgroundPermission(delivery({ enabled: true })).state).toBe("granted");
+describe("run in background permission", () => {
+  it("reports each battery-exemption state", () => {
+    expect(backgroundPermission(battery({ available: false })).state).toBe("unavailable");
+    expect(backgroundPermission(battery({ checking: true })).state).toBe("checking");
+    expect(backgroundPermission(battery()).state).toBe("needed");
+    expect(backgroundPermission(battery({ enabled: true })).state).toBe("granted");
   });
 
-  it("names the system setting when Android restricts it", () => {
-    const restricted = backgroundPermission(delivery({ restricted: true }));
-    expect(restricted.state).toBe("restricted");
-    expect(restricted.detail).toContain("battery settings");
+  it("has a title and no helper paragraph", () => {
+    const row = backgroundPermission(battery());
+    expect(row.title).toBe("Run in background");
+    expect(row.detail).toBe("");
+  });
+
+  it("hides the step on a device that cannot grant it", () => {
+    const rows = visibleRows([
+      notificationPermission(capabilities({ notificationListener: true }), false),
+      backgroundPermission(battery({ available: false })),
+    ]);
+    expect(rows.map((row) => row.id)).toEqual(["notifications"]);
   });
 });
 
@@ -89,6 +97,16 @@ describe("setup completion", () => {
     expect(continueLabel(notifications)).toBe("Waiting for notification access");
   });
 
+  it("allows declining the background exemption", () => {
+    const notifications = notificationPermission(
+      capabilities({ notificationListener: true }),
+      false,
+    );
+    const background = backgroundPermission(battery({ enabled: false }));
+    expect(setupComplete(notifications)).toBe(true);
+    expect(background.state).toBe("needed");
+  });
+
   it("lets a device that cannot capture continue", () => {
     const notifications = notificationPermission(capabilities({ platform: "web" }), false);
     expect(setupComplete(notifications)).toBe(true);
@@ -97,13 +115,5 @@ describe("setup completion", () => {
 
   it("says it is checking before the first read lands", () => {
     expect(continueLabel(notificationPermission(undefined, false))).toBe("Checking access");
-  });
-
-  it("hides permissions this device cannot grant", () => {
-    const rows = visibleRows([
-      notificationPermission(capabilities({ notificationListener: true }), false),
-      backgroundPermission(delivery({ supported: false })),
-    ]);
-    expect(rows.map((row) => row.id)).toEqual(["notifications"]);
   });
 });
