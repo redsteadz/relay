@@ -259,7 +259,7 @@ class DeleteKeepsDeletedTest {
     deleteAll()
 
     setOverrideGroupKey(old, "synthetic-override-group")
-    assertNotEquals(oldEnvelopeId, NotificationEnvelopeFactory.envelopeId(old))
+    assertEquals(oldEnvelopeId, NotificationEnvelopeFactory.envelopeId(old))
     assertEquals(oldMarker, postingMarker(old))
 
     service.onNotificationPosted(old)

@@ -62,13 +62,39 @@ internal object NotificationEnvelopeFactory {
   private const val MAX_BODY_LENGTH = 4096
   private const val MAX_SENDER_LENGTH = 1024
 
+  /**
+   * The app's group key without Android's system override group key.
+   *
+   * Matches StatusBarNotification.groupKey() string for string when no override is set, including
+   * the priority fallback before API 26 when only a sort key is present. A system override can be
+   * set after capture when a notification is regrouped, so identity uses the app's own grouping and
+   * stays stable across that change.
+   */
+  internal fun appGroupKey(notification: StatusBarNotification): String =
+    appGroupKey(notification, Build.VERSION.SDK_INT)
+
+  internal fun appGroupKey(notification: StatusBarNotification, apiLevel: Int): String {
+    val posted = notification.notification
+    val group = posted.group
+    val sortKey = posted.sortKey
+    if (group == null && sortKey == null) return notification.key
+    @Suppress("DEPRECATION")
+    val prefix = notification.userId.toString() + "|" + notification.packageName + "|"
+    if (group != null) return prefix + "g:" + group
+    return if (apiLevel >= Build.VERSION_CODES.O) {
+      prefix + "c:" + posted.channelId
+    } else {
+      @Suppress("DEPRECATION") prefix + "p:" + posted.priority
+    }
+  }
+
   /** The capture identity for one posted notification, over every stored text field. */
   fun envelopeId(notification: StatusBarNotification): String {
     val view = view(notification.notification)
     val ongoing = isOngoingOrProgress(notification.notification)
     val flags = notification.notification.flags
     val groupSummary = flags and Notification.FLAG_GROUP_SUMMARY != 0
-    val groupKey = notification.groupKey ?: notification.notification.group
+    val groupKey = appGroupKey(notification)
     return envelopeId(
       packageName = notification.packageName,
       key = notification.key,
@@ -306,7 +332,7 @@ internal object NotificationEnvelopeFactory {
     val visible = view(notification.notification)
     val ongoing = isOngoingOrProgress(notification.notification)
     val groupSummary = notification.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
-    val groupKey = notification.groupKey ?: notification.notification.group
+    val groupKey = appGroupKey(notification)
     val id = envelopeId(
       packageName = notification.packageName,
       key = notification.key,
@@ -358,7 +384,7 @@ internal object NotificationEnvelopeFactory {
     groupSummary: Boolean,
   ): JSONObject {
     val content = JSONObject()
-    val resolvedGroupKey = notification.groupKey ?: notification.notification.group
+    val resolvedGroupKey = appGroupKey(notification)
     putText(content, "subject", visible.subject)
     putText(content, "body", visible.body)
     putText(content, "shortText", visible.shortText)

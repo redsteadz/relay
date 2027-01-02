@@ -155,6 +155,12 @@ issue numbers to be attached.
      and progress notifications are skipped while an ordinary message is archived.
    - `ClearAllCaptureDataTest.kt`: delete all clears every profile's captures while keeping the
      turned-off apps and the capture pause.
+   - `StableCaptureIdentityTest.kt`: app group key matches Android's group key without an override
+     for no group, group, sort key only, group plus sort key and group summary, and before API 26
+     uses the priority fallback; an override group key set after capture does not duplicate on
+     reconnect sweep or unchanged live re-send, `postedKey` and `postedEnvelopeIds` still find the
+     regrouped notification, captures under override keep the stable id and app group key, and a
+     real edit with a later post time is still a new row.
    - `DeleteKeepsDeletedTest.kt`: a deleted notification still in the shade is skipped on reconnect
      and on an unchanged live re-send, including after an override group key; a new or edited
      notification with a later post time posted after the delete or while unbound is saved;

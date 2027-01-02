@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-08-31
-last_verified: 2026-12-28
+last_verified: 2027-01-02
 owners: mobile
 ---
 
@@ -38,12 +38,15 @@ Notification envelope identity is deterministic over:
 - every text field stored for the capture: title, short text, expanded text, big title, text lines,
   conversation and historic messages (sender, text and time), subtext, summary text, info text,
   conversation title, structured sender and sender list;
-- group key and the group summary flag; and
+- the app's group key without Android's system override group key, and the group summary flag; and
 - post time, except for ongoing and progress notifications.
 
 A new posting at a new post time is therefore a new arrival with its own capture time, even when the
 text matches an earlier one. A listener reconnect that re-reads the same posting with the same key
-and post time reproduces the same identity and adds nothing.
+and post time reproduces the same identity and adds nothing. Identity uses the app's own group key
+string without Android's system override group key, so regrouping an ordinary notification after
+capture keeps its identity; a group summary whose Android key gains the override suffix, and any row
+first captured while an override was already set, can be saved once more after this change.
 
 Ongoing and progress notifications (`FLAG_ONGOING_EVENT`, `CATEGORY_PROGRESS`, a progress maximum
 above zero, or an indeterminate progress bar) are the exception to the repeat rule. A notification
