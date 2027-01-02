@@ -82,7 +82,11 @@ build flag existed only in JavaScript.
 - **Migrations run from the headless start.** Both stores are opened through their normal migration
   paths by the first headless pass, so a wake after an app update can migrate before the app is
   opened. Reusing the existing task name means rolling back to the previous build unregisters it on
-  launch, and the old handler returns `unsupported` if one run slips through.
+  launch, and the old handler returns `unsupported` if one run slips through. An update from a build
+  that unregistered the task (for example `2b97d85`) leaves messages that arrive before the first open
+  with no background consumer: they are kept and filed on first open, and since Expo's TaskService
+  restores a registration made by the new build from SharedPreferences, later updates should not
+  have that gap.
 
 - **Text rules settle before a model can hold them up.** The filing pass records deterministic
   classifications and withdrawals before making any model request. Each model answer is recorded as
