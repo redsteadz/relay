@@ -76,6 +76,33 @@ private fun requirePreparedCaptureTenant(tenantId: String, generation: Double) {
   ) { "capture_tenant_not_prepared" }
 }
 
+/**
+ * Clears every profile's archive and local choices for Delete all data.
+ *
+ * Caller holds [NotificationCaptureStateLock]. Remembers what is still in the shade before clearing
+ * so the next connect sweep does not save back what the person just deleted.
+ */
+internal fun clearAllCaptureData(
+  queue: CaptureQueueStore,
+  context: android.content.Context
+): List<String> {
+  val captureSettings = NotificationCaptureSettings(context)
+  val smsSettings = SmsCaptureSettings(context)
+  val silenceSettings = NotificationSilenceSettings(context)
+  val extraTenants = mutableSetOf<String>()
+  NotificationCaptureStateLock.preparedTenantId?.let(extraTenants::add)
+  captureSettings.read()?.tenantId?.let(extraTenants::add)
+  smsSettings.read()?.tenantId?.let(extraTenants::add)
+  silenceSettings.tenantId()?.let(extraTenants::add)
+  val cleared = queue.clearAll(extraTenants)
+  RelayNotificationListenerService.onCaptureDataDeleted()
+  captureSettings.clearAll()
+  smsSettings.clearAll()
+  silenceSettings.clearAll()
+  NotificationCaptureStateLock.preparedTenantId = null
+  return cleared
+}
+
 class RelayDeviceIngressModule : Module() {
   private lateinit var phoneNumberPicker: AppContextActivityResultLauncher<String, String?>
 
@@ -747,20 +774,7 @@ class RelayDeviceIngressModule : Module() {
     AsyncFunction("clearAllCaptureData") {
       val context = requireNotNull(appContext.reactContext).applicationContext
       synchronized(NotificationCaptureStateLock) {
-        val captureSettings = NotificationCaptureSettings(context)
-        val smsSettings = SmsCaptureSettings(context)
-        val silenceSettings = NotificationSilenceSettings(context)
-        val extraTenants = mutableSetOf<String>()
-        NotificationCaptureStateLock.preparedTenantId?.let(extraTenants::add)
-        captureSettings.read()?.tenantId?.let(extraTenants::add)
-        smsSettings.read()?.tenantId?.let(extraTenants::add)
-        silenceSettings.tenantId()?.let(extraTenants::add)
-        val cleared = queue.clearAll(extraTenants)
-        captureSettings.clearAll()
-        smsSettings.clearAll()
-        silenceSettings.clearAll()
-        NotificationCaptureStateLock.preparedTenantId = null
-        cleared
+        clearAllCaptureData(queue, context)
       }
     }
 

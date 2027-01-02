@@ -20,7 +20,7 @@ private const val SNOOZE_DURATION_MS = 2L * 60 * 60 * 1000
 private const val CAPTURE_RETRY_INITIAL_DELAY_MS = 1_000L
 private const val CAPTURE_RETRY_MAX_DELAY_MS = 60_000L
 
-class RelayNotificationListenerService : NotificationListenerService() {
+open class RelayNotificationListenerService : NotificationListenerService() {
   /**
    * The one thing only a bound listener can do, reachable from the app process.
    *
@@ -36,6 +36,7 @@ class RelayNotificationListenerService : NotificationListenerService() {
    */
   internal companion object {
     @Volatile private var bound: RelayNotificationListenerService? = null
+    @Volatile private var lastListener: RelayNotificationListenerService? = null
 
     /**
      * Android's key for a notification Relay captured, if that notification is still on screen.
@@ -71,6 +72,30 @@ class RelayNotificationListenerService : NotificationListenerService() {
     fun retryPendingCaptures() {
       bound?.retryPendingCapturesInternal()
     }
+
+    /**
+     * Remembers what is still on screen when Delete all data clears the archive.
+     *
+     * Without this, the next listener connect would sweep the shade and save every notification
+     * the person just deleted. Only the ids are stored, never the text. If the shade cannot be
+     * read the delete still succeeds and the missed ids are logged; a pending failed-capture retry
+     * is cleared either way so it cannot bring a deleted notification back.
+     */
+    fun onCaptureDataDeleted() {
+      synchronized(NotificationCaptureStateLock) {
+        val listener = bound
+        listener?.clearFailedCapturesForDelete()
+        val previous = lastListener
+        if (previous != null && previous !== listener) previous.clearFailedCapturesForDelete()
+        if (listener == null) {
+          NotificationDebugDiagnostics.failure(
+            "delete all could not read active notifications: listener not bound"
+          )
+          return
+        }
+        listener.rememberShadeForDelete()
+      }
+    }
   }
 
   private val retryHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -81,6 +106,7 @@ class RelayNotificationListenerService : NotificationListenerService() {
   override fun onListenerConnected() {
     NotificationDebugDiagnostics.event("listener connected")
     bound = this
+    lastListener = this
     captureAlreadyPosted()
   }
 
@@ -94,12 +120,14 @@ class RelayNotificationListenerService : NotificationListenerService() {
     // service would act on a shade it can no longer read.
     retryHandler.removeCallbacks(retryRunnable)
     failedCaptures.clear()
-    bound = null
+    if (bound === this) bound = null
+    if (lastListener === this) lastListener = null
     super.onDestroy()
   }
 
   override fun onNotificationPosted(notification: StatusBarNotification) {
     bound = this
+    lastListener = this
     synchronized(NotificationCaptureStateLock) {
       NotificationDebugDiagnostics.event("notification posted package=${notification.packageName}")
       val configuration = enabledConfiguration() ?: return
@@ -132,6 +160,38 @@ class RelayNotificationListenerService : NotificationListenerService() {
         actIfAuthorized(configuration, notification)
         if (failedCaptures.isNotEmpty()) retryPendingCapturesInternal()
       }
+    }
+  }
+
+  private fun clearFailedCapturesForDelete() {
+    failedCaptures.clear()
+    resetRetry()
+  }
+
+  /**
+   * Stores the envelope ids currently on screen for the connect sweep to skip after Delete all
+   * data. A failed shade read is logged; the delete itself must still finish.
+   */
+  private fun rememberShadeForDelete() {
+    val active = try {
+      activeNotifications?.toList()
+    } catch (error: RuntimeException) {
+      NotificationDebugDiagnostics.failure(
+        "delete all could not read active notifications", error
+      )
+      return
+    }
+    if (active == null) {
+      NotificationDebugDiagnostics.failure("delete all could not read active notifications")
+      return
+    }
+    try {
+      val envelopeIds = active.map { notification -> identify(notification) }.toSet()
+      NotificationCaptureSettings(applicationContext).writeDeletedEnvelopeIds(envelopeIds)
+    } catch (error: RuntimeException) {
+      NotificationDebugDiagnostics.failure(
+        "delete all could not remember active notifications", error
+      )
     }
   }
 
@@ -295,19 +355,42 @@ class RelayNotificationListenerService : NotificationListenerService() {
           return
         } ?: return
 
+      val identified = active.mapNotNull { notification ->
+        try {
+          notification to identify(notification)
+        } catch (error: RuntimeException) {
+          NotificationDebugDiagnostics.failure("posted notification could not be identified", error)
+          null
+        }
+      }
+      val captureSettings = NotificationCaptureSettings(applicationContext)
+      val rememberedDeletedIds = try {
+        captureSettings.readDeletedEnvelopeIds()
+      } catch (error: RuntimeException) {
+        NotificationDebugDiagnostics.failure("deleted notification ids could not be read", error)
+        emptySet()
+      }
+      // Drop ids of notifications that are no longer in the shade; keep the rest for this sweep.
+      val deletedIds = rememberedDeletedIds.intersect(identified.map { entry -> entry.second }.toSet())
+      try {
+        captureSettings.writeDeletedEnvelopeIds(deletedIds)
+      } catch (error: RuntimeException) {
+        NotificationDebugDiagnostics.failure("deleted notification ids could not be pruned", error)
+      }
+
       var captured = 0
       var failed = false
       try {
         CaptureQueueStore(applicationContext).use { queue ->
           // Oldest first, so a sweep enqueues in the order the notifications arrived rather than in
           // whatever order Android happens to return them.
-          for (notification in active.sortedBy { it.postTime }) {
+          for ((notification, id) in identified.sortedBy { entry -> entry.first.postTime }) {
+            if (id in deletedIds) continue
             if (!capturable(notification, configuration)) continue
             try {
               if (capture(queue, configuration.tenantId, notification, skipRecorded = true)) {
                 captured += 1
               }
-              val id = NotificationEnvelopeFactory.envelopeId(notification)
               failedCaptures.remove(id)
             } catch (error: RuntimeException) {
               failed = true

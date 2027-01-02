@@ -46,6 +46,11 @@ the archive: live updates such as downloads, music controls and navigation repos
 - **Delete all data keeps capture choices.** Deleting everything clears archived captures, queued
   messages, retained text, the quiet ledger and the active profile, but keeps `disabled_packages`
   and `paused`; capture therefore does not restart for every app after a delete.
+- **Delete all data keeps deleted notifications deleted.** Deleting everything records the envelope
+  ids of notifications still in the shade so the next listener connect sweep skips them, pruning
+  ids once they leave the shade; only ids are stored, never text, and a new or edited notification
+  has a new id and is captured. Pending failed-capture retries are cleared, and an unreadable shade
+  is logged without failing the delete.
 - **Live and transient notifications are skipped.** `NotificationCapturePolicy.decide` skips
   ongoing notifications (`FLAG_ONGOING_EVENT`), foreground-service notifications
   (`FLAG_FOREGROUND_SERVICE`), media controls (the `transport` category or a `MediaStyle` template),

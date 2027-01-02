@@ -91,10 +91,31 @@ internal class NotificationCaptureSettings(context: Context) {
 
   /**
    * Forgets the active profile regardless of which profile wrote it last, while keeping the apps a
-   * person turned off and any pause. Delete all data clears saved messages, not those choices.
+   * person turned off, any pause, and the ids of notifications still on screen when they deleted
+   * everything. Delete all data clears saved messages, not those choices.
    */
   fun clearAll() {
     forgetTenant()
+  }
+
+  /**
+   * Envelope ids on screen when Delete all data ran.
+   *
+   * A later connect sweep skips them so notifications the person deleted do not come back. The ids
+   * are only identifiers, never notification text, and each sweep drops the ones no longer posted.
+   */
+  fun readDeletedEnvelopeIds(): Set<String> =
+    preferences.getStringSet(KEY_DELETED_ENVELOPE_IDS, emptySet()).orEmpty().toSet()
+
+  fun writeDeletedEnvelopeIds(envelopeIds: Set<String>) {
+    if (readDeletedEnvelopeIds() == envelopeIds) return
+    val editor = preferences.edit()
+    if (envelopeIds.isEmpty()) {
+      editor.remove(KEY_DELETED_ENVELOPE_IDS)
+    } else {
+      editor.putStringSet(KEY_DELETED_ENVELOPE_IDS, envelopeIds)
+    }
+    check(editor.commit()) { "capture_settings_write_failed" }
   }
 
   private fun forgetTenant() {
@@ -109,5 +130,6 @@ internal class NotificationCaptureSettings(context: Context) {
     const val KEY_TENANT_ID = "tenant_id"
     const val KEY_DISABLED_PACKAGES = "disabled_packages"
     const val KEY_PAUSED = "paused"
+    const val KEY_DELETED_ENVELOPE_IDS = "deleted_envelope_ids"
   }
 }

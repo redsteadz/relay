@@ -259,7 +259,8 @@ Deterministic text rules and stored capture text are unaffected: this pass only 
 sent to a model. Known and accepted limits: a code with no code wording anywhere in the message
 (`4821` alone) still goes out; wording in a language outside the list above is not detected; a
 capitals-only code before the wording (`XKCDQP is your code`) or in quotes is not redacted; and
-comma-decimal forms such as `4821,5 min` are not redacted. Times written like `10min` are redacted
+comma-decimal forms such as `4821,5 min` are not redacted. Two rare leaks are accepted:
+`500/- PKR 4821 is your OTP` and `OTP - 4821 PKR account`. Times written like `10min` are redacted
 as letter-and-digit codes, which is accepted. Extra redaction in a message that mentions a code is
 the accepted cost of the whole-message gate.
 
