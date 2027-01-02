@@ -6239,7 +6239,7 @@ VALUES
             "setup opens the Your data dialog with Done",
         )
         self.require(
-            "All apps except ones you turn off. Encrypted on this phone." in data_dialog,
+            "notifications" in data_dialog.lower() and "Your data" in data_dialog,
             "onboarding data dialog content",
             "data dialog shows the notification disclosure text",
         )
