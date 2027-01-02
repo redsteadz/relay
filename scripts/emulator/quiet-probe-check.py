@@ -326,6 +326,15 @@ class Harness:
         )
         return int(dt.timestamp() * 1000)
 
+    @staticmethod
+    def parse_sysui_time(ts: str, year: int) -> int:
+        """SystemUI dumpsys timestamps use the emulator host local timezone (e.g. PKT +05),
+        while logcat and date epoch are UTC on this image."""
+        dt = datetime.strptime(f"{year}-{ts}", "%Y-%m-%d %H:%M:%S.%f").replace(
+            tzinfo=datetime.now().astimezone().tzinfo
+        )
+        return int(dt.timestamp() * 1000)
+
     def parse_audio_diff(self, play_new, focus_new):
         players = {}
         starts = []
@@ -459,7 +468,7 @@ class Harness:
             tm = re.match(r"^\s*(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+", line)
             if not tm:
                 continue
-            tms = self.parse_vib_time(tm.group(1), self.year)
+            tms = self.parse_sysui_time(tm.group(1), self.year)
             if since_ms is not None and tms < since_ms - 1000:
                 continue
             key = (tms, line.strip())
@@ -498,7 +507,7 @@ class Harness:
             if since_ms is not None:
                 tm = re.match(r"^\s*(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})", line)
                 if tm:
-                    tms = self.parse_vib_time(tm.group(1), self.year)
+                    tms = self.parse_sysui_time(tm.group(1), self.year)
                     if tms < since_ms - 1000 or tms > since_ms + 12000:
                         continue
             found.append(line.strip())
