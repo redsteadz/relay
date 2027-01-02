@@ -7616,6 +7616,11 @@ VALUES
             "deleted posting still listed in shade",
             f"shade lists {listed} fixture notification line(s) before Delete everything",
         )
+        # The skip checks leave us on the Android notifications detail screen (no tab bar).
+        xml_before_settings = self.dump_xml()
+        if self.find_node(xml_before_settings, desc="Go back") is not None:
+            self.tap_desc("Go back", xml_before_settings)
+            time.sleep(1.0)
         settings = self.open_settings()
         xml, delete_node = self.scroll_detail_to(
             label="Delete all data on this phone", max_swipes=15
