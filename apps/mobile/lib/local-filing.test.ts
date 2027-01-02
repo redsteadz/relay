@@ -1022,6 +1022,306 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
     }
   });
 
+  it("saves a text-rule result before waiting on a model", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const bank = await createLocalCategory(store, TENANT, { slug: "bank", name: "Bank" });
+      const ai = await createLocalCategory(store, TENANT, { slug: "ai", name: "Ai" });
+      const plain = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Alpha", intent: "sender contains shop", categoryId: bank.id },
+        () => NOW,
+      );
+      const semantic = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Zeta", intent: "Does this message contain a receipt?", categoryId: ai.id },
+        () => NOW,
+      );
+      expect(semantic.rule.plan.semantic).toBeDefined();
+      const textCapture = captureId(2);
+      const modelCapture = captureId(1);
+      await insertCapture(
+        store,
+        { sender: "Example Shop", subject: "Receipt" },
+        textCapture,
+        new Date(Date.parse(NOW) + 2_000).toISOString(),
+      );
+      await insertCapture(
+        store,
+        { sender: "Example Bank", subject: "Synthetic purchase" },
+        modelCapture,
+        new Date(Date.parse(NOW) + 1_000).toISOString(),
+      );
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      shared.readConfig.mockResolvedValue({
+        activeSince: NOW,
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      let release!: (value: {
+        decisions: Map<string, Map<string, "match" | "no-match" | "undecided">>;
+        evaluated: number;
+      }) => void;
+      shared.resolveAwaitingModel.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+
+      const pass = runLocalFilingPass();
+      await vi.waitFor(() => expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(1));
+
+      // The model call is still hanging, and the text rule's row is already saved and marked.
+      const savedText = (await allClassificationRowsFor(store, textCapture)).filter(
+        (row) => row.superseded_at === null,
+      );
+      expect(savedText).toMatchObject([
+        {
+          category_id: bank.id,
+          filter_rule_id: plain.rule.id,
+          method: "deterministic",
+          origin: "device",
+        },
+      ]);
+      expect(
+        await store.getFirstAsync<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM filing_marks WHERE tenant_id = ? AND source_item_id = ?",
+          [TENANT, textCapture],
+        ),
+      ).toEqual({ count: 1 });
+      expect(await allClassificationRowsFor(store, modelCapture)).toHaveLength(0);
+
+      release({
+        decisions: new Map([[modelCapture, new Map([[semantic.rule.id, "match"]])]]),
+        evaluated: 1,
+      });
+      await expect(pass).resolves.toMatchObject({ failed: 0 });
+      const savedModel = (await allClassificationRowsFor(store, modelCapture)).filter(
+        (row) => row.superseded_at === null,
+      );
+      expect(savedModel).toMatchObject([
+        {
+          category_id: ai.id,
+          filter_rule_id: semantic.rule.id,
+          method: "semantic",
+          model: "synthetic-model",
+        },
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("saves each model answer before the next model call finishes", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => NOW,
+      );
+      const older = captureId(1);
+      const newer = captureId(2);
+      await insertCapture(store, {}, older, new Date(Date.parse(NOW) + 1_000).toISOString());
+      await insertCapture(store, {}, newer, new Date(Date.parse(NOW) + 2_000).toISOString());
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      shared.readConfig.mockResolvedValue({
+        activeSince: NOW,
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      let releaseSecond!: (value: {
+        decisions: Map<string, Map<string, "match" | "no-match" | "undecided">>;
+        evaluated: number;
+      }) => void;
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          const entry = pending[0];
+          if (entry.capture.sourceItemId === newer) {
+            return Promise.resolve({
+              decisions: new Map([[newer, new Map([[entry.filterRuleId, "match" as const]])]]),
+              evaluated: 1,
+            });
+          }
+          return new Promise((resolve) => {
+            releaseSecond = resolve;
+          });
+        },
+      );
+
+      const pass = runLocalFilingPass();
+      await vi.waitFor(() => expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(2));
+
+      // The first answer is on disk while the second capture's call is still in flight.
+      const firstRows = (await allClassificationRowsFor(store, newer)).filter(
+        (row) => row.superseded_at === null,
+      );
+      expect(firstRows).toMatchObject([
+        {
+          category_id: work.id,
+          filter_rule_id: saved.rule.id,
+          method: "semantic",
+          model: "synthetic-model",
+        },
+      ]);
+      expect(
+        await store.getAllAsync<{ decision: string; source_item_id: string }>(
+          "SELECT source_item_id, decision FROM semantic_decisions WHERE tenant_id = ?",
+          [TENANT],
+        ),
+      ).toEqual([{ decision: "match", source_item_id: newer }]);
+      expect(
+        (await allClassificationRowsFor(store, older)).filter((row) => row.superseded_at === null),
+      ).toHaveLength(0);
+
+      releaseSecond({
+        decisions: new Map([[older, new Map([[saved.rule.id, "no-match"]])]]),
+        evaluated: 1,
+      });
+      await expect(pass).resolves.toMatchObject({ failed: 0 });
+      expect(
+        await store.getAllAsync<{ decision: string; source_item_id: string }>(
+          "SELECT source_item_id, decision FROM semantic_decisions WHERE tenant_id = ? ORDER BY source_item_id ASC",
+          [TENANT],
+        ),
+      ).toEqual([
+        { decision: "no-match", source_item_id: older },
+        { decision: "match", source_item_id: newer },
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("re-checks for newer arrivals between model calls and asks them next", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const work = await createLocalCategory(store, TENANT, { slug: "receipts", name: "Receipts" });
+      const saved = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+        () => NOW,
+      );
+      const older = captureId(1);
+      const newer = captureId(2);
+      const arrival = captureId(3);
+      await insertCapture(store, {}, older, new Date(Date.parse(NOW) + 1_000).toISOString());
+      await insertCapture(store, {}, newer, new Date(Date.parse(NOW) + 2_000).toISOString());
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      shared.readConfig.mockResolvedValue({
+        activeSince: NOW,
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      let releaseFirst!: (value: {
+        decisions: Map<string, Map<string, "match" | "no-match" | "undecided">>;
+        evaluated: number;
+      }) => void;
+      const asked: string[] = [];
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          const entry = pending[0];
+          asked.push(entry.capture.sourceItemId);
+          if (entry.capture.sourceItemId === newer) {
+            return new Promise((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return Promise.resolve({
+            decisions: new Map([
+              [entry.capture.sourceItemId, new Map([[entry.filterRuleId, "no-match" as const]])],
+            ]),
+            evaluated: 1,
+          });
+        },
+      );
+
+      const pass = runLocalFilingPass();
+      await vi.waitFor(() => expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(1));
+      expect(asked).toEqual([newer]);
+
+      await insertCapture(
+        store,
+        { subject: "Synthetic later arrival" },
+        arrival,
+        new Date(Date.parse(NOW) + 3_000).toISOString(),
+      );
+      releaseFirst({
+        decisions: new Map([[newer, new Map([[saved.rule.id, "no-match"]])]]),
+        evaluated: 1,
+      });
+      await expect(pass).resolves.toMatchObject({ failed: 0 });
+
+      expect(asked).toEqual([newer, arrival, older]);
+      expect(
+        await store.getAllAsync<{ decision: string; source_item_id: string }>(
+          "SELECT source_item_id, decision FROM semantic_decisions WHERE tenant_id = ? ORDER BY source_item_id ASC",
+          [TENANT],
+        ),
+      ).toEqual([
+        { decision: "no-match", source_item_id: older },
+        { decision: "no-match", source_item_id: newer },
+        { decision: "no-match", source_item_id: arrival },
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("loads source facts only for the rows being filed", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const work = await createLocalCategory(store, TENANT, { slug: "bank", name: "Bank" });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Bank", intent: "sender contains bank", categoryId: work.id },
+        () => NOW,
+      );
+      await insertCapture(store, { amount: "10" }, captureId(1), NOW);
+      await insertCapture(store, { amount: "20" }, captureId(2), NOW);
+      await runLocalFilingPass();
+
+      const spy = vi.spyOn(store, "getAllAsync");
+      const fresh = captureId(3);
+      await insertCapture(
+        store,
+        { amount: "30" },
+        fresh,
+        new Date(Date.parse(NOW) + 3_000).toISOString(),
+      );
+      await runLocalFilingPass();
+      const factCalls = spy.mock.calls.filter(
+        ([sql]) => typeof sql === "string" && sql.includes("FROM source_facts"),
+      );
+      expect(factCalls).toHaveLength(1);
+      expect(factCalls[0]?.[1]).toEqual([TENANT, fresh]);
+      expect(String(factCalls[0]?.[0])).toContain("source_item_id IN");
+      spy.mockRestore();
+    } finally {
+      close();
+    }
+  });
+
   it("keeps archived captures out of model slots and leaves their envelopes unread", async () => {
     const { close, store } = localStoreDouble();
     shared.store = store;
@@ -1096,19 +1396,18 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         Promise.resolve(rows.map((row) => envelopeItem(row.id))),
       );
       shared.getArchiveEnvelopes.mockClear();
-      const asked: string[][] = [];
+      const asked: string[] = [];
       shared.resolveAwaitingModel.mockImplementation(
         (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
-          const batch = pending.slice(0, 8);
-          asked.push(batch.map((entry) => entry.capture.sourceItemId));
+          for (const entry of pending) asked.push(entry.capture.sourceItemId);
           return Promise.resolve({
             decisions: new Map(
-              batch.map((entry) => [
+              pending.map((entry) => [
                 entry.capture.sourceItemId,
                 new Map([[entry.filterRuleId, "no-match" as const]]),
               ]),
             ),
-            evaluated: batch.length,
+            evaluated: pending.length,
           });
         },
       );
@@ -1120,10 +1419,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       await runLocalFilingPass();
       await runLocalFilingPass();
 
-      expect(asked).toEqual([
-        Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
-        [captureId(2)],
-      ]);
+      expect(asked).toEqual(Array.from({ length: 9 }, (_entry, index) => captureId(10 - index)));
       expect(requestedIds()).not.toContain(CAPTURE);
       expect(await allClassificationRowsFor(store, CAPTURE)).toEqual(archivedRows);
       expect(
@@ -1618,19 +1914,18 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         model: "synthetic-model",
         protocol: "openai",
       });
-      const asked: string[][] = [];
+      const asked: string[] = [];
       shared.resolveAwaitingModel.mockImplementation(
         (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
-          const batch = pending.slice(0, 8);
-          asked.push(batch.map((entry) => entry.capture.sourceItemId));
+          for (const entry of pending) asked.push(entry.capture.sourceItemId);
           return Promise.resolve({
             decisions: new Map(
-              batch.map((entry) => [
+              pending.map((entry) => [
                 entry.capture.sourceItemId,
                 new Map([[entry.filterRuleId, "no-match" as const]]),
               ]),
             ),
-            evaluated: batch.length,
+            evaluated: pending.length,
           });
         },
       );
@@ -1639,11 +1934,8 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       await runLocalFilingPass();
       await runLocalFilingPass();
 
-      expect(asked).toEqual([
-        Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
-        [captureId(2), captureId(1)],
-      ]);
-      expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(2);
+      expect(asked).toEqual(Array.from({ length: 10 }, (_entry, index) => captureId(10 - index)));
+      expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(10);
       const savedAnswers = await store.getAllAsync<{ decision: string; filter_rule_id: string }>(
         "SELECT decision, filter_rule_id FROM semantic_decisions WHERE tenant_id = ?",
         [TENANT],
@@ -1670,8 +1962,9 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
           [TENANT, revised.rule.id],
         ),
       ).toEqual({ count: 0 });
+      const beforeRevision = asked.length;
       await runLocalFilingPass();
-      expect(asked.at(-1)).toEqual(
+      expect(asked.slice(beforeRevision)).toEqual(
         Array.from({ length: 8 }, (_entry, index) => captureId(10 - index)),
       );
       const newAnswers = await store.getFirstAsync<{ count: number }>(
@@ -2024,32 +2317,33 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         model: "synthetic-model",
         protocol: "openai",
       });
-      const asked: string[][] = [];
+      const asked: string[] = [];
       let call = 0;
       shared.resolveAwaitingModel.mockImplementation(
         (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
           call += 1;
-          const batch = pending.slice(0, 8);
-          asked.push(batch.map((entry) => entry.capture.sourceItemId));
-          const decision = call === 1 ? ("undecided" as const) : ("no-match" as const);
+          const entry = pending[0];
+          asked.push(entry.capture.sourceItemId);
+          const decision = call <= 8 ? ("undecided" as const) : ("no-match" as const);
           return Promise.resolve({
-            decisions: new Map(
-              batch.map((entry) => [
-                entry.capture.sourceItemId,
-                new Map([[entry.filterRuleId, decision]]),
-              ]),
-            ),
-            evaluated: batch.length,
+            decisions: new Map([
+              [entry.capture.sourceItemId, new Map([[entry.filterRuleId, decision]])],
+            ]),
+            evaluated: 1,
           });
         },
       );
 
       await runLocalFilingPass();
+      const firstPassAsked = asked.slice();
       await runLocalFilingPass();
+      const secondPassAsked = asked.slice(firstPassAsked.length);
 
-      expect(asked[0]).toEqual(Array.from({ length: 8 }, (_entry, index) => captureId(9 - index)));
-      expect(asked[1]).toContain(captureId(1));
-      expect(asked[1]).toHaveLength(8);
+      expect(firstPassAsked).toEqual(
+        Array.from({ length: 8 }, (_entry, index) => captureId(9 - index)),
+      );
+      expect(secondPassAsked).toContain(captureId(1));
+      expect(secondPassAsked).toHaveLength(8);
       const failed = await store.getFirstAsync<{ count: number }>(
         "SELECT COUNT(*) AS count FROM semantic_decisions WHERE tenant_id = ? AND decision = 'undecided'",
         [TENANT],
@@ -2319,10 +2613,10 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         model: "synthetic-model",
         protocol: "openai",
       });
-      const asked: string[][] = [];
+      const asked: string[] = [];
       shared.resolveAwaitingModel.mockImplementation(
         (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
-          asked.push(pending.map((entry) => entry.capture.sourceItemId));
+          for (const entry of pending) asked.push(entry.capture.sourceItemId);
           return Promise.resolve({
             decisions: new Map(
               pending.map((entry) => [
@@ -2336,7 +2630,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       );
 
       await runLocalFilingPass();
-      expect(asked).toEqual([[fresh, captureId(3), captureId(2), captureId(1)]]);
+      expect(asked).toEqual([fresh, captureId(3), captureId(2), captureId(1)]);
     } finally {
       close();
     }
@@ -2945,24 +3239,33 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       const { categoryB, close, ruleA, ruleB, store } = await twoModelRules();
       try {
         const calls: string[][] = [];
+        let bAttempts = 0;
         shared.resolveAwaitingModel.mockImplementation(
           (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
             calls.push(pending.map((entry) => (entry.filterRuleId === ruleA ? "A" : "B")));
-            const decisions = new Map<string, Map<string, "match" | "no-match" | "undecided">>();
-            const notSure = new Map<string, Map<string, { confidence: number }>>();
-            if (calls.length === 1) {
-              // A answers below threshold; B's request fails and stays pending.
-              decisions.set(CAPTURE, new Map([[ruleA, "undecided" as const]]));
-              notSure.set(CAPTURE, new Map([[ruleA, { confidence: 0.6 }]]));
-              return Promise.resolve({ decisions, evaluated: 2, notSure });
+            const entry = pending[0];
+            if (entry.filterRuleId === ruleA) {
+              // A answers below threshold; its answer is saved before B is asked.
+              return Promise.resolve({
+                decisions: new Map([[CAPTURE, new Map([[ruleA, "undecided" as const]])]]),
+                notSure: new Map([[CAPTURE, new Map([[ruleA, { confidence: 0.6 }]])]]),
+                evaluated: 1,
+              });
             }
-            decisions.set(CAPTURE, new Map([[ruleB, "match" as const]]));
-            return Promise.resolve({ decisions, evaluated: 1, notSure });
+            bAttempts += 1;
+            if (bAttempts === 1) {
+              // B's request fails and stays pending.
+              return Promise.resolve({ decisions: new Map(), evaluated: 1 });
+            }
+            return Promise.resolve({
+              decisions: new Map([[CAPTURE, new Map([[ruleB, "match" as const]])]]),
+              evaluated: 1,
+            });
           },
         );
 
         await runLocalFilingPass();
-        expect(calls).toEqual([["A", "B"]]);
+        expect(calls).toEqual([["A"], ["B"]]);
         const waiting = await store.getAllAsync<{ filter_rule_id: string }>(
           "SELECT filter_rule_id FROM filing_waiting WHERE tenant_id = ? AND source_item_id = ?",
           [TENANT, CAPTURE],
@@ -2970,7 +3273,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         expect(waiting).toEqual([{ filter_rule_id: ruleB }]);
 
         await runLocalFilingPass();
-        expect(calls[1]).toEqual(["B"]);
+        expect(calls[2]).toEqual(["B"]);
         expect(await currentCategory(store)).toBe(categoryB.id);
       } finally {
         close();
@@ -2981,22 +3284,34 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       const { categoryA, categoryB, close, ruleA, ruleB, store } = await twoModelRules();
       try {
         const calls: string[][] = [];
+        let aAttempts = 0;
         shared.resolveAwaitingModel.mockImplementation(
           (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
             calls.push(pending.map((entry) => (entry.filterRuleId === ruleA ? "A" : "B")));
-            const decisions = new Map<string, Map<string, "match" | "no-match" | "undecided">>();
-            if (calls.length === 1) {
-              // A fails; B still answers and files.
-              decisions.set(CAPTURE, new Map([[ruleB, "match" as const]]));
-              return Promise.resolve({ decisions, evaluated: 1 });
+            const entry = pending[0];
+            if (entry.filterRuleId === ruleA) {
+              aAttempts += 1;
+              if (aAttempts === 1) {
+                // A fails; its failed attempt is saved before B is asked.
+                return Promise.resolve({
+                  decisions: new Map([[CAPTURE, new Map([[ruleA, "undecided" as const]])]]),
+                  evaluated: 1,
+                });
+              }
+              return Promise.resolve({
+                decisions: new Map([[CAPTURE, new Map([[ruleA, "match" as const]])]]),
+                evaluated: 1,
+              });
             }
-            decisions.set(CAPTURE, new Map([[ruleA, "match" as const]]));
-            return Promise.resolve({ decisions, evaluated: 1 });
+            return Promise.resolve({
+              decisions: new Map([[CAPTURE, new Map([[ruleB, "match" as const]])]]),
+              evaluated: 1,
+            });
           },
         );
 
         await runLocalFilingPass();
-        expect(calls[0]).toEqual(["A", "B"]);
+        expect(calls).toEqual([["A"], ["B"]]);
         expect(await currentCategory(store)).toBe(categoryB.id);
         expect(
           await store.getAllAsync<{ filter_rule_id: string }>(
@@ -3006,7 +3321,7 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         ).toEqual([{ filter_rule_id: ruleA }]);
 
         await runLocalFilingPass();
-        expect(calls[1]).toEqual(["A"]);
+        expect(calls[2]).toEqual(["A"]);
         expect(await currentCategory(store)).toBe(categoryA.id);
       } finally {
         close();

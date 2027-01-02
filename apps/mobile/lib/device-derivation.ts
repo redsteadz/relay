@@ -49,9 +49,40 @@ export type DerivationPassResult = {
 const EMPTY_PASS: DerivationPassResult = { derived: 0, notDerivable: 0, skipped: 0 };
 const ARCHIVE_DERIVATION_BATCH = 200;
 
-let runningPass: Promise<DerivationPassResult> | undefined;
+export type DeriveArchivedCapturesOptions = {
+  /**
+   * Background wakes stop at the first metadata page whose rows are all already derived, instead of
+   * walking the whole archive. The full walk stays on app open to catch older rows a version bump
+   * or a previous failure left behind.
+   */
+  stopAtFirstUnchangedPage?: boolean;
+};
 
-async function runDerivationPass(): Promise<DerivationPassResult> {
+type DerivationRequest = { fullWalk: boolean };
+let runningPass: Promise<DerivationPassResult> | undefined;
+let queuedPass: DerivationRequest | undefined;
+
+function combinePassResults(
+  total: DerivationPassResult,
+  next: DerivationPassResult,
+): DerivationPassResult {
+  const oldestDerivedCapturedAt =
+    total.oldestDerivedCapturedAt === undefined
+      ? next.oldestDerivedCapturedAt
+      : next.oldestDerivedCapturedAt === undefined
+        ? total.oldestDerivedCapturedAt
+        : Math.min(total.oldestDerivedCapturedAt, next.oldestDerivedCapturedAt);
+  return {
+    derived: total.derived + next.derived,
+    notDerivable: total.notDerivable + next.notDerivable,
+    skipped: total.skipped + next.skipped,
+    ...(oldestDerivedCapturedAt === undefined ? {} : { oldestDerivedCapturedAt }),
+  };
+}
+
+async function runDerivationPass(
+  options: { stopAtFirstUnchangedPage?: boolean } = {},
+): Promise<DerivationPassResult> {
   if (!localStoreSupported()) return EMPTY_PASS;
 
   let oldestDerivedCapturedAt: number | undefined;
@@ -91,6 +122,10 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
         }
         pending.push(entry);
       }
+
+      // A background wake only pays for what arrived: every row on this page was already derived,
+      // so older pages are left for the full walk on app open.
+      if (options.stopAtFirstUnchangedPage === true && pending.length === 0) break;
 
       // Only rows not already derived at the current versions are decrypted.
       const envelopes =
@@ -159,22 +194,43 @@ async function runDerivationPass(): Promise<DerivationPassResult> {
 
 /**
  * Derives every archived capture across every profile that is not yet derived at the current
- * versions. Concurrent callers share one in-flight pass rather than deriving the same rows twice.
+ * versions. Concurrent callers share an in-flight pass and ask for one follow-up pass, and their
+ * returned promise resolves only after that follow-up, so a task awaiting this does not report done
+ * while a capture saved during the first pass is still underived.
  */
-export function deriveArchivedCaptures(): Promise<DerivationPassResult> {
-  if (runningPass !== undefined) return runningPass;
-  runningPass = runDerivationPass()
-    .then((result) => {
-      if (result.oldestDerivedCapturedAt !== undefined) {
-        notifyArchiveChanged({
-          scope: "newer",
-          fromCapturedAt: result.oldestDerivedCapturedAt,
+export function deriveArchivedCaptures(
+  options: DeriveArchivedCapturesOptions = {},
+): Promise<DerivationPassResult> {
+  const request: DerivationRequest = { fullWalk: options.stopAtFirstUnchangedPage !== true };
+  if (runningPass !== undefined) {
+    queuedPass =
+      queuedPass === undefined ? request : { fullWalk: queuedPass.fullWalk || request.fullWalk };
+    return runningPass;
+  }
+  const run = async (): Promise<DerivationPassResult> => {
+    let nextRequest: DerivationRequest | undefined = request;
+    let combined: DerivationPassResult = { ...EMPTY_PASS };
+    try {
+      while (nextRequest !== undefined) {
+        const result = await runDerivationPass({
+          stopAtFirstUnchangedPage: !nextRequest.fullWalk,
         });
+        if (result.oldestDerivedCapturedAt !== undefined) {
+          notifyArchiveChanged({
+            scope: "newer",
+            fromCapturedAt: result.oldestDerivedCapturedAt,
+          });
+        }
+        combined = combinePassResults(combined, result);
+        nextRequest = queuedPass;
+        queuedPass = undefined;
       }
-      return result;
-    })
-    .finally(() => {
+      return combined;
+    } finally {
       runningPass = undefined;
-    });
+      queuedPass = undefined;
+    }
+  };
+  runningPass = run();
   return runningPass;
 }

@@ -152,8 +152,10 @@ export async function runBackgroundCaptureSync(): Promise<BackgroundSyncOutcome>
   if (localOnlyBuildEnabled()) {
     // The local-only sort runs the same two passes the foreground runs. Derivation opens the
     // archive through the native migration path and the local store through its own, so a wake
-    // after an app update migrates before it reads.
-    await deriveArchivedCaptures();
+    // after an app update migrates before it reads. A wake stops derivation at the first metadata
+    // page with nothing new; the full walk stays on app open. Both calls await any follow-up pass
+    // requested by an arrival that raced them, so the task does not report done with work left.
+    await deriveArchivedCaptures({ stopAtFirstUnchangedPage: true });
     await runLocalFilingPass();
     return "sorted";
   }

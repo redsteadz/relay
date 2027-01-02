@@ -247,6 +247,95 @@ describe("deriveArchivedCaptures", () => {
     expect(changes).toEqual([{ scope: "newer", fromCapturedAt: capturedAt }]);
   });
 
+  it("stops a background wake at the first page with nothing new", async () => {
+    const cursor = {
+      beforeCapturedAt: 1_800_000_000_000,
+      beforeProfileId: "profile-a",
+      beforeId: idFor("0002"),
+    };
+    getArchiveMetadataPage.mockResolvedValueOnce(page([meta("0001"), meta("0002")], cursor));
+    derivedCaptureIds.mockResolvedValue(new Set([idFor("0001"), idFor("0002")]));
+
+    await expect(deriveArchivedCaptures({ stopAtFirstUnchangedPage: true })).resolves.toEqual({
+      derived: 0,
+      notDerivable: 0,
+      skipped: 2,
+    });
+    expect(getArchiveMetadataPage).toHaveBeenCalledTimes(1);
+    expect(getArchiveEnvelopes).not.toHaveBeenCalled();
+  });
+
+  it("keeps walking older pages on app open when a newer page has nothing new", async () => {
+    const cursor = {
+      beforeCapturedAt: 1_800_000_000_000,
+      beforeProfileId: "profile-a",
+      beforeId: idFor("0001"),
+    };
+    getArchiveMetadataPage
+      .mockResolvedValueOnce(page([meta("0001")], cursor))
+      .mockResolvedValueOnce(page([meta("0002")]));
+    derivedCaptureIds.mockResolvedValue(new Set([idFor("0001")]));
+
+    await expect(deriveArchivedCaptures()).resolves.toEqual({
+      derived: 1,
+      notDerivable: 0,
+      skipped: 1,
+      oldestDerivedCapturedAt: 1_800_000_000_000,
+    });
+    expect(getArchiveMetadataPage).toHaveBeenCalledTimes(2);
+    expect(getArchiveEnvelopes).toHaveBeenCalledWith([
+      { id: idFor("0002"), profileId: "profile-a" },
+    ]);
+  });
+
+  it("awaits a follow-up pass requested while one is running", async () => {
+    function deferredPage() {
+      let resolve!: (value: ReturnType<typeof page>) => void;
+      const promise = new Promise<ReturnType<typeof page>>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    }
+    const firstPage = deferredPage();
+    const rerunPage = deferredPage();
+    getArchiveMetadataPage
+      .mockImplementationOnce(() => firstPage.promise)
+      .mockImplementationOnce(() => rerunPage.promise);
+
+    const first = deriveArchivedCaptures();
+    await vi.waitFor(() => expect(getArchiveMetadataPage).toHaveBeenCalledTimes(1));
+    const joined = deriveArchivedCaptures();
+    let firstResolved = false;
+    let joinedResolved = false;
+    void first.then(() => {
+      firstResolved = true;
+    });
+    void joined.then(() => {
+      joinedResolved = true;
+    });
+
+    firstPage.resolve(page([meta("0001")]));
+    await vi.waitFor(() => expect(getArchiveMetadataPage).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstResolved).toBe(false);
+    expect(joinedResolved).toBe(false);
+
+    rerunPage.resolve(page([meta("0002")]));
+    const [firstResult, joinedResult] = await Promise.all([first, joined]);
+    expect(firstResult).toEqual({
+      derived: 2,
+      notDerivable: 0,
+      skipped: 0,
+      oldestDerivedCapturedAt: 1_800_000_000_000,
+    });
+    expect(joinedResult).toEqual(firstResult);
+    expect(firstResolved).toBe(true);
+    expect(joinedResolved).toBe(true);
+    expect(persistDerivedCapture).toHaveBeenCalledTimes(2);
+    expect(getArchiveEnvelopes).toHaveBeenCalledTimes(2);
+  });
+
   it("reports one incident and returns an empty pass when the archive cannot be read", async () => {
     const loggedError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     getArchiveMetadataPage.mockRejectedValue(new Error("synthetic native detail"));

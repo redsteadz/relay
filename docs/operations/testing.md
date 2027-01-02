@@ -125,13 +125,16 @@ issue numbers to be attached.
      writes nothing; editing and disabling a rule re-files and withdraws; server rows stay; a body
      rule reads the archived envelope, reads only new captures on later passes and reads the whole
      archive once more when the rule changes; a semantic clause records method and model after the
-     phone's model answers; model no-matches are remembered per capture and rule revision so the
-     ninth capture is asked on the next pass, and failed requests move behind captures never asked
-     instead of blocking the queue; a revision with an identical plan copies settled answers so
-     pause, enable and rename keep model filings and do not re-ask, while an edited plan copies
-     nothing; captures waiting on a model are not reopened when no endpoint is configured and later
-     model passes open only the captures they ask about; an unreadable envelope leaves the capture
-     unmarked until a later pass can read it.
+     phone's model answers; text-rule results are saved before a model call can hang, each model
+     answer is saved before the next call finishes, captures are asked newest first and arrivals
+     saved between calls are asked next; source facts are queried only for the rows being filed;
+     model no-matches are remembered per capture and rule revision so the ninth capture is asked on
+     the next pass, and failed requests move behind captures never asked instead of blocking the
+     queue; a revision with an identical plan copies settled answers so pause, enable and rename
+     keep model filings and do not re-ask, while an edited plan copies nothing; captures waiting on
+     a model are not reopened when no endpoint is configured and later model passes open only the
+     captures they ask about; an unreadable envelope leaves the capture unmarked until a later pass
+     can read it.
    - `apps/mobile/lib/local-store/import.test.ts` and `apps/mobile/lib/account-import.test.ts`: the
      one-time signed-in copy keeps existing local categories and maps server ids by id, slug or
      normalized name; rules and current classifications point at the mapped ids; retries are
@@ -202,8 +205,9 @@ issue numbers to be attached.
      `unreadable`; low storage is reported; demo reads nothing.
    - `apps/mobile/lib/device-derivation.test.ts`: derivation pages archive metadata across profiles
      with no session, skips already-derived rows before asking for envelopes, decrypts only the
-     rest, skips unreadable envelopes, and reports one incident without leaking content when the
-     archive cannot be read.
+     rest, skips unreadable envelopes, stops a background wake at the first page with nothing new
+     while a full pass walks on, resumes with a queued follow-up pass that joining callers also
+     await, and reports one incident without leaking content when the archive cannot be read.
    - `apps/mobile/modules/relay-device-ingress/errors.test.ts`: the storage-full wrapper error and
      native `ERR_STORAGE_FULL` code are recognised while other failures are not.
    - Emulator run 2026-12-28 (current app before fixes,

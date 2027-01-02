@@ -78,18 +78,34 @@ build flag existed only in JavaScript.
   opened. Reusing the existing task name means rolling back to the previous build unregisters it on
   launch, and the old handler returns `unsupported` if one run slips through.
 
-The pass efficiency changes for background wakes (save deterministic results before any model call,
-newest capture first, re-run derivation when an arrival races a pass, stop at the first page with
-nothing new and load facts only for the rows being filed) are part of the same step and land in the
-next commit. Timing figures are targets until measured on the emulator; deep Doze still defers
-expedited WorkManager work, which step 4 must handle by ringing when the hold expires.
+- **Text rules settle before a model can hold them up.** The filing pass records deterministic
+  classifications and withdrawals before making any model request. Each model answer is recorded as
+  soon as it arrives, before the next request starts; pending captures are asked newest first, and
+  between requests the pass looks for captures saved since it loaded, classifies and records their
+  text-rule results, and asks about the new arrivals before older waiting ones. A slow or hung
+  model therefore cannot delay deterministic filing, and an answer already received is not lost if
+  the wake is cut short.
+- **A raced pass is followed up before anyone reports done.** Both `deriveArchivedCaptures` and
+  `runLocalFilingPass` share an in-flight pass with a caller and queue one follow-up pass when that
+  caller arrived during it. The promise returned to every caller resolves only after the follow-up
+  finishes, so the headless task awaits the follow-up instead of reporting done while a capture
+  saved during the first pass is still pending.
+- **Background wakes pay for what arrived; app open keeps the full walk.** The background task
+  stops derivation at the first archive metadata page with nothing new; opening the app still walks
+  every page, which catches rows left behind by a version bump or earlier failure. Filing loads
+  `source_facts` only for the rows selected for that pass, in bounded id chunks, never the whole
+  profile's facts.
+
+Timing figures are targets until measured on the emulator; deep Doze still defers expedited
+WorkManager work, which step 4 must handle by ringing when the hold expires.
 
 ## Consequences
 
 - A local-only phone sorts captures with Relay closed, including in airplane mode for deterministic
   rules, using the one filing implementation already tested in TypeScript.
-- Background wakes add cost proportional to what arrived, not to the archive once the follow-up pass
-  changes land. The periodic worker stays one waiting request rather than growing with each message.
+- Background wakes add cost proportional to what arrived, not to the archive: derivation stops at
+  the first unchanged page and filing reads facts only for the rows selected. The periodic worker
+  stays one waiting request rather than growing with each message.
 - Rolling back to the previous build needs no data cleanup: classifications written in the
   background are ordinary local rows, there is no schema migration, and the old build's launch
   reconciliation removes the task.

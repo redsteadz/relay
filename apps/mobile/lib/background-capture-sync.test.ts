@@ -228,6 +228,9 @@ describe("background capture sync registration", () => {
 
     await expect(runBackgroundCaptureSync()).resolves.toBe("sorted");
     expect(order).toEqual(["derive", "file"]);
+    expect(dependencies.deriveArchivedCaptures).toHaveBeenCalledWith({
+      stopAtFirstUnchangedPage: true,
+    });
 
     const result = await dependencies.task?.();
     expect(result).toBe(1);

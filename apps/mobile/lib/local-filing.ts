@@ -58,7 +58,7 @@ import {
   recordSemanticDecisionAnswers,
   type StoredSemanticDecision,
 } from "./local-store/semanticDecisions";
-import { logMobileError, runInBackground } from "./observability";
+import { logMobileError } from "./observability";
 
 export type LocalFilingPassResult = {
   changed: number;
@@ -213,9 +213,11 @@ type RawClassification = {
   origin: string | null;
 };
 
+type ProfileCapture = ClassifiableCapture & { orderedAt: string };
+
 type ProfileCaptures = {
   archiveBySource: Map<string, string>;
-  captures: ClassifiableCapture[];
+  captures: ProfileCapture[];
   needsBody: boolean;
   rawClassifications: Map<string, RawClassification>;
   readArchiveIds: Set<string>;
@@ -226,6 +228,8 @@ type ModelEligibility = {
   allowExisting: boolean;
   ruleCreatedAt: ReadonlyMap<string, string>;
 };
+
+const FACT_LOOKUP_BATCH = 400;
 
 function modelEligible(
   capturedAt: string | undefined,
@@ -239,16 +243,29 @@ function modelEligible(
   return eligibility.activeSince === undefined || capturedAt >= eligibility.activeSince;
 }
 
-async function capturesForProfile(
+function emptyProfileCaptures(needsBody: boolean): ProfileCaptures {
+  return {
+    archiveBySource: new Map(),
+    captures: [],
+    needsBody,
+    rawClassifications: new Map(),
+    readArchiveIds: new Set(),
+  };
+}
+
+function compareCaptureRows(left: CaptureRow, right: CaptureRow): number {
+  return left.created_at === right.created_at
+    ? right.id.localeCompare(left.id)
+    : right.created_at.localeCompare(left.created_at);
+}
+
+/** Captures not yet marked or waiting for this rule set. */
+async function selectBaseRows(
   database: LocalStore,
   profileId: string,
-  rules: readonly ClassifiableRule[],
   rulesKey: string,
-  modelConfigured: boolean,
-  eligibility: ModelEligibility,
-): Promise<ProfileCaptures> {
-  const needsBody = rulesNeedBody(rules);
-  const baseRows = await database.getAllAsync<CaptureRow>(
+): Promise<CaptureRow[]> {
+  return database.getAllAsync<CaptureRow>(
     `SELECT ${CAPTURE_COLUMNS}
        ${CAPTURE_JOIN}
       WHERE si.tenant_id = ?
@@ -268,49 +285,40 @@ async function capturesForProfile(
       ORDER BY si.created_at DESC, si.id DESC`,
     [profileId, rulesKey, rulesKey],
   );
+}
 
-  const pendingRefs = rules.some((rule) => rule.plan.semantic !== undefined)
-    ? await listPendingFilingCaptures(database, profileId, rulesKey, MODEL_ASK_BATCH, {
-        activeSince: eligibility.activeSince,
-        allowExisting: eligibility.allowExisting,
-        modelConfigured,
-      })
-    : [];
-  const pendingRows =
-    pendingRefs.length === 0
-      ? []
-      : await database.getAllAsync<CaptureRow>(
-          `SELECT ${CAPTURE_COLUMNS}
-             ${CAPTURE_JOIN}
-            WHERE si.tenant_id = ?
-              AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
-              AND si.id IN (${pendingRefs.map(() => "?").join(",")})
-            ORDER BY si.created_at DESC, si.id DESC`,
-          [profileId, ...pendingRefs.map((entry) => entry.sourceItemId)],
-        );
-  // Newest first so model slots and the visible first pass check new arrivals before older waiting
-  // captures, while deterministic writes settle every row in the pass regardless of order.
-  const rows = [...baseRows, ...pendingRows].sort((left, right) =>
-    left.created_at === right.created_at
-      ? right.id.localeCompare(left.id)
-      : right.created_at.localeCompare(left.created_at),
-  );
-  if (rows.length === 0) {
-    return {
-      archiveBySource: new Map(),
-      captures: [],
-      needsBody,
-      rawClassifications: new Map(),
-      readArchiveIds: new Set(),
-    };
+/** Certain facts for the rows being filed only, never the whole tenant's archive. */
+async function factsForRows(
+  database: LocalStore,
+  profileId: string,
+  rows: readonly CaptureRow[],
+): Promise<FactRow[]> {
+  const ids = [...new Set(rows.map((row) => row.id))];
+  const facts: FactRow[] = [];
+  for (let start = 0; start < ids.length; start += FACT_LOOKUP_BATCH) {
+    const chunk = ids.slice(start, start + FACT_LOOKUP_BATCH);
+    const placeholders = chunk.map(() => "?").join(",");
+    const chunkFacts = await database.getAllAsync<FactRow>(
+      `SELECT source_item_id, kind, value
+         FROM source_facts
+        WHERE tenant_id = ? AND certainty = 'certain' AND value IS NOT NULL
+          AND source_item_id IN (${placeholders})`,
+      [profileId, ...chunk],
+    );
+    facts.push(...chunkFacts);
   }
+  return facts;
+}
 
-  const facts = await database.getAllAsync<FactRow>(
-    `SELECT source_item_id, kind, value
-       FROM source_facts
-      WHERE tenant_id = ? AND certainty = 'certain' AND value IS NOT NULL`,
-    [profileId],
-  );
+async function loadCapturesFromRows(
+  database: LocalStore,
+  profileId: string,
+  rows: readonly CaptureRow[],
+  rules: readonly ClassifiableRule[],
+  needsBody: boolean,
+): Promise<ProfileCaptures> {
+  if (rows.length === 0) return emptyProfileCaptures(needsBody);
+  const facts = await factsForRows(database, profileId, rows);
   const envelope: EnvelopeRead = needsBody
     ? await envelopeContent(profileId, rows)
     : { content: new Map(), readArchiveIds: new Set() };
@@ -318,7 +326,7 @@ async function capturesForProfile(
   const archiveBySource = new Map<string, string>();
   const rawClassifications = new Map<string, RawClassification>();
 
-  const captures = rows.map((row) => {
+  const captures: ProfileCapture[] = rows.map((row) => {
     archiveBySource.set(row.id, row.archive_id);
     rawClassifications.set(row.id, {
       categoryId: row.class_category_id,
@@ -351,6 +359,7 @@ async function capturesForProfile(
       category: existing,
       content,
       factValues: factsBySource.get(row.id) ?? {},
+      orderedAt: row.created_at,
       source: {
         applicationId: row.application_id ?? undefined,
         kind: row.source,
@@ -370,6 +379,73 @@ async function capturesForProfile(
     rawClassifications,
     readArchiveIds: envelope.readArchiveIds,
   };
+}
+
+function mergeProfileCaptures(target: ProfileCaptures, addition: ProfileCaptures): void {
+  if (addition.captures.length === 0) return;
+  target.needsBody = target.needsBody || addition.needsBody;
+  for (const [key, value] of addition.archiveBySource) target.archiveBySource.set(key, value);
+  for (const [key, value] of addition.rawClassifications) {
+    target.rawClassifications.set(key, value);
+  }
+  for (const id of addition.readArchiveIds) target.readArchiveIds.add(id);
+  target.captures = [...target.captures, ...addition.captures].sort((left, right) =>
+    left.orderedAt === right.orderedAt
+      ? right.sourceItemId.localeCompare(left.sourceItemId)
+      : right.orderedAt.localeCompare(left.orderedAt),
+  );
+}
+
+/** Newly arrived rows saved after this pass loaded its first page. */
+async function freshCapturesForProfile(
+  database: LocalStore,
+  profileId: string,
+  rules: readonly ClassifiableRule[],
+  rulesKey: string,
+  seenSourceIds: ReadonlySet<string>,
+): Promise<ProfileCaptures> {
+  const rows = (await selectBaseRows(database, profileId, rulesKey)).filter(
+    (row) => !seenSourceIds.has(row.id),
+  );
+  return loadCapturesFromRows(database, profileId, rows, rules, rulesNeedBody(rules));
+}
+
+async function capturesForProfile(
+  database: LocalStore,
+  profileId: string,
+  rules: readonly ClassifiableRule[],
+  rulesKey: string,
+  modelConfigured: boolean,
+  eligibility: ModelEligibility,
+): Promise<ProfileCaptures> {
+  const needsBody = rulesNeedBody(rules);
+  const baseRows = await selectBaseRows(database, profileId, rulesKey);
+
+  const pendingRefs = rules.some((rule) => rule.plan.semantic !== undefined)
+    ? await listPendingFilingCaptures(database, profileId, rulesKey, MODEL_ASK_BATCH, {
+        activeSince: eligibility.activeSince,
+        allowExisting: eligibility.allowExisting,
+        modelConfigured,
+      })
+    : [];
+  const pendingRows =
+    pendingRefs.length === 0
+      ? []
+      : await database.getAllAsync<CaptureRow>(
+          `SELECT ${CAPTURE_COLUMNS}
+             ${CAPTURE_JOIN}
+            WHERE si.tenant_id = ?
+              AND ${NOT_FILED_IN_ARCHIVED_CATEGORY_SQL}
+              AND si.id IN (${pendingRefs.map(() => "?").join(",")})
+            ORDER BY si.created_at DESC, si.id DESC`,
+          [profileId, ...pendingRefs.map((entry) => entry.sourceItemId)],
+        );
+  // Newest first so model slots and the visible first pass check new arrivals before older waiting
+  // captures, while deterministic writes settle every row in the pass regardless of order.
+  const rowsById = new Map<string, CaptureRow>();
+  for (const row of [...baseRows, ...pendingRows]) rowsById.set(row.id, row);
+  const rows = [...rowsById.values()].sort(compareCaptureRows);
+  return loadCapturesFromRows(database, profileId, rows, rules, needsBody);
 }
 
 function semanticKey(sourceItemId: string, filterRuleId: string): string {
@@ -496,178 +572,45 @@ function orderPendingForModel(
     .map((item) => item.entry);
 }
 
-async function fileProfile(
-  database: LocalStore,
-  profileId: string,
-  now: () => string,
-): Promise<{ changed: number; failed: number }> {
-  await ensureBuiltInCategories(database, profileId);
-  const revisions = await listLocalFilterRevisions(database, profileId);
-  const baseRules = classifiableRules(revisions);
-  // The fingerprint follows the rule's own target so archiving a category does not re-open every
-  // already settled capture. Filing itself releases an archived target: a capture already filed in
-  // an archived category is excluded from selection and left untouched, while a new capture matching
-  // such a rule lands in Unfiled rather than being filed into a category that has been archived.
-  // Only Restore (then normal filing resumes) or Delete changes a message filed there.
-  const rulesKey = filingRulesKey(baseRules);
-  const archivedRows = await database.getAllAsync<{ id: string }>(
-    "SELECT id FROM categories WHERE tenant_id = ? AND archived_at IS NOT NULL",
-    [profileId],
-  );
-  const archivedIds = new Set(archivedRows.map((row) => row.id));
-  const rules = baseRules.map((rule) =>
-    rule.categoryId !== undefined && archivedIds.has(rule.categoryId)
-      ? { ...rule, categoryId: undefined }
-      : rule,
-  );
-  const hasSemanticRules = rules.some((rule) => rule.plan.semantic !== undefined);
-  const config = hasSemanticRules ? await readDeviceSemanticConfig(profileId) : undefined;
-  const firstRevisionAt = new Map<string, { createdAt: string; version: number }>();
-  for (const revision of revisions) {
-    const first = firstRevisionAt.get(revision.seriesId);
-    if (first === undefined || revision.version < first.version) {
-      firstRevisionAt.set(revision.seriesId, {
-        createdAt: revision.createdAt,
-        version: revision.version,
-      });
-    }
-  }
-  const eligibility: ModelEligibility = {
-    activeSince: config?.activeSince,
-    allowExisting: config?.allowExisting === true,
-    // Pause, enable and rename each append a revision with a new id and created_at. Eligibility
-    // stays the series' first revision so an older waiting capture is not treated as too old when
-    // the rule becomes a new revision.
-    ruleCreatedAt: new Map(
-      revisions.map((revision) => [
-        revision.id,
-        firstRevisionAt.get(revision.seriesId)?.createdAt ?? revision.createdAt,
-      ]),
-    ),
-  };
-  const profile = await capturesForProfile(
-    database,
-    profileId,
-    rules,
-    rulesKey,
-    config !== undefined,
-    eligibility,
-  );
-  if (profile.captures.length === 0) return { changed: 0, failed: 0 };
-
-  // Deleting a rule removes every revision from filter_rules, while pausing or editing keeps them.
-  // A message a deleted rule filed stays filed unless a live rule matches it; pausing still
-  // withdraws as before.
-  const knownRuleIds = new Set(revisions.map((revision) => revision.id));
-  const preservedFilingIds = new Set<string>();
-  for (const [sourceItemId, existing] of profile.rawClassifications) {
-    if (
-      existing.categoryId !== null &&
-      existing.filterRuleId !== null &&
-      !knownRuleIds.has(existing.filterRuleId)
-    ) {
-      preservedFilingIds.add(sourceItemId);
-    }
-  }
-
-  const saved = hasSemanticRules ? await listSemanticDecisions(database, profileId) : [];
-  const remembered = rememberedDecisions(saved);
-  let semanticDecisions = new Map(remembered.decisions);
-  const semanticModels = new Map(remembered.models);
-  const notSureConfidence = new Map(remembered.notSureConfidence);
-  let semanticModel: string | undefined;
-  const first = classificationPass(
-    profile.captures,
-    rules,
-    semanticDecisions.size > 0 ? semanticDecisions : undefined,
-  );
-  let writes = first.writes;
-  let withdrawals = first.withdrawals.filter(
-    (withdrawal) => !preservedFilingIds.has(withdrawal.sourceItemId),
-  );
-  let pending = first.pending;
-  let filed = first.filed;
-  let notSureEntries = first.notSure;
-
-  const eligiblePending = pending.filter((entry) => {
-    // Never ask about a capture whose text could not be read this pass: without its body the model
-    // can return a wrong no-match that is then stored as settled. It stays waiting for a later pass.
-    const archiveId =
-      profile.archiveBySource.get(entry.capture.sourceItemId) ?? entry.capture.sourceItemId;
-    return (
-      profile.readArchiveIds.has(archiveId) &&
-      modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility)
-    );
+function localWritesFor(
+  writes: readonly {
+    categoryId: string | undefined;
+    filterRuleId: string;
+    rationale: string | undefined;
+    sourceItemId: string;
+  }[],
+  semanticDecisions: ReadonlyMap<string, ReadonlyMap<string, SemanticDecisionAnswer>>,
+  semanticModel: string | undefined,
+  semanticModels: ReadonlyMap<string, string>,
+): LocalClassificationWrite[] {
+  return writes.map((write) => {
+    const key = semanticKey(write.sourceItemId, write.filterRuleId);
+    const semantic = semanticDecisions.get(write.sourceItemId)?.get(write.filterRuleId) === "match";
+    const model = semanticModel ?? semanticModels.get(key);
+    return {
+      categoryId: write.categoryId,
+      filterRuleId: write.filterRuleId,
+      ...(semantic
+        ? {
+            method: "semantic" as const,
+            ...(model === undefined ? {} : { model }),
+          }
+        : { method: "deterministic" as const }),
+      rationale: write.rationale,
+      sourceItemId: write.sourceItemId,
+    };
   });
-  if (eligiblePending.length > 0 && config !== undefined) {
-    semanticModel = config.model;
-    try {
-      const resolved = await resolveAwaitingModel(
-        orderPendingForModel(eligiblePending, remembered.attemptTimes),
-        rules,
-        {
-          config,
-          database,
-          tenantId: profileId,
-        },
-      );
-      if (
-        resolved.evaluated > 0 ||
-        resolved.decisions.size > 0 ||
-        (resolved.notSure?.size ?? 0) > 0
-      ) {
-        // A rule deleted while the model call was in flight must not come back through answers
-        // written after its deletion. Everything already sent to the model stays disclosed on its
-        // own row; only answers for rules that still exist are recorded and applied.
-        const liveRuleRows = await database.getAllAsync<{ id: string }>(
-          "SELECT id FROM filter_rules WHERE tenant_id = ?",
-          [profileId],
-        );
-        const liveRuleIds = new Set(liveRuleRows.map((row) => row.id));
-        const liveDecisions = filterByLiveRules(resolved.decisions, liveRuleIds);
-        const liveNotSure = filterByLiveRules(resolved.notSure, liveRuleIds);
-        if (liveDecisions.size > 0 || liveNotSure.size > 0) {
-          const converted = answersFromResolution({
-            decisions: liveDecisions,
-            notSure: liveNotSure,
-          });
-          try {
-            await recordSemanticDecisionAnswers(database, profileId, liveDecisions, {
-              model: config.model,
-              notSure: liveNotSure,
-            });
-          } catch {
-            // Already logged. The answers still apply to this pass; the next pass will ask again
-            // only if this write failed, because the capture is not marked unless its pass settled.
-          }
-          semanticDecisions = mergeDecisions(semanticDecisions, converted.answers);
-          for (const [sourceItemId, byRule] of converted.answers) {
-            for (const filterRuleId of byRule.keys()) {
-              semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
-            }
-          }
-          for (const [key, confidence] of converted.confidences) {
-            notSureConfidence.set(key, confidence);
-          }
-          const full = classificationPass(profile.captures, rules, semanticDecisions);
-          writes = full.writes;
-          withdrawals = full.withdrawals.filter(
-            (withdrawal) => !preservedFilingIds.has(withdrawal.sourceItemId),
-          );
-          pending = full.pending;
-          filed = full.filed;
-          notSureEntries = full.notSure;
-        }
-      }
-    } catch (error: unknown) {
-      logMobileError("background.local_filing_semantic_failed", error, {
-        code: "LOCAL_FILING_SEMANTIC_FAILED",
-        integration: "device-semantic",
-        operation: "resolveAwaitingModel",
-      });
-    }
-  }
+}
 
+function notSureWritesFor(
+  profile: ProfileCaptures,
+  notSureEntries: readonly AwaitingModel[],
+  filed: ReadonlyMap<string, string>,
+  preservedFilingIds: ReadonlySet<string>,
+  notSureConfidence: ReadonlyMap<string, number>,
+  semanticModel: string | undefined,
+  semanticModels: ReadonlyMap<string, string>,
+): LocalClassificationWrite[] {
   // A low-confidence model answer is a settled result, not a request to keep waiting: it is stored
   // as a not-sure decision so it is not asked again while a later rule waits, and an Unfiled
   // semantic row with the model's confidence and the fixed "Not sure" rationale is written only
@@ -712,70 +655,359 @@ async function fileProfile(
       sourceItemId,
     });
   }
+  return notSureWrites;
+}
 
-  let result: { changed: number; failed: number } = { changed: 0, failed: 0 };
-  if (writes.length > 0 || withdrawals.length > 0 || notSureWrites.length > 0) {
-    const localWrites: LocalClassificationWrite[] = writes.map((write) => {
-      const key = semanticKey(write.sourceItemId, write.filterRuleId);
-      const semantic =
-        semanticDecisions.get(write.sourceItemId)?.get(write.filterRuleId) === "match";
-      const model = semanticModel ?? semanticModels.get(key);
-      return {
-        categoryId: write.categoryId,
-        filterRuleId: write.filterRuleId,
-        ...(semantic
-          ? {
-              method: "semantic" as const,
-              ...(model === undefined ? {} : { model }),
-            }
-          : { method: "deterministic" as const }),
-        rationale: write.rationale,
-        sourceItemId: write.sourceItemId,
-      };
+/**
+ * Keeps the in-memory capture view in step with what was just persisted, so the next stage of the
+ * same pass neither rewrites an identical classification nor misses a withdrawal.
+ */
+function applySavedClassificationState(
+  profile: ProfileCaptures,
+  localWrites: readonly LocalClassificationWrite[],
+  notSureWrites: readonly LocalClassificationWrite[],
+  withdrawals: readonly { sourceItemId: string }[],
+): void {
+  const capturesById = new Map(profile.captures.map((capture) => [capture.sourceItemId, capture]));
+  for (const write of [...localWrites, ...notSureWrites]) {
+    const capture = capturesById.get(write.sourceItemId);
+    if (capture === undefined) continue;
+    const method = write.method ?? "deterministic";
+    profile.rawClassifications.set(write.sourceItemId, {
+      categoryId: write.categoryId ?? null,
+      confidence: method === "semantic" ? (write.confidence ?? null) : 1,
+      filterRuleId: write.filterRuleId,
+      method,
+      origin: "device",
     });
+    capture.category = {
+      confidence: undefined,
+      filterRuleId: write.filterRuleId,
+      method,
+      name: undefined,
+      origin: "device",
+      rationale: write.rationale,
+    };
+  }
+  for (const withdrawal of withdrawals) {
+    const capture = capturesById.get(withdrawal.sourceItemId);
+    if (capture === undefined) continue;
+    profile.rawClassifications.set(withdrawal.sourceItemId, {
+      categoryId: null,
+      confidence: null,
+      filterRuleId: null,
+      method: null,
+      origin: null,
+    });
+    capture.category = undefined;
+  }
+}
 
-    result = await recordLocalClassifications(
+async function recordProgressFor(
+  database: LocalStore,
+  profileId: string,
+  profile: ProfileCaptures,
+  pending: readonly AwaitingModel[],
+  progressIds: ReadonlySet<string> | undefined,
+  rulesKey: string,
+  now: () => string,
+): Promise<void> {
+  const pendingIds = new Set(pending.map((entry) => entry.capture.sourceItemId));
+  const ids =
+    progressIds === undefined
+      ? profile.captures.map((capture) => capture.sourceItemId)
+      : [...progressIds];
+  const settledIds: string[] = [];
+  for (const sourceItemId of ids) {
+    if (pendingIds.has(sourceItemId)) continue;
+    if (!profile.needsBody) {
+      settledIds.push(sourceItemId);
+      continue;
+    }
+    const archiveId = profile.archiveBySource.get(sourceItemId) ?? sourceItemId;
+    if (profile.readArchiveIds.has(archiveId)) settledIds.push(sourceItemId);
+  }
+  const pendingWrites: PendingFiling[] = pending
+    .filter((entry) =>
+      progressIds === undefined ? true : progressIds.has(entry.capture.sourceItemId),
+    )
+    .filter((entry) =>
+      profile.readArchiveIds.has(
+        profile.archiveBySource.get(entry.capture.sourceItemId) ?? entry.capture.sourceItemId,
+      ),
+    )
+    .map((entry) => ({
+      filterRuleId: entry.filterRuleId,
+      sourceItemId: entry.capture.sourceItemId,
+    }));
+  if (settledIds.length > 0 || pendingWrites.length > 0) {
+    try {
+      await recordFilingProgress(database, profileId, settledIds, pendingWrites, rulesKey, now);
+    } catch {
+      // Already logged; an unmarked capture is simply evaluated again next pass.
+    }
+  }
+}
+
+async function fileProfile(
+  database: LocalStore,
+  profileId: string,
+  now: () => string,
+): Promise<{ changed: number; failed: number }> {
+  await ensureBuiltInCategories(database, profileId);
+  const loadRules = async () => {
+    const revisions = await listLocalFilterRevisions(database, profileId);
+    const baseRules = classifiableRules(revisions);
+    // The fingerprint follows the rule's own target so archiving a category does not re-open every
+    // already settled capture. Filing itself releases an archived target: a capture already filed in
+    // an archived category is excluded from selection and left untouched, while a new capture matching
+    // such a rule lands in Unfiled rather than being filed into a category that has been archived.
+    // Only Restore (then normal filing resumes) or Delete changes a message filed there.
+    const rulesKey = filingRulesKey(baseRules);
+    const archivedRows = await database.getAllAsync<{ id: string }>(
+      "SELECT id FROM categories WHERE tenant_id = ? AND archived_at IS NOT NULL",
+      [profileId],
+    );
+    const archivedIds = new Set(archivedRows.map((row) => row.id));
+    const rules = baseRules.map((rule) =>
+      rule.categoryId !== undefined && archivedIds.has(rule.categoryId)
+        ? { ...rule, categoryId: undefined }
+        : rule,
+    );
+    return {
+      knownRuleIds: new Set(revisions.map((revision) => revision.id)),
+      revisions,
+      rules,
+      rulesKey,
+    };
+  };
+  let { knownRuleIds, revisions, rules, rulesKey } = await loadRules();
+  const hasSemanticRules = rules.some((rule) => rule.plan.semantic !== undefined);
+  const config = hasSemanticRules ? await readDeviceSemanticConfig(profileId) : undefined;
+  const firstRevisionAt = new Map<string, { createdAt: string; version: number }>();
+  for (const revision of revisions) {
+    const first = firstRevisionAt.get(revision.seriesId);
+    if (first === undefined || revision.version < first.version) {
+      firstRevisionAt.set(revision.seriesId, {
+        createdAt: revision.createdAt,
+        version: revision.version,
+      });
+    }
+  }
+  const eligibility: ModelEligibility = {
+    activeSince: config?.activeSince,
+    allowExisting: config?.allowExisting === true,
+    // Pause, enable and rename each append a revision with a new id and created_at. Eligibility
+    // stays the series' first revision so an older waiting capture is not treated as too old when
+    // the rule becomes a new revision.
+    ruleCreatedAt: new Map(
+      revisions.map((revision) => [
+        revision.id,
+        firstRevisionAt.get(revision.seriesId)?.createdAt ?? revision.createdAt,
+      ]),
+    ),
+  };
+
+  const profile = await capturesForProfile(
+    database,
+    profileId,
+    rules,
+    rulesKey,
+    config !== undefined,
+    eligibility,
+  );
+  if (profile.captures.length === 0) return { changed: 0, failed: 0 };
+  const seenSourceIds = new Set(profile.captures.map((capture) => capture.sourceItemId));
+
+  const saved = hasSemanticRules ? await listSemanticDecisions(database, profileId) : [];
+  const remembered = rememberedDecisions(saved);
+  let semanticDecisions = new Map(remembered.decisions);
+  const semanticModels = new Map(remembered.models);
+  const notSureConfidence = new Map(remembered.notSureConfidence);
+  const semanticModel = config?.model;
+  const attemptedModelKeys = new Set<string>();
+  let asks = 0;
+  let changed = 0;
+  let failed = 0;
+  let progressIds: Set<string> | undefined;
+  let recheckFresh = false;
+  let stopAfterStage = false;
+
+  for (;;) {
+    if (recheckFresh) {
+      recheckFresh = false;
+      const fresh = await freshCapturesForProfile(
+        database,
+        profileId,
+        rules,
+        rulesKey,
+        seenSourceIds,
+      );
+      if (fresh.captures.length > 0) {
+        mergeProfileCaptures(profile, fresh);
+        const freshIds = fresh.captures.map((capture) => capture.sourceItemId);
+        for (const sourceItemId of freshIds) seenSourceIds.add(sourceItemId);
+        progressIds =
+          progressIds === undefined ? undefined : new Set([...progressIds, ...freshIds]);
+      }
+    }
+
+    const stage = classificationPass(
+      profile.captures,
+      rules,
+      semanticDecisions.size > 0 ? semanticDecisions : undefined,
+    );
+    // Deleting a rule removes every revision from filter_rules, while pausing or editing keeps them.
+    // A message a deleted rule filed stays filed unless a live rule matches it; pausing still
+    // withdraws as before.
+    const preservedFilingIds = new Set<string>();
+    for (const [sourceItemId, existing] of profile.rawClassifications) {
+      if (
+        existing.categoryId !== null &&
+        existing.filterRuleId !== null &&
+        !knownRuleIds.has(existing.filterRuleId)
+      ) {
+        preservedFilingIds.add(sourceItemId);
+      }
+    }
+    const withdrawals = stage.withdrawals.filter(
+      (withdrawal) => !preservedFilingIds.has(withdrawal.sourceItemId),
+    );
+    const notSureWrites = notSureWritesFor(
+      profile,
+      stage.notSure,
+      stage.filed,
+      preservedFilingIds,
+      notSureConfidence,
+      semanticModel,
+      semanticModels,
+    );
+    const localWrites = localWritesFor(
+      stage.writes,
+      semanticDecisions,
+      semanticModel,
+      semanticModels,
+    );
+    if (localWrites.length > 0 || withdrawals.length > 0 || notSureWrites.length > 0) {
+      const result = await recordLocalClassifications(
+        database,
+        profileId,
+        [...localWrites, ...notSureWrites],
+        withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
+        now,
+        { requireLiveRules: true },
+      );
+      changed += result.changed;
+      failed += result.failed;
+      if (result.failed > 0) return { changed, failed };
+      applySavedClassificationState(profile, localWrites, notSureWrites, withdrawals);
+    }
+
+    await recordProgressFor(
       database,
       profileId,
-      [...localWrites, ...notSureWrites],
-      withdrawals.map((withdrawal) => ({ sourceItemId: withdrawal.sourceItemId })),
+      profile,
+      stage.pending,
+      progressIds,
+      rulesKey,
       now,
-      { requireLiveRules: true },
     );
-  }
 
-  if (result.failed === 0) {
-    const pendingIds = new Set(pending.map((entry) => entry.capture.sourceItemId));
-    const settledIds = profile.captures
-      .filter((capture) => {
-        if (pendingIds.has(capture.sourceItemId)) return false;
-        if (!profile.needsBody) return true;
-        const archiveId = profile.archiveBySource.get(capture.sourceItemId) ?? capture.sourceItemId;
-        return profile.readArchiveIds.has(archiveId);
-      })
-      .map((capture) => capture.sourceItemId);
-    // An unreadable capture gets no waiting row: it stays unmarked, so the next pass reads it again
-    // without taking one of the few slots that waiting captures share.
-    const pendingWrites: PendingFiling[] = pending
-      .filter((entry) =>
-        profile.readArchiveIds.has(
-          profile.archiveBySource.get(entry.capture.sourceItemId) ?? entry.capture.sourceItemId,
-        ),
-      )
-      .map((entry) => ({
-        filterRuleId: entry.filterRuleId,
-        sourceItemId: entry.capture.sourceItemId,
-      }));
-    if (settledIds.length > 0 || pendingWrites.length > 0) {
-      try {
-        await recordFilingProgress(database, profileId, settledIds, pendingWrites, rulesKey, now);
-      } catch {
-        // Already logged; an unmarked capture is simply evaluated again next pass.
+    if (stopAfterStage || config === undefined || asks >= MODEL_ASK_BATCH) break;
+
+    const rulesById = new Map(rules.map((rule) => [rule.id, rule]));
+    const eligiblePending = stage.pending.filter((entry) => {
+      const archiveId =
+        profile.archiveBySource.get(entry.capture.sourceItemId) ?? entry.capture.sourceItemId;
+      return (
+        profile.readArchiveIds.has(archiveId) &&
+        modelEligible(entry.capture.capturedAt, entry.filterRuleId, eligibility) &&
+        !attemptedModelKeys.has(semanticKey(entry.capture.sourceItemId, entry.filterRuleId)) &&
+        rulesById.get(entry.filterRuleId)?.plan.semantic !== undefined
+      );
+    });
+    const next = orderPendingForModel(eligiblePending, remembered.attemptTimes)[0];
+    if (next === undefined) break;
+    attemptedModelKeys.add(semanticKey(next.capture.sourceItemId, next.filterRuleId));
+    asks += 1;
+    let liveRuleIds: Set<string> | undefined;
+    try {
+      const resolved = await resolveAwaitingModel([next], rules, {
+        config,
+        database,
+        tenantId: profileId,
+      });
+      if (
+        resolved.evaluated > 0 ||
+        resolved.decisions.size > 0 ||
+        (resolved.notSure?.size ?? 0) > 0
+      ) {
+        // A rule deleted while the model call was in flight must not come back through answers
+        // written after its deletion. Everything already sent to the model stays disclosed on its
+        // own row; only answers for rules that still exist are recorded and applied.
+        const liveRuleRows = await database.getAllAsync<{ id: string }>(
+          "SELECT id FROM filter_rules WHERE tenant_id = ?",
+          [profileId],
+        );
+        liveRuleIds = new Set(liveRuleRows.map((row) => row.id));
+        const liveDecisions = filterByLiveRules(resolved.decisions, liveRuleIds);
+        const liveNotSure = filterByLiveRules(resolved.notSure, liveRuleIds);
+        if (liveDecisions.size > 0 || liveNotSure.size > 0) {
+          const converted = answersFromResolution({
+            decisions: liveDecisions,
+            notSure: liveNotSure,
+          });
+          try {
+            await recordSemanticDecisionAnswers(database, profileId, liveDecisions, {
+              model: config.model,
+              notSure: liveNotSure,
+            });
+          } catch {
+            // Already logged. The answers still apply to this pass; the next pass will ask again
+            // only if this write failed, because the capture is not marked unless its pass settled.
+          }
+          semanticDecisions = mergeDecisions(semanticDecisions, converted.answers);
+          for (const [sourceItemId, byRule] of converted.answers) {
+            for (const filterRuleId of byRule.keys()) {
+              semanticModels.set(semanticKey(sourceItemId, filterRuleId), config.model);
+            }
+          }
+          for (const [key, confidence] of converted.confidences) {
+            notSureConfidence.set(key, confidence);
+          }
+        }
       }
+    } catch (error: unknown) {
+      logMobileError("background.local_filing_semantic_failed", error, {
+        code: "LOCAL_FILING_SEMANTIC_FAILED",
+        integration: "device-semantic",
+        operation: "resolveAwaitingModel",
+      });
+    }
+
+    const rulesChanged =
+      liveRuleIds !== undefined &&
+      (liveRuleIds.size !== knownRuleIds.size ||
+        [...knownRuleIds].some((ruleId) => !liveRuleIds.has(ruleId)));
+    if (rulesChanged) {
+      const reloaded = await loadRules();
+      knownRuleIds = reloaded.knownRuleIds;
+      revisions = reloaded.revisions;
+      rules = reloaded.rules;
+      rulesKey = reloaded.rulesKey;
+      // The rule key changed under this pass; rewrite every loaded capture's progress under it and
+      // let the next pass (or open) pick up the rest of the archive. Do not treat every older row as
+      // a fresh arrival under the new key.
+      progressIds = undefined;
+      recheckFresh = false;
+      stopAfterStage = true;
+    } else {
+      progressIds = new Set([next.capture.sourceItemId]);
+      recheckFresh = true;
     }
   }
 
-  return result;
+  return { changed, failed };
 }
 
 async function runPass(): Promise<LocalFilingPassResult> {
@@ -820,31 +1052,36 @@ let rerunRequested = false;
 /**
  * Files every capture in every profile on the phone that has local rules.
  *
- * Concurrent callers share one in-flight pass rather than filing the same rows twice; a caller that
- * arrives while one is running marks a follow-up pass so captures derived or rules saved during the
- * first pass are not missed. The archive change signal is sent only when something changed, so an
- * idle foreground pass costs a read and no inbox refresh.
+ * Concurrent callers share an in-flight pass and ask for one follow-up pass, and their returned
+ * promise resolves only after that follow-up, so a capture derived during the pass is filed before
+ * a headless task awaiting this reports done. The archive change signal is sent only when something
+ * changed, so an idle foreground pass costs a read and no inbox refresh.
  */
 export function runLocalFilingPass(): Promise<LocalFilingPassResult> {
   if (runningPass !== undefined) {
     rerunRequested = true;
     return runningPass;
   }
-  runningPass = runPass()
-    .then((result) => {
-      if (result.changed > 0) notifyArchiveChanged("all");
-      return result;
-    })
-    .finally(() => {
-      runningPass = undefined;
-      if (rerunRequested) {
+  const run = async (): Promise<LocalFilingPassResult> => {
+    let combined: LocalFilingPassResult = { changed: 0, failed: 0, profiles: 0 };
+    try {
+      for (;;) {
         rerunRequested = false;
-        runInBackground(runLocalFilingPass(), "background.local_filing_retry_failed", {
-          code: "LOCAL_FILING_PASS_FAILED",
-          integration: "expo-sqlite",
-          operation: "runLocalFilingPass",
-        });
+        const result = await runPass();
+        combined = {
+          changed: combined.changed + result.changed,
+          failed: combined.failed + result.failed,
+          profiles: Math.max(combined.profiles, result.profiles),
+        };
+        if (result.changed > 0) notifyArchiveChanged("all");
+        if (!rerunRequested) break;
       }
-    });
+      return combined;
+    } finally {
+      runningPass = undefined;
+      rerunRequested = false;
+    }
+  };
+  runningPass = run();
   return runningPass;
 }
