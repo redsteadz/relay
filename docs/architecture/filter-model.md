@@ -132,11 +132,15 @@ inner hyphens accepted as in `XKCD-QPRS`). Currency amounts stay when a currency
 or `Rs` labels the number on the same line (space, tab or NBSP, never a newline), either side; a
 currency label standing between two numbers protects neither (`OTP 4821 PKR 4500` redacts both
 numbers). Ambiguous ISO codes that are ordinary words (`ALL`, `TRY`, `TOP`, `COP`, `PEN`, `CUP`,
-`MOP`, `GEL`, `MAD`, `BAM`, `BOB`, `RON`, `SOS`, `XXX`, `XTS`) are not currency labels. A token
-that is exactly a currency label glued to digits (`PKR4500`, `Rs4500`, `PKR4,500`) stays. Decimals
-and thousands, times, and dates with `/` or `.` stay even when wording is present, while a
-sentence-ending period (`4821.`) and `#4821` do not stop redaction. A bare `2027` with wording
-present is removed because it can be a code.
+`MOP`, `GEL`, `MAD`, `BAM`, `BOB`, `RON`, `SOS`, `XXX`, `XTS`) are not currency labels. An amount
+already replaced by a first-pass placeholder counts as a number next to the label, punctuation
+after the label is skipped before checking for the following number (so `OTP 4821 Rs: 500`,
+`OTP 4821 Rs (500)` and `OTP 4821 Rs 12500.00` all redact 4821), and a number directly after
+`code`, `OTP`, `PIN`, `passcode`, `MPIN`, `TPIN`, `کوڈ` or `رمز` with the shape (d) lead-in is
+never protected by a label after it. A token that is exactly a currency label glued to digits
+(`PKR4500`, `Rs4500`, `PKR4,500`) stays. Decimals and thousands, times, and dates with `/` or `.`
+stay even when wording is present, while a sentence-ending period (`4821.`) and `#4821` do not
+stop redaction. A bare `2027` with wording present is removed because it can be a code.
 
 Known limits: code wording in a language other than the list above is not detected, and a code with
 no code wording anywhere in the message (`4821` alone) still goes to the model. A capitals-only

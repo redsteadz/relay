@@ -245,11 +245,15 @@ NBSP, never a newline), either side, and a token that is exactly a currency labe
 (`PKR4500`, `Rs4500`, `PKR4,500`) stays. A currency label standing between two numbers protects
 neither (`OTP 4821 PKR 4500` redacts both), and ambiguous ISO codes that are ordinary words
 (`ALL`, `TRY`, `TOP`, `COP`, `PEN`, `CUP`, `MOP`, `GEL`, `MAD`, `BAM`, `BOB`, `RON`, `SOS`, `XXX`,
-`XTS`) are not currency labels. Decimals, thousands, times, and dates with `/` or `.` stay even
-with wording present, while `4821.` at the end of a sentence and `#4821` are redacted; a bare
-`2027` with wording present is redacted because it can be a code. The existing digit-run classifier
-counts non-Latin digits (`\P{Nd}` instead of `\D`), so a six-digit Urdu or Arabic code is removed
-like its Latin equivalent.
+`XTS`) are not currency labels. An amount already replaced by a first-pass placeholder counts as a
+number next to the label, punctuation after the label is skipped before checking for the following
+number (so `OTP 4821 Rs: 500`, `OTP 4821 Rs (500)` and `OTP 4821 Rs 12500.00` all redact 4821), and
+a number directly after `code`, `OTP`, `PIN`, `passcode`, `MPIN`, `TPIN`, `کوڈ` or `رمز` with the
+shape (d) lead-in is never protected by a label after it. Decimals, thousands, times, and dates
+with `/` or `.` stay even with wording present, while `4821.` at the end of a sentence and `#4821`
+are redacted; a bare `2027` with wording present is redacted because it can be a code. The existing
+digit-run classifier counts non-Latin digits (`\P{Nd}` instead of `\D`), so a six-digit Urdu or
+Arabic code is removed like its Latin equivalent.
 
 Deterministic text rules and stored capture text are unaffected: this pass only builds the payload
 sent to a model. Known and accepted limits: a code with no code wording anywhere in the message

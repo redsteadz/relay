@@ -249,6 +249,24 @@ describe("verification code redaction", () => {
     ["Your code is XKCD\u2011QPRS", "Your code is [redacted:verification-code]"],
     ["one\u2011time 4821", "one\u2011time [redacted:verification-code]"],
     ["OTP 10min", "OTP [redacted:verification-code]"],
+    ["OTP 4821 Rs 12500.00", "OTP [redacted:verification-code] Rs [redacted:phone-number]"],
+    ["OTP 4821 Rs 150000", "OTP [redacted:verification-code] Rs [redacted:long-digit-sequence]"],
+    ["OTP 4821 $150000", "OTP [redacted:verification-code] $[redacted:long-digit-sequence]"],
+    [
+      "12500.00 PKR 4821 is your OTP",
+      "[redacted:phone-number] PKR [redacted:verification-code] is your OTP",
+    ],
+    ["OTP 4821 Rs: 500", "OTP [redacted:verification-code] Rs: 500"],
+    ["OTP 4821 PKR-500", "OTP [redacted:verification-code] [redacted:verification-code]"],
+    ["OTP 4821 Rs (500)", "OTP [redacted:verification-code] Rs (500)"],
+    ["OTP 4821 Rs *500*", "OTP [redacted:verification-code] Rs *500*"],
+    ["OTP 4821 PKR account", "OTP [redacted:verification-code] PKR account"],
+    ["Your OTP is 4821 for PKR 4500", "Your OTP is [redacted:verification-code] for PKR 4500"],
+    ["4821, PKR 4500 code", "[redacted:verification-code], PKR 4500 code"],
+    [
+      "4500 PKR. 4821 is your code",
+      "[redacted:verification-code] PKR. [redacted:verification-code] is your code",
+    ],
   ])("removes a code from %s", (body, expected) => {
     const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
     expect(valueOf(disclosure.fields, "body")).toBe(expected);
@@ -291,6 +309,9 @@ describe("verification code redaction", () => {
     ["code before the wording", "XKCDQP is your code"],
     ["quoted letters-only code", 'Your code is "XKCDQP"'],
     ["comma decimal limit", "Your code is 4821,5 min"],
+    ["code with a currency label before", "code PKR 4500"],
+    ["code with for and a currency label", "code for PKR 4500"],
+    ["code with a glued currency amount", "code PKR4500"],
   ])("keeps %s", (_name, body) => {
     const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
     expect(valueOf(disclosure.fields, "body")).toBe(body);
@@ -302,9 +323,9 @@ describe("verification code redaction", () => {
       "Your code is 4821, PKR 4500, 4500 USD, Rs 4500, $4500, 4500€, 4500.0, 4500,000 and 4,500";
     const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
     expect(valueOf(disclosure.fields, "body")).toBe(
-      "Your code is [redacted:verification-code], PKR 4500, 4500 USD, Rs 4500, $4500, 4500€, 4500.0, 4500,000 and 4,500",
+      "Your code is [redacted:verification-code], PKR 4500, 4500 USD, Rs 4500, $4500, [redacted:verification-code]€, 4500.0, 4500,000 and 4,500",
     );
-    expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+    expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 2 }]);
   });
 
   it.each([
@@ -390,6 +411,7 @@ describe("verification code redaction", () => {
   it.each([
     ["title wording with a bare body code", { subject: "Your login code", body: "4821" }],
     ["code with a right-side currency amount", { body: "OTP 4821 Rs 500" }],
+    ["code with a right-side redacted amount", { body: "OTP 4821 Rs 12500.00" }],
   ])("never sends the code to either protocol's request body (%s)", (_name, item) => {
     const semantic = clause({ allowedFields: ["body"] });
     const disclosure = minimizeSemanticDisclosure(semantic, item);

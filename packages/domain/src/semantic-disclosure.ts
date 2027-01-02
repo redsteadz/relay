@@ -154,10 +154,22 @@ function messageMentionsCodeWording(item: Record<string, unknown>): boolean {
 
 const PLACEHOLDER_SPLIT = /(\[redacted:[a-z-]+\])/u;
 
-function outsidePlaceholders(value: string, transform: (segment: string) => string): string {
-  return value
-    .split(PLACEHOLDER_SPLIT)
-    .map((part, index) => (index % 2 === 0 ? transform(part) : part))
+type SegmentNeighbors = { placeholderBefore: boolean; placeholderAfter: boolean };
+
+function outsidePlaceholders(
+  value: string,
+  transform: (segment: string, neighbors: SegmentNeighbors) => string,
+): string {
+  const parts = value.split(PLACEHOLDER_SPLIT);
+  return parts
+    .map((part, index) =>
+      index % 2 === 0
+        ? transform(part, {
+            placeholderBefore: index > 0,
+            placeholderAfter: index < parts.length - 1,
+          })
+        : part,
+    )
     .join("");
 }
 
@@ -228,24 +240,71 @@ function leadingCurrencyLabelEnd(after: string): number | undefined {
 }
 
 /**
+ * Whether text ends with the lead-in shape (d) accepts after a wording word: optional "is", ":" or
+ * spaces before a code. A number immediately after it is a code the wording already claims.
+ */
+const CODE_WORDING_LEAD_IN =
+  /(?:code|otp|passcode|mpin|tpin|pin|کوڈ|رمز)(?=$|[^\p{L}\p{N}\p{M}])(?:\s+is(?![\p{L}\p{N}\p{M}])\s*:?\s*|\s*:\s*|\s+)/giu;
+
+function directlyAfterCodeWording(before: string): boolean {
+  for (const match of before.matchAll(CODE_WORDING_LEAD_IN)) {
+    const end = match.index + match[0].length;
+    if (end === before.length && !hasWordBefore(before, match.index)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether anything after a currency label makes the label belong to a following number instead.
+ *
+ * Punctuation and spaces are skipped, so "OTP 4821 Rs: 500" and "OTP 4821 Rs (500)" still see the
+ * following 500; a line break, a letter or the end of the message lets the label protect the number
+ * before it. A placeholder after the label is a number the first pass already removed.
+ */
+function labelFollowedByNumber(afterLabel: string, placeholderAfter: boolean): boolean {
+  for (const character of afterLabel) {
+    if (
+      character === "\n" ||
+      character === "\r" ||
+      character === "\u2028" ||
+      character === "\u2029"
+    ) {
+      return false;
+    }
+    if (/[\p{L}\p{M}]/u.test(character)) return false;
+    if (/\p{Nd}/u.test(character)) return true;
+  }
+  return placeholderAfter;
+}
+
+/**
  * Whether a currency label next to a number actually labels that number.
  *
  * A label and its number have to be on the same line (space, tab or NBSP, never a newline), and a
  * label standing between two numbers protects neither: in "OTP 4821 PKR 4500" PKR belongs to the
- * following 4500, so 4821 is still redacted and 4500 is redacted too.
+ * following 4500, so 4821 is still redacted and 4500 is redacted too. A placeholder from the first
+ * pass counts as a number on either side, and a number directly after code wording is never
+ * protected by a label after it.
  */
-function currencyAdjacent(segment: string, start: number, end: number): boolean {
+function currencyAdjacent(
+  segment: string,
+  start: number,
+  end: number,
+  neighbors: SegmentNeighbors,
+): boolean {
   const before = segment.slice(0, start).replace(/[ \t\u00A0]+$/u, "");
   const labelStart = trailingCurrencyLabelStart(before);
   if (labelStart !== undefined) {
     const beforeLabel = before.slice(0, labelStart).replace(/[ \t\u00A0]+$/u, "");
-    if (!/\p{Nd}$/u.test(beforeLabel)) return true;
+    const numberBeforeLabel =
+      /\p{Nd}$/u.test(beforeLabel) || (beforeLabel === "" && neighbors.placeholderBefore);
+    if (!numberBeforeLabel) return true;
   }
+  if (directlyAfterCodeWording(segment.slice(0, start))) return false;
   const after = segment.slice(end);
   const labelEnd = leadingCurrencyLabelEnd(after);
   if (labelEnd === undefined) return false;
-  const afterLabel = after.slice(labelEnd).replace(/^[ \t\u00A0]+/u, "");
-  return !/^\p{Nd}/u.test(afterLabel);
+  return !labelFollowedByNumber(after.slice(labelEnd), neighbors.placeholderAfter);
 }
 
 function isGluedCurrencyAmount(token: string): boolean {
@@ -255,13 +314,18 @@ function isGluedCurrencyAmount(token: string): boolean {
   return digitsFirst !== null && isCurrencyLabelWord(digitsFirst[2]!);
 }
 
-function excludedCodeValue(segment: string, start: number, end: number): boolean {
+function excludedCodeValue(
+  segment: string,
+  start: number,
+  end: number,
+  neighbors: SegmentNeighbors,
+): boolean {
   const before = segment.slice(0, start);
   const after = segment.slice(end);
   if (/^[.,]\p{Nd}/u.test(after) || /\p{Nd}[.,]$/u.test(before)) return true;
   if (/^\/\p{Nd}/u.test(after) || /\p{Nd}\/$/u.test(before)) return true;
   if (/^:\p{Nd}/u.test(after) || /\p{Nd}:$/u.test(before)) return true;
-  return currencyAdjacent(segment, start, end);
+  return currencyAdjacent(segment, start, end, neighbors);
 }
 
 function recordVerificationCode(counts: Map<SemanticRedactionKind, number>): string {
@@ -274,6 +338,7 @@ const SPLIT_DIGIT_CODE = /\p{Nd}+(?:[ \u2010-\u2015-]\p{Nd}+)+/gu;
 
 function redactSplitDigitCodes(
   segment: string,
+  neighbors: SegmentNeighbors,
   counts: Map<SemanticRedactionKind, number>,
 ): string {
   return segment.replace(SPLIT_DIGIT_CODE, (match: string, offset: number) => {
@@ -281,7 +346,7 @@ function redactSplitDigitCodes(
     if (hasWordBefore(segment, offset) || hasWordAfter(segment, end)) return match;
     const digits = [...match].filter((character) => /\p{Nd}/u.test(character)).length;
     if (digits < 4 || digits > 5) return match;
-    if (excludedCodeValue(segment, offset, end)) return match;
+    if (excludedCodeValue(segment, offset, end, neighbors)) return match;
     return recordVerificationCode(counts);
   });
 }
@@ -289,7 +354,11 @@ function redactSplitDigitCodes(
 /** Shape (b): 4-12 letters and digits, dashes allowed inside the token, no spaces. */
 const CODE_TOKEN = /[\p{L}\p{Nd}]+(?:[\u2010-\u2015-][\p{L}\p{Nd}]+)*/gu;
 
-function redactCodeTokens(segment: string, counts: Map<SemanticRedactionKind, number>): string {
+function redactCodeTokens(
+  segment: string,
+  neighbors: SegmentNeighbors,
+  counts: Map<SemanticRedactionKind, number>,
+): string {
   return segment.replace(CODE_TOKEN, (match: string, offset: number) => {
     const end = offset + match.length;
     const characters = [...match];
@@ -305,7 +374,7 @@ function redactCodeTokens(segment: string, counts: Map<SemanticRedactionKind, nu
     if (letters > 0 || digits === 0) return match;
     // Shapes (a) and (c): 4-5 digits, with or without hyphen separators.
     if (digits < 4 || digits > 5) return match;
-    if (excludedCodeValue(segment, offset, end)) return match;
+    if (excludedCodeValue(segment, offset, end, neighbors)) return match;
     return recordVerificationCode(counts);
   });
 }
@@ -337,8 +406,12 @@ function redactVerificationCodes(
   value: string,
   counts: Map<SemanticRedactionKind, number>,
 ): string {
-  let current = outsidePlaceholders(value, (segment) => redactSplitDigitCodes(segment, counts));
-  current = outsidePlaceholders(current, (segment) => redactCodeTokens(segment, counts));
+  let current = outsidePlaceholders(value, (segment, neighbors) =>
+    redactSplitDigitCodes(segment, neighbors, counts),
+  );
+  current = outsidePlaceholders(current, (segment, neighbors) =>
+    redactCodeTokens(segment, neighbors, counts),
+  );
   return outsidePlaceholders(current, (segment) => redactLettersOnlyCode(segment, counts));
 }
 
