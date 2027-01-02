@@ -32,6 +32,12 @@ build flag existed only in JavaScript.
   same two passes as the foreground: `deriveArchivedCaptures()` then `runLocalFilingPass()`. No model
   logic moves to Kotlin; the allowlist, redaction, confidence and thresholds stay in TypeScript.
   The SMS sync job requests the same immediate pass after it saves texts.
+- **The app entry defines the task, not a screen.** `apps/mobile` uses its own entry file
+  (`index.ts`, set as `main` in `package.json`) that imports the task module before
+  `expo-router/entry`. `expo-router/entry` only registers the root component, and
+  `app/_layout.tsx`, which also imports the task module, is not evaluated until a screen renders.
+  A headless start renders no screen, so without the entry import TaskManager reports no task
+  registered for `relay.background-capture-sync`.
 - **Registration follows the rules.** Launch reconciliation, rule save (including pause and resume),
   rule delete and Delete all data all reconcile registration. Android restricting background work is
   logged and swallowed, never thrown into a rule save. Unreadable storage leaves the existing

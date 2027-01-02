@@ -216,6 +216,8 @@ issue numbers to be attached.
      summaries; filtered totals narrow counts and apps by app, source and date; the Removed list
      looks up hidden ids directly instead of scanning the archive; `too-large` stays separate from
      `unreadable`; low storage is reported; demo reads nothing.
+   - `apps/mobile/index.test.ts`: the mobile entry declared by `package.json` defines
+     `relay.background-capture-sync` before `expo-router/entry` loads, with nothing rendered.
    - `apps/mobile/lib/background-capture-sync.integration.test.ts`: the headless task runs the real
      derivation and filing passes; an arrival placed only in the archive during the first model call
      is derived, files its text rule and is visible before the next model call, and the model names
