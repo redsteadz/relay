@@ -1,11 +1,18 @@
 import { StyleSheet, View } from "react-native";
+import { Icon } from "react-native-paper";
 
-import { AppButton, AppText, StatusPill, TintTile } from "@/components/ui";
-import { useRelayTheme, type RelayTintName } from "@/theme";
+import { AppText } from "@/components/ui";
+import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
+import {
+  bentoToneColors,
+  type BentoColorTone,
+} from "@/features/inbox/components/bento/bentoColors";
+import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
+import { fontFamilies, useRelayTheme } from "@/theme";
 
 import type { PermissionId, PermissionRow } from "../models/setupPresentation";
 
-const TINT: Record<PermissionId, RelayTintName> = { background: "violet", notifications: "sky" };
+const TONE: Record<PermissionId, BentoColorTone> = { background: "lilac", notifications: "sky" };
 
 /**
  * One permission: what it reads, and the control that grants it, side by side.
@@ -24,38 +31,76 @@ export function PermissionCard({
   row: PermissionRow;
 }) {
   const theme = useRelayTheme();
-  const { borders, colors, radii, spacing } = theme.relay;
+  const { bento, borders, radii, sizes, spacing } = theme.relay;
+  const scale = useBentoScale();
   const granted = row.state === "granted";
+  const colors = bentoToneColors(bento, TONE[row.id]);
+  const tile = scale(sizes.bentoTile);
+  const pillColor = granted
+    ? { background: bento.mint, foreground: bento.mintInk }
+    : { background: bento.surfaceSoft, foreground: bento.ink };
 
   return (
     <View
       style={[
         styles.card,
         {
-          backgroundColor: colors.surface,
-          borderColor: granted ? colors.success : colors.borderSubtle,
-          borderRadius: radii.lg,
+          backgroundColor: bento.surface,
+          borderColor: bento.line,
+          borderRadius: radii.xl,
           borderWidth: borders.hairline,
-          gap: spacing.md,
+          gap: spacing.sm,
           padding: spacing.md,
         },
       ]}
     >
-      <TintTile icon={row.icon} label={row.title} tint={TINT[row.id]} />
+      <View
+        style={[
+          styles.tile,
+          {
+            backgroundColor: colors.background,
+            borderRadius: radii.md,
+            height: tile,
+            width: tile,
+          },
+        ]}
+      >
+        <Icon color={colors.foreground} size={scale(sizes.icon.md)} source={row.icon} />
+      </View>
       <View style={[styles.text, { gap: spacing.xxs }]}>
-        <AppText variant="bodyStrong">{row.title}</AppText>
+        <AppText style={{ color: bento.ink }} variant="label">
+          {row.title}
+        </AppText>
         {row.detail.length === 0 ? null : (
-          <AppText tone="muted" variant="caption">
+          <AppText style={{ color: bento.muted }} variant="caption">
             {row.detail}
           </AppText>
         )}
       </View>
-      {granted ? (
-        <StatusPill label="Allowed" tone="success" />
-      ) : row.state === "checking" ? (
-        <StatusPill label="Checking" tone="muted" />
+      {granted || row.state === "checking" ? (
+        <View
+          accessibilityLabel={`Status: ${granted ? "Allowed" : "Checking"}`}
+          accessibilityLiveRegion="polite"
+          style={[
+            styles.pill,
+            {
+              backgroundColor: pillColor.background,
+              borderRadius: radii.pill,
+              paddingHorizontal: spacing.sm,
+              paddingVertical: spacing.xxs,
+            },
+          ]}
+        >
+          <AppText
+            numberOfLines={1}
+            style={{ color: pillColor.foreground, fontFamily: fontFamilies.bodyStrong }}
+            variant="caption"
+          >
+            {granted ? "Allowed" : "Checking"}
+          </AppText>
+        </View>
       ) : (
-        <AppButton
+        <BentoButton
           accessibilityHint={row.detail.length > 0 ? row.detail : undefined}
           accessibilityLabel={`Allow: ${row.title}`}
           disabled={busy}
@@ -70,5 +115,7 @@ export function PermissionCard({
 
 const styles = StyleSheet.create({
   card: { alignItems: "center", flexDirection: "row", width: "100%" },
-  text: { flex: 1 },
+  pill: { alignItems: "center", flexShrink: 0, justifyContent: "center" },
+  text: { flex: 1, minWidth: 0 },
+  tile: { alignItems: "center", flexShrink: 0, justifyContent: "center" },
 });

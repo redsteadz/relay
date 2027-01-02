@@ -7,6 +7,7 @@ import { useRelayTheme } from "@/theme";
 import { useBentoScale } from "./bentoScale";
 
 type BentoButtonProps = {
+  accessibilityHint?: string | undefined;
   accessibilityLabel?: string;
   disabled?: boolean;
   flex?: boolean;
@@ -21,6 +22,7 @@ type BentoButtonProps = {
 
 /** Bento's solid pill control: ink by default, blue for Apply, coral for destructive confirms. */
 export function BentoButton({
+  accessibilityHint,
   accessibilityLabel,
   disabled = false,
   flex = false,
@@ -46,6 +48,7 @@ export function BentoButton({
   const inactive = disabled || loading;
   return (
     <Pressable
+      {...(accessibilityHint === undefined ? {} : { accessibilityHint })}
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityRole="button"
       accessibilityState={{ busy: loading, disabled: inactive }}

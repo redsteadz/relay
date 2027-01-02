@@ -2,10 +2,12 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-import { AppButton, AppDialog, AppText, StatusMessage } from "@/components/ui";
+import { AppText } from "@/components/ui";
 import { useBatteryOptimizationExemption } from "@/features/device-capture/hooks/useBatteryOptimizationExemption";
 import { useDeviceCaptureCapabilities } from "@/features/device-capture/hooks/useDeviceCaptureCapabilities";
 import { notificationDisclosure } from "@/features/device-capture/models/sourceCatalog";
+import { BentoButton } from "@/features/inbox/components/bento/BentoButton";
+import { useBentoScale } from "@/features/inbox/components/bento/bentoScale";
 import { logMobileError } from "@/lib/observability";
 import RelayDeviceIngress from "@/modules/relay-device-ingress";
 import { useRelayTheme } from "@/theme";
@@ -18,6 +20,8 @@ import {
   visibleRows,
   type PermissionId,
 } from "../models/setupPresentation";
+import { OnboardingDialog } from "./OnboardingDialog";
+import { OnboardingNotice } from "./OnboardingNotice";
 import { PermissionCard } from "./PermissionCard";
 
 /**
@@ -34,7 +38,8 @@ import { PermissionCard } from "./PermissionCard";
  */
 export function SetupStep({ onFinish }: { onFinish: () => void }) {
   const theme = useRelayTheme();
-  const { colors, layout, spacing } = theme.relay;
+  const { bento, layout, sizes, spacing } = theme.relay;
+  const scale = useBentoScale();
   const capture = useDeviceCaptureCapabilities();
   const battery = useBatteryOptimizationExemption();
   const [opening, setOpening] = useState(false);
@@ -76,7 +81,7 @@ export function SetupStep({ onFinish }: { onFinish: () => void }) {
   const busy: Record<PermissionId, boolean> = { background: battery.busy, notifications: opening };
 
   return (
-    <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]}>
+    <SafeAreaView style={[styles.safeArea, { backgroundColor: bento.canvas }]}>
       <ScrollView
         contentContainerStyle={[
           styles.content,
@@ -84,10 +89,10 @@ export function SetupStep({ onFinish }: { onFinish: () => void }) {
         ]}
       >
         <View style={{ gap: spacing.sm }}>
-          <AppText accessibilityRole="header" variant="display">
+          <AppText accessibilityRole="header" style={{ color: bento.ink }} variant="display">
             Set up Relay
           </AppText>
-          <AppText tone="muted">Allow these and Relay starts sorting.</AppText>
+          <AppText style={{ color: bento.muted }}>Allow these and Relay starts sorting.</AppText>
         </View>
 
         {rows.map((row) => (
@@ -95,19 +100,17 @@ export function SetupStep({ onFinish }: { onFinish: () => void }) {
         ))}
 
         {notifications.state === "unavailable" ? (
-          <AppText tone="muted" variant="caption">
+          <AppText style={{ color: bento.muted }} variant="caption">
             Capture needs an Android phone. You can still sign in and look around.
           </AppText>
         ) : null}
 
-        {capture.error === undefined ? null : (
-          <StatusMessage tone="error">{capture.error}</StatusMessage>
-        )}
+        {capture.error === undefined ? null : <OnboardingNotice>{capture.error}</OnboardingNotice>}
         {openFailed || battery.problem === "prompt" ? (
-          <StatusMessage tone="error">
+          <OnboardingNotice>
             Could not open Android settings. Try again, or allow Relay in your phone&apos;s
             settings.
-          </StatusMessage>
+          </OnboardingNotice>
         ) : null}
       </ScrollView>
 
@@ -121,38 +124,61 @@ export function SetupStep({ onFinish }: { onFinish: () => void }) {
           accessibilityRole="button"
           hitSlop={spacing.sm}
           onPress={() => setDisclosureVisible(true)}
-          style={styles.centered}
+          style={({ pressed }) => [
+            styles.centered,
+            {
+              justifyContent: "center",
+              minHeight: scale(sizes.compactTouchTarget),
+              opacity: pressed ? theme.relay.interaction.pressedOpacity : 1,
+            },
+          ]}
         >
-          <AppText tone="accent" variant="caption">
+          <AppText style={{ color: bento.blue }} variant="caption">
             How Relay handles your data
           </AppText>
         </Pressable>
 
-        <AppButton disabled={!complete} label={continueLabel(notifications)} onPress={onFinish} />
+        <BentoButton
+          disabled={!complete}
+          fullWidth
+          label={continueLabel(notifications)}
+          large
+          onPress={onFinish}
+        />
 
         {complete ? null : (
           <Pressable
             accessibilityRole="button"
             hitSlop={spacing.sm}
             onPress={onFinish}
-            style={styles.centered}
+            style={({ pressed }) => [
+              styles.centered,
+              {
+                justifyContent: "center",
+                minHeight: scale(sizes.compactTouchTarget),
+                opacity: pressed ? theme.relay.interaction.pressedOpacity : 1,
+              },
+            ]}
           >
-            <AppText tone="muted" variant="caption">
+            <AppText style={{ color: bento.muted }} variant="caption">
               Skip for now
             </AppText>
           </Pressable>
         )}
       </View>
 
-      <AppDialog
-        actions={<AppButton label="Done" onPress={() => setDisclosureVisible(false)} />}
+      <OnboardingDialog
+        actionLabel="Done"
         icon="shield-check-outline"
+        onAction={() => setDisclosureVisible(false)}
         onDismiss={() => setDisclosureVisible(false)}
         title="Your data"
         visible={disclosureVisible}
       >
-        <AppText>{notificationDisclosure(capture.mode.developmentLocal)}</AppText>
-      </AppDialog>
+        <AppText style={{ color: bento.ink }}>
+          {notificationDisclosure(capture.mode.developmentLocal)}
+        </AppText>
+      </OnboardingDialog>
     </SafeAreaView>
   );
 }

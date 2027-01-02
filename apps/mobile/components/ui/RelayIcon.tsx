@@ -82,20 +82,29 @@ export function RelayIcon({ color, name, size }: RelayIconProps) {
  * The outgoing stroke is the accent and the incoming ones are not, because the whole product claim
  * is that what leaves is fewer and chosen. Rendering it in a single color loses that.
  */
-export function RelayMark({ size }: { size?: number }) {
+export function RelayMark({
+  accentColor,
+  inkColor,
+  size,
+}: {
+  /** Overrides the incoming strokes so Lagoon screens can use the Bento ink. */
+  accentColor?: string;
+  inkColor?: string;
+  size?: number;
+}) {
   const theme = useRelayTheme();
   const box = size ?? theme.relay.sizes.icon.lg;
   return (
     <Svg fill="none" height={box} viewBox="0 0 32 32" width={box}>
       <Path
         d="M4 8C10 8 12 16 16 16M4 16H16M4 24C10 24 12 16 16 16"
-        stroke={theme.relay.colors.text}
+        stroke={inkColor ?? theme.relay.colors.text}
         strokeLinecap="round"
         strokeWidth={theme.relay.borders.strokeMark}
       />
       <Path
         d="M16 16H28"
-        stroke={theme.relay.colors.accent}
+        stroke={accentColor ?? theme.relay.colors.accent}
         strokeLinecap="round"
         strokeWidth={theme.relay.borders.strokeMark}
       />
