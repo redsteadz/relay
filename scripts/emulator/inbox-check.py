@@ -7622,6 +7622,18 @@ VALUES
                 "rollback keeps original seed rows",
                 f"{present}/{len(old_ids)} original seed rows remain after rollback",
             )
+        upgrade_ids = seed_state.get("upgrade_archive_ids", [])
+        if upgrade_ids:
+            quoted = ",".join("'" + row_id + "'" for row_id in upgrade_ids)
+            present = self.app_sql(
+                "databases/relay-capture.db",
+                f"SELECT COUNT(*) FROM capture_archive WHERE envelope_id IN ({quoted});\n",
+            ).strip()
+            self.require(
+                present == str(len(upgrade_ids)),
+                "rollback keeps upgrade rows",
+                f"{present}/{len(upgrade_ids)} rows saved on the new build remain after rollback",
+            )
         inbox = self.wait_until(
             lambda candidate: candidate if "Search the inbox" in candidate and "All" in candidate else None,
             15,

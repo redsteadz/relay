@@ -264,7 +264,15 @@ case "$command" in
     [[ "$progress_max" != "0" ]] && broadcast+=(--ei progressMax "$progress_max")
     [[ "$progress_value" != "0" ]] && broadcast+=(--ei progress "$progress_value")
     [[ "$indeterminate" == "1" ]] && broadcast+=(--ez progressIndeterminate true)
-    adbd shell am broadcast "${broadcast[@]}" | tail -1
+    if [[ "$foreground_service" == "1" ]]; then
+      # Android 12+ denies startForegroundService from a background broadcast receiver, and
+      # NotificationManager.notify strips FLAG_FOREGROUND_SERVICE. Starting the fixture service
+      # from the adb shell is allowed and produces a real foreground-service notification.
+      adbd shell am start-foreground-service \
+        -n "$RELAY_FIXTURE_PACKAGE/.ForegroundPosterService" "${broadcast[@]:4}" | tail -1
+    else
+      adbd shell am broadcast "${broadcast[@]}" | tail -1
+    fi
     ;;
 
   clear-notifications)

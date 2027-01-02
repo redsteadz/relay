@@ -10,6 +10,7 @@ public final class PostNotificationReceiver extends BroadcastReceiver {
   public void onReceive(Context context, Intent intent) {
     String action = intent.getAction();
     if (NotificationPoster.ACTION_CLEAR.equals(action)) {
+      context.stopService(new Intent(context, ForegroundPosterService.class));
       NotificationPoster.clear(context, intent.getExtras());
       return;
     }

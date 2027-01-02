@@ -38,12 +38,18 @@ final class NotificationPoster {
     manager.createNotificationChannel(channel);
   }
 
+  static int idFor(Bundle extras) {
+    return extras.containsKey("id") ? extras.getInt("id") : (int) (System.currentTimeMillis() % 100000);
+  }
+
   static void post(Context context, Bundle extras) {
     ensureChannel(context);
     NotificationManager manager = context.getSystemService(NotificationManager.class);
     if (manager == null) return;
+    manager.notify(idFor(extras), buildNotification(context, extras));
+  }
 
-    int id = extras.containsKey("id") ? extras.getInt("id") : (int) (System.currentTimeMillis() % 100000);
+  static Notification buildNotification(Context context, Bundle extras) {
     boolean noTitle = extras.getBoolean("noTitle", false);
     boolean noText = extras.getBoolean("noText", false);
     String title = textExtra(extras, "title");
@@ -129,10 +135,7 @@ final class NotificationPoster {
       notification.extras.putCharSequence(
           Notification.EXTRA_TEMPLATE, "android.app.Notification$MediaStyle");
     }
-    if (foregroundService) {
-      notification.flags |= Notification.FLAG_FOREGROUND_SERVICE;
-    }
-    manager.notify(id, notification);
+    return notification;
   }
 
   static void clear(Context context, Bundle extras) {
