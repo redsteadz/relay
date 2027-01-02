@@ -349,6 +349,47 @@ class InboxRunner:
                 pass
         return directory
 
+    def keep_databases(self, name: str) -> list[str]:
+        """Copy both app databases and their sidecars into group evidence on failure."""
+        directory = self.out / "evidence" / self.current_group / "databases" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        saved: list[str] = []
+        for db_path, label in (
+            ("databases/relay-capture.db", "relay-capture.db"),
+            ("files/SQLite/relay-local.db", "relay-local.db"),
+        ):
+            absolute = f"/data/data/{PACKAGE}/{db_path}"
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                target = directory / f"{label}{suffix}"
+                data: bytes | None = None
+                for cat_cmd in (
+                    f"cat '{absolute}{suffix}'",
+                    f"run-as {PACKAGE} cat {db_path}{suffix}",
+                ):
+                    try:
+                        result = subprocess.run(
+                            ["adb", "-s", SERIAL, "exec-out", cat_cmd],
+                            capture_output=True,
+                            timeout=60,
+                        )
+                    except Exception:
+                        continue
+                    if result.returncode == 0 and result.stdout:
+                        data = result.stdout
+                        break
+                if data:
+                    target.write_bytes(data)
+                    saved.append(str(target))
+        (directory / "README.txt").write_text(
+            f"Copied from /data/data/{PACKAGE}/databases/relay-capture.db* and "
+            f"files/SQLite/relay-local.db* with adb exec-out after the failure.\n",
+            encoding="utf-8",
+        )
+        self.log(
+            f"kept databases for {self.current_group}: {[Path(path).name for path in saved]}"
+        )
+        return saved
+
     @staticmethod
     def _rgb(color: str) -> tuple[int, int, int]:
         return (int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16))
@@ -683,6 +724,29 @@ class InboxRunner:
     def new_ids(self, before: set[str]) -> list[dict[str, str]]:
         return [row for row in self.db_rows() if row["id"] not in before]
 
+    def archive_item_info(self, archive_ids: list[str]) -> dict[str, dict[str, list[str]]]:
+        """Map archive row ids to source app ids and subjects (notification titles)."""
+        if not archive_ids:
+            return {}
+        quoted = ",".join("'" + archive_id.replace("'", "''") + "'" for archive_id in archive_ids)
+        out = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT archive_id || '|' || COALESCE(application_id, '') || '|' || "
+            f"COALESCE(subject, '') FROM source_items WHERE archive_id IN ({quoted});\n",
+        )
+        info: dict[str, dict[str, list[str]]] = {}
+        for line in out.splitlines():
+            parts = line.split("|", 2)
+            if len(parts) != 3:
+                continue
+            archive_id, app, subject = parts
+            entry = info.setdefault(archive_id, {"apps": [], "titles": []})
+            if app and app not in entry["apps"]:
+                entry["apps"].append(app)
+            if subject and subject not in entry["titles"]:
+                entry["titles"].append(subject)
+        return info
+
     def archive_row_sources(self, archive_ids: list[str]) -> str:
         """Describe archive rows by source app for all-app delete/rebind failure details."""
         if not archive_ids:
@@ -1004,10 +1068,14 @@ class InboxRunner:
         except CheckFailure as error:
             self.failures.append(f"{name}: {error}")
             self.log(f"FAIL {name}: {error}")
+            if name == "coldwake-burst":
+                self.keep_databases("failure-coldwake-burst")
             self.snapshot(f"failure-{name}", include_full_logcat=True)
         except Exception as error:  # noqa: BLE001 - record any harness crash with evidence
             self.failures.append(f"{name}: harness error: {error!r}")
             self.log(f"FAIL {name}: harness error: {error!r}")
+            if name == "coldwake-burst":
+                self.keep_databases("failure-coldwake-burst-harness")
             self.snapshot(f"failure-{name}-harness", include_full_logcat=True)
         finally:
             self.record_new_crashes(name, baseline)
@@ -8491,15 +8559,93 @@ VALUES
                 "--text",
                 f"BURSTWAKE burst message {index + 1}",
             )
-        created = self.wait_new_archive_rows(before, 10, timeout=25)
-        self.check(
-            len(created) >= 10,
-            "burst of 10 notifications captured while process killed",
-            f"captured {len(created)} new archive rows (expected 10); ids={[row['id'] for row in created]}",
+        # Android adds its own auto group summary (group_summary=1) to a burst. Only the 10 real
+        # fixture rows (group_summary=0) whose titles are "Burst cold wake 1".."10" are targets.
+        expected_titles = [f"Burst cold wake {index + 1}" for index in range(10)]
+        expected_set = set(expected_titles)
+        deadline = time.time() + 30.0
+        all_new: list[dict[str, str]] = []
+        item_info: dict[str, dict[str, list[str]]] = {}
+        targets: list[dict[str, str]] = []
+        while time.time() < deadline:
+            all_new = self.new_ids(before)
+            item_info = self.archive_item_info([row["id"] for row in all_new])
+            fixture_real: list[dict[str, str]] = []
+            for row in all_new:
+                info = item_info.get(row["id"], {"apps": [], "titles": []})
+                if (
+                    row["group_summary"] == "0"
+                    and FIXTURE_PACKAGE in info["apps"]
+                    and any(title in expected_set for title in info["titles"])
+                ):
+                    fixture_real.append(row)
+            seen = {
+                title
+                for row in fixture_real
+                for title in item_info.get(row["id"], {}).get("titles", [])
+                if title in expected_set
+            }
+            if seen == expected_set:
+                targets = fixture_real
+                break
+            time.sleep(0.5)
+        new_row_log = []
+        for row in all_new:
+            info = item_info.get(row["id"], {"apps": [], "titles": []})
+            new_row_log.append(
+                {
+                    "id": row["id"],
+                    "title": "; ".join(info["titles"]),
+                    "group_summary": row["group_summary"],
+                    "apps": info["apps"],
+                    "captured_at": row["captured_at"],
+                    "kind": row["kind"],
+                }
+            )
+        self.write_group_log(
+            "coldwake-burst-new-rows.txt",
+            "\n".join(json.dumps(entry, ensure_ascii=False) for entry in new_row_log) + "\n",
         )
-        archive_ids = [row["id"] for row in created]
+        self.log(
+            "burst new archive rows: "
+            + " | ".join(
+                f"id={entry['id']} title={entry['title']!r} group_summary={entry['group_summary']}"
+                for entry in new_row_log
+            )
+        )
+        target_titles = sorted(
+            title
+            for row in targets
+            for title in item_info.get(row["id"], {}).get("titles", [])
+            if title in expected_set
+        )
+        missing_titles = sorted(expected_set - set(target_titles))
+        captured_ok = len(targets) == 10 and target_titles == sorted(expected_set)
+        self.check(
+            captured_ok,
+            "burst of 10 real notifications captured while process killed",
+            f"captured {len(targets)} of 10 real fixture rows (group_summary=0, titles 1..10); "
+            f"missing={missing_titles}; new_rows={json.dumps(new_row_log, ensure_ascii=False)}",
+        )
+        archive_ids = [row["id"] for row in targets]
         result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
         result["timeline"].insert(0, f"work before burst: {baseline_work}")
+        self.write_group_log(
+            "coldwake-burst-targets.txt",
+            "\n".join(
+                json.dumps(
+                    {
+                        "id": row["id"],
+                        "title": "; ".join(item_info.get(row["id"], {}).get("titles", [])),
+                        "group_summary": row["group_summary"],
+                        "filing": result["rows"].get(row["id"], ""),
+                    },
+                    ensure_ascii=False,
+                )
+                for row in targets
+            )
+            + "\n",
+        )
         self.finish_coldwake_evidence("coldwake-burst", result)
         filed_count = sum(
             1
@@ -8507,11 +8653,15 @@ VALUES
             if row and row.split("~")[1] == rule_id and row.split("~")[2] == "delivery"
         )
         target_count = len(result.get("target_ids", []))
+        filed_ok = captured_ok and filed_count == 10 and target_count == 10
         self.check(
-            filed_count == target_count and target_count >= 10,
-            "burst of 10 all filed by text rule without opening Relay",
-            f"filed {filed_count} of {target_count} captured (fixture rows); report={json.dumps(result['rows'])}; final work={result['final_work']}",
+            filed_ok,
+            "burst of 10 real notifications all filed by text rule without opening Relay",
+            f"filed {filed_count} of {target_count} real captured (expected 10, group_summary=0); "
+            f"report={json.dumps(result['rows'])}; final work={result['final_work']}",
         )
+        if not captured_ok or not filed_ok:
+            self.keep_databases("coldwake-burst-failure")
         self.check(
             not any("com.redsteadz.relay" in top for top in result["top_values"]),
             "Relay Activity never opened during burst",
