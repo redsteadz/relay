@@ -6923,7 +6923,20 @@ VALUES
         )
         return parts[0]
 
+    def ensure_tabbar(self) -> None:
+        """Back out of a detail screen until the bottom tab bar is visible."""
+        for _ in range(4):
+            xml = self.dump_xml()
+            if self.find_node(xml, desc="Inbox", bottom_only=True) or self.find_node(
+                xml, desc="Rules", bottom_only=True
+            ):
+                return
+            if not self.tap_desc("Go back", xml):
+                self.shell("input keyevent 4")
+            time.sleep(0.6)
+
     def open_saved_rule(self, name: str) -> str:
+        self.ensure_tabbar()
         if not self.tap_tab("Rules"):
             raise CheckFailure("Rules tab not found")
         rules_xml = self.wait_until(
