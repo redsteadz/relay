@@ -71,6 +71,16 @@ export function notificationAppChoices(
   ]);
 }
 
+export type BatterySwitchIntent = "request-exemption" | "open-app-info";
+
+/**
+ * The Run in background switch is owned by Android, so turning it on asks for the exemption and
+ * turning it off opens Relay's App info page, where the exemption can actually be withdrawn.
+ */
+export function batterySwitchIntent(next: boolean): BatterySwitchIntent {
+  return next ? "request-exemption" : "open-app-info";
+}
+
 /** The turned-off list after one app is turned on or off. */
 export function setAppCaptureEnabled(
   disabled: readonly string[],

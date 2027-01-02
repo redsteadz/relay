@@ -11,10 +11,12 @@ import {
   smsDisclosure,
 } from "@/features/device-capture/models/sourceCatalog";
 import { SourceConsentDialog } from "@/features/device-capture/components/source/SourceConsentDialog";
+import { openAppInfoSettings } from "@/lib/app-settings";
 import { demoModeEnabled } from "@/lib/demo/mode";
 import { useRelayTheme } from "@/theme";
 
 import {
+  batterySwitchIntent,
   notificationAccessStatus,
   notificationAppChoices,
   notificationAppsCountLabel,
@@ -120,8 +122,13 @@ export function SettingsCaptureCard() {
               disabled={battery.checking}
               icon="lightning-bolt-outline"
               onValueChange={(next) => {
-                if (next) void battery.openPrompt();
-                else void battery.refresh();
+                if (batterySwitchIntent(next) === "request-exemption") {
+                  void battery.openPrompt();
+                } else if (Platform.OS === "android") {
+                  void openAppInfoSettings();
+                } else {
+                  void battery.refresh();
+                }
               }}
               subtitle={battery.problem === "read" ? "Could not check" : undefined}
               title="Run in background"

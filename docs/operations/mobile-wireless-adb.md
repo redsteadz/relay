@@ -1,7 +1,7 @@
 ---
 status: accepted
 owner: mobile
-last_verified: 2026-10-31
+last_verified: 2027-01-02
 ---
 
 # Mobile Wireless ADB
@@ -35,9 +35,10 @@ corepack pnpm --filter @relay/mobile android:development:local
 ```
 
 The command regenerates the ignored Android project, installs the development APK, and starts Metro.
-In Relay, open **Sources**, choose allowed applications, confirm the disclosure, continue to Android
-notification access, enable Relay, and turn off **Pause notification capture**. New matching
-notifications appear only in the secure local queue and are not uploaded without a real session.
+In Relay's setup screen, allow **Read notifications** in Android's notification access settings and
+return, then continue. Every app is captured unless turned off under **Settings > Apps**, and
+**Settings > Notification access** shows the current grant state. New matching notifications appear
+only in the secure local queue and are not uploaded without a real session.
 
 ## Run Sideload SMS Diagnostics
 
@@ -53,11 +54,11 @@ When ADB lists more than one target, append the exact ADB serial. The runner ass
 corepack pnpm --filter @relay/mobile android:sideload:local -- DYMN7DO7FQRCDQMV
 ```
 
-The sideload debug runtime opens without authentication but retains every SMS consent gate. In
-**Sources > Android SMS**, choose at least one contact, review the selected contact list, confirm the
-disclosure, tap **Grant access and sync** in the review dialog, and approve Android's SMS permission.
-Matching inbox messages appear in **Encrypted SMS queue**. Nothing is uploaded in local diagnostic
-mode.
+The sideload debug runtime opens without authentication but retains every SMS consent gate. On the
+Android SMS source screen (`/sources/sms`), choose at least one contact, review the selected contact
+list, confirm the disclosure, tap **Grant access and sync** in the review dialog, and approve
+Android's SMS permission. Once used, SMS capture appears as **Settings > Texts**. Matching inbox
+messages appear in the encrypted **SMS queue**. Nothing is uploaded in local diagnostic mode.
 
 The runner uses Expo Continuous Native Generation with `prebuild --clean` every time it switches
 variants. This prevents SMS permissions or background components from leaking into a later
@@ -81,8 +82,9 @@ adb reverse tcp:3000 tcp:3000
 adb reverse tcp:55321 tcp:55321
 ```
 
-Never inspect notification or SMS bodies through logs. The Sources screen is the approved local
-preview surface and protects recent-task and screenshot output while previews are visible.
+Never inspect notification or SMS bodies through logs. The source screens and their queues
+(`/sources/*`) are the approved local preview surfaces and protect recent-task and screenshot output
+with `FLAG_SECURE` while a queue is visible.
 
 ## Linux Workstation
 

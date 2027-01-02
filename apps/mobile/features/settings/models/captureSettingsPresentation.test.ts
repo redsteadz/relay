@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { DeviceCapabilities, SelectableNotificationApp } from "@/modules/relay-device-ingress";
 
 import {
+  batterySwitchIntent,
   notificationAccessStatus,
   notificationAppChoices,
   notificationAppsCountLabel,
@@ -68,6 +69,13 @@ describe("notification access row", () => {
     expect(notificationAccessStatus(capabilities({ platform: "ios" }), false).state).toBe(
       "unavailable",
     );
+  });
+});
+
+describe("run in background switch", () => {
+  it("asks Android when turned on and opens Relay's App info page when turned off", () => {
+    expect(batterySwitchIntent(true)).toBe("request-exemption");
+    expect(batterySwitchIntent(false)).toBe("open-app-info");
   });
 });
 

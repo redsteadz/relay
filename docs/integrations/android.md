@@ -160,10 +160,11 @@ encrypted archive fills whether or not Relay is running, but `syncDeviceCaptures
 and on `AppState` becoming `active`. Delivery now also runs from a WorkManager-backed headless
 JavaScript task
 (`expo-background-task`) calling the same `syncDeviceCaptures`, so there is one upload path with two
-triggers. It is opt-in, described on the Sources screen, and unregistered rather than short-circuited
-when switched off. WorkManager's floor is a fifteen-minute inexact interval and Doze stretches it
-further, so the promise is delivery without opening the app, never immediate delivery. A background
-run with no session records that and stops rather than retrying. Relay runs no foreground service.
+triggers. It is opt-in, with its switch on the legacy notification source screen
+(`/sources/notifications`), and unregistered rather than short-circuited when switched off.
+WorkManager's floor is a fifteen-minute inexact interval and Doze stretches it further, so the
+promise is delivery without opening the app, never immediate delivery. A background run with no
+session records that and stops rather than retrying. Relay runs no foreground service.
 See [ADR-0018](../decisions/0018-background-capture-delivery.md). Relay asks for a
 battery-optimization exemption through the "Run in background" switch described under
 [Running In The Background](#running-in-the-background); declining it never blocks saving rules or
@@ -331,12 +332,13 @@ permission; sideload/local-only builds are unaffected. See
 
 ## Sideload SMS Capture
 
-SMS capture is capability-driven and inbox-only. The Sources screen reports the build variant,
-whether the APK actually declares both SMS permissions, whether Android currently grants both, the
-capture pause state, exact sender allowlist, and encrypted SMS queue count. Relay shows a persistent
-disclosure before its consent checkbox and permission action. It configures capture as paused before
-opening Android's runtime prompt without flipping the visible user control, and enables it only if
-both permissions are granted. Capability refreshes are ordered so a stale pre-permission snapshot
+SMS capture is capability-driven and inbox-only. The legacy Android SMS source screen
+(`/sources/sms`) reports the build variant, whether the APK actually declares both SMS permissions,
+whether Android currently grants both, the capture pause state, exact sender allowlist, and
+encrypted SMS queue count; Settings shows the Texts switch only once SMS capture has been used.
+Relay shows a persistent disclosure before its consent checkbox and permission action. It configures
+capture as paused before opening Android's runtime prompt without flipping the visible user control,
+and enables it only if both permissions are granted. Capability refreshes are ordered so a stale pre-permission snapshot
 cannot turn the pause control back on after a successful enable.
 
 Relay queries only `Telephony.Sms.Inbox.CONTENT_URI` and allowlists the `_ID`, `ADDRESS`, `BODY`, and

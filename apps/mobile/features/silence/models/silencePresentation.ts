@@ -237,8 +237,7 @@ export function capabilityNotice(capabilities: { notificationListener: boolean }
 } {
   if (!capabilities.notificationListener) {
     return {
-      detail:
-        "Relay needs notification access before it can watch anything. Grant it on the Sources screen.",
+      detail: "Relay needs notification access before it can watch anything. Grant it in Settings.",
       tone: "warning",
     };
   }
