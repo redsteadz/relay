@@ -360,6 +360,7 @@ class Timing:
     def run_case(self, state: str, permission: str):
         case = f"{state}-{permission}"
         self.log(f"=== case {case}: state={state} permission={permission} ===")
+        self.screen_on()
         self.unforce_idle()
         self.set_bucket("active")
         self.set_battery_exempt(permission == "on")
