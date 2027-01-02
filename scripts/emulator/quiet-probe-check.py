@@ -126,7 +126,9 @@ class Harness:
         )
         self.sleep(0.45)
 
-    def probe_control(self, a=None, b=None, c=None, quiet=None, delay=None, clear_events=False):
+    def probe_control(
+        self, a=None, b=None, c=None, quiet=None, delay=None, hold=None, decide=None, clear_events=False
+    ):
         parts = [
             f"am broadcast -n {PROBE_CTRL} -a {PROBE_PKG}.CONTROL",
         ]
@@ -140,22 +142,26 @@ class Harness:
             parts.append(f"--ez quiet {'true' if quiet else 'false'}")
         if delay is not None:
             parts.append(f"--es delay {shlex.quote(str(delay))}")
+        if hold is not None:
+            parts.append(f"--es hold {shlex.quote(str(hold))}")
+        if decide is not None:
+            parts.append(f"--es decide {shlex.quote(str(decide))}")
         if clear_events:
             parts.append("--ez clear_events true")
         parts.append(">/dev/null 2>&1")
         self.sh(" ".join(parts))
         self.sleep(0.45)
 
-    def set_method(self, method: str | None, delay=None):
+    def set_method(self, method: str | None, delay=None, hold=None, decide=None):
         """Configure probe: 'A', 'B', 'C', or None (off). Keeps quiet default true."""
         if method == "A":
-            self.probe_control(a=True, b=False, c=False, quiet=True, delay=delay)
+            self.probe_control(a=True, b=False, c=False, quiet=True, delay=delay, hold=hold, decide=decide)
         elif method == "B":
-            self.probe_control(a=False, b=True, c=False, quiet=True, delay=delay)
+            self.probe_control(a=False, b=True, c=False, quiet=True, delay=delay, hold=hold, decide=decide)
         elif method == "C":
-            self.probe_control(a=False, b=False, c=True, quiet=True, delay=delay)
+            self.probe_control(a=False, b=False, c=True, quiet=True, delay=delay, hold=hold, decide=decide)
         else:
-            self.probe_control(a=False, b=False, c=False)
+            self.probe_control(a=False, b=False, c=False, hold=hold, decide=decide)
 
     def set_quiet(self, quiet: bool):
         """Set the probe's default decision explicitly (do not rely on title markers)."""
@@ -428,6 +434,51 @@ class Harness:
                 }
             )
         return items
+
+    def heads_up_binder_events(self, key_hint, since_ms=None):
+        """Parse the SystemUI NotifHeadsUpLog buffer for this key.
+
+        Any `HeadsUpViewBinder: start binding` (even if aborted) is a near miss on arrival.
+        Also records show/abort/removed lines where available.
+        """
+        out = self.sh("dumpsys activity service com.android.systemui")
+        events = []
+        seen = set()
+        for line in out.splitlines():
+            if key_hint not in line:
+                continue
+            if not any(
+                tag in line
+                for tag in (
+                    "HeadsUpViewBinder:",
+                    "HeadsUpManager: show notification",
+                    "HeadsUpManager: notification removed",
+                )
+            ):
+                continue
+            tm = re.match(r"^\s*(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+", line)
+            if not tm:
+                continue
+            tms = self.parse_vib_time(tm.group(1), self.year)
+            if since_ms is not None and tms < since_ms - 1000:
+                continue
+            key = (tms, line.strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            if "HeadsUpViewBinder: start binding" in line:
+                kind = "start_binding"
+            elif "HeadsUpViewBinder: aborted" in line:
+                kind = "aborted"
+            elif "HeadsUpManager: show notification" in line:
+                kind = "show_notification"
+            elif "HeadsUpManager: notification removed" in line:
+                kind = "removed"
+            else:
+                kind = "other"
+            events.append({"time_ms": tms, "kind": kind, "raw": line.strip()})
+        events.sort(key=lambda e: e["time_ms"])
+        return events
 
     def sysui_heads_up(self, keys, since_ms=None):
         if not keys:
@@ -874,6 +925,8 @@ def main():
             q6(h)
         if "q7" in groups:
             q7(h)
+        if "q8" in groups:
+            q8(h)
         h.log("run finished")
     except Exception as e:
         import traceback
@@ -2005,6 +2058,351 @@ def q7(h: Harness):
                 pass
         h.record(rec)
         h.ensure_clean()
+
+def _q8_events_since_clear(h):
+    events_all = h.read_probe_events()
+    idx = 0
+    for i, ev in enumerate(events_all):
+        if ev.get("event") == "events_cleared":
+            idx = i + 1
+    return events_all[idx:]
+
+
+def _q8_collect_trigger(h, env, case, decision, title, text, wait_after, role="test"):
+    """Post one sender notification and collect probe, audio, vibration, heads-up and binder evidence."""
+    play_before, focus_before, vib_before = h.prep_trigger()
+    nid = h.next_id()
+    key_hint = f"0|{SENDER_PKG}|{nid}|null|"
+    post_host = h.now_ms()
+    h.sender_post("message_high", nid, title, text)
+    post_info = h.read_sender_line(nid, timeout=2.0)
+    post_wall = post_info["wallMs"] if post_info else post_host
+    started = time.monotonic()
+    time.sleep(wait_after)
+    elapsed = time.monotonic() - started
+    play_after, focus_after = h.audio_sections()
+    vib_after = h.vibrator_lines()
+    play_new = new_lines(play_before, play_after)
+    focus_new = new_lines(focus_before, focus_after)
+    vib_new = new_lines(vib_before, vib_after)
+    starts, focus_req = h.parse_audio_diff(play_new, focus_new)
+    vib_entries = h.parse_vib_diff(vib_new)
+    first_start = min(starts, key=lambda s: s["time_ms"]) if starts else None
+    heads = h.heads_up_from_logcat(post_wall)
+    binder = h.heads_up_binder_events(key_hint, since_ms=post_wall)
+    events = _q8_events_since_clear(h)
+    st_after = h.notification_state(wait_shade_id=key_hint)
+    for ev in events:
+        if "wallMs" in ev and post_wall:
+            ev["offset_from_post_ms"] = ev["wallMs"] - post_wall
+    for b in binder:
+        b["offset_from_post_ms"] = b["time_ms"] - post_wall
+
+    def first_event(name, **filters):
+        for ev in events:
+            if ev.get("event") != name:
+                continue
+            if all(str(ev.get(k)) == str(v) for k, v in filters.items()):
+                return ev
+        return None
+
+    received_ev = first_event("received")
+    hold_ev = first_event("hold")
+    snoozed_evs = [e for e in events if e.get("event") == "snoozed_check"]
+    snz_hold = next((e for e in snoozed_evs if e.get("phase") == "hold"), None)
+    decision_ev = first_event("decision")
+    early_finish = first_event("early_finish")
+    early_quiet = first_event("early_quiet")
+    returned_ev = first_event("returned")
+    mute_ev = first_event("mute")
+    ring_ev = first_event("ring")
+    expected_return = None
+    if hold_ev and hold_ev.get("returnAtWallMs"):
+        try:
+            expected_return = int(hold_ev["returnAtWallMs"])
+        except Exception:
+            expected_return = None
+    actual_return = None
+    if returned_ev and returned_ev.get("actualReturnAtWallMs"):
+        try:
+            actual_return = int(returned_ev["actualReturnAtWallMs"])
+        except Exception:
+            actual_return = None
+    split_ms = (actual_return - 50) if actual_return else post_wall + 1000
+    arrival_binder = [b for b in binder if b["time_ms"] < split_ms]
+    return_binder = [b for b in binder if b["time_ms"] >= split_ms]
+    arrival_starts = [b for b in arrival_binder if b["kind"] == "start_binding"]
+    return_starts = [b for b in return_binder if b["kind"] == "start_binding"]
+    arrival_show = [b for b in arrival_binder if b["kind"] == "show_notification"]
+    return_show = [b for b in return_binder if b["kind"] == "show_notification"]
+    hold_wall = hold_ev["wallMs"] if hold_ev else None
+    first_arrival_start = arrival_starts[0] if arrival_starts else None
+    first_return_start = return_starts[0] if return_starts else None
+    heads_before_return = [
+        x for x in heads if x.get("state") == 1 and x["time_ms"] < split_ms
+    ]
+    heads_after_return = [
+        x for x in heads if x.get("state") == 1 and x["time_ms"] >= split_ms
+    ]
+    rec = {
+        "case": case,
+        "group": "q8-baseline" if role == "baseline" else "q8",
+        "role": role,
+        "env": env,
+        "decision_label": decision,
+        "id": nid,
+        "key": key_hint,
+        "title": title,
+        "text": text,
+        "post": post_info or {"raw": None, "wallMs": post_host, "source": "host_fallback"},
+        "post_wall_ms": post_wall,
+        "post_fallback": post_info is None,
+        "wait_after_s": wait_after,
+        "elapsed_wait_s": round(elapsed, 3),
+        "probe_events": events,
+        "binder_events": binder,
+        "arrival_binder": arrival_binder,
+        "return_binder": return_binder,
+        "received_wall_offset_ms": (
+            received_ev["wallMs"] - post_wall if received_ev else None
+        ),
+        "hold_wall_offset_ms": hold_wall - post_wall if hold_wall else None,
+        "hold_return_at_wall_ms": expected_return,
+        "snoozed_check_hold_offset_ms": (
+            snz_hold["wallMs"] - post_wall if snz_hold else None
+        ),
+        "snoozed_check_hold": (snz_hold.get("snoozed") if snz_hold else None),
+        "decision_wall_offset_ms": (
+            decision_ev["wallMs"] - post_wall if decision_ev else None
+        ),
+        "decision_value": decision_ev.get("decision") if decision_ev else None,
+        "decision_phase": decision_ev.get("phase") if decision_ev else None,
+        "early_finish_offset_ms": (
+            early_finish["wallMs"] - post_wall if early_finish else None
+        ),
+        "early_finish_accepted": (
+            early_finish.get("accepted") if early_finish else None
+        ),
+        "early_quiet_offset_ms": (
+            early_quiet["wallMs"] - post_wall if early_quiet else None
+        ),
+        "early_quiet_accepted": (
+            early_quiet.get("accepted") if early_quiet else None
+        ),
+        "returned_wall_offset_ms": (
+            returned_ev["wallMs"] - post_wall if returned_ev else None
+        ),
+        "returned_actual_wall_ms": actual_return,
+        "returned_lateness_ms": (
+            int(returned_ev.get("latenessMs", 0)) if returned_ev else None
+        ),
+        "returned_content_matches_decision": (
+            returned_ev.get("content_matches_decision") if returned_ev else None
+        ),
+        "mute_event": bool(mute_ev),
+        "ring_event": bool(ring_ev),
+        "ring_wall_offset_ms": ring_ev["wallMs"] - post_wall if ring_ev else None,
+        "audio_started": bool(first_start),
+        "audio_first_start_offset_ms": (
+            first_start["time_ms"] - post_wall if first_start else None
+        ),
+        "vibrated": bool(vib_entries),
+        "vib_entries_count": len(vib_entries),
+        "heads_up_shown_event": any(x.get("state") == 1 for x in heads),
+        "heads_up_shown_before_return": bool(heads_before_return),
+        "heads_up_shown_at_return": bool(heads_after_return),
+        "heads_up_first_offset_ms": (
+            min(x["time_ms"] for x in heads if x.get("state") == 1) - post_wall
+            if any(x.get("state") == 1 for x in heads)
+            else None
+        ),
+        "arrival_start_binding_count": len(arrival_starts),
+        "arrival_start_binding_offsets_ms": [
+            b["time_ms"] - post_wall for b in arrival_starts
+        ],
+        "arrival_first_start_binding_offset_ms": (
+            first_arrival_start["time_ms"] - post_wall if first_arrival_start else None
+        ),
+        "arrival_gap_banner_minus_hold_ms": (
+            first_arrival_start["time_ms"] - hold_wall
+            if first_arrival_start and hold_wall
+            else None
+        ),
+        "near_miss_arrival_start_binding": bool(arrival_starts),
+        "arrival_show_notification_count": len(arrival_show),
+        "return_start_binding_count": len(return_starts),
+        "return_start_binding_offsets_from_post_ms": [
+            b["time_ms"] - post_wall for b in return_starts
+        ],
+        "return_start_binding_offsets_from_return_ms": (
+            [b["time_ms"] - actual_return for b in return_starts] if actual_return else None
+        ),
+        "return_gap_banner_minus_return_ms": (
+            first_return_start["time_ms"] - actual_return
+            if first_return_start and actual_return
+            else None
+        ),
+        "return_show_notification_count": len(return_show),
+        "banner_at_arrival_failure": bool(arrival_starts or heads_before_return),
+        "shade_sender_present": any(key_hint in k for k in st_after.get("shade_keys", [])),
+    }
+    return rec
+
+
+def q8(h: Harness):
+    """Probe v6 method C: 50 idle + 50 under CPU load, screen on, hold 5 s decide 1 s.
+
+    Alternates quiet/allow (25 each per env). Records the hide offset, every SystemUI
+    HeadsUpViewBinder start (near miss on arrival), actual banner state, and return behavior.
+    Also runs a small unheld baseline per env for the typical arrival->banner onset.
+    """
+    envs = [e.strip() for e in os.environ.get("QUIET_Q8_ENVS", "idle,loaded").split(",") if e.strip()]
+    counts = {
+        "idle": int(os.environ.get("QUIET_Q8_IDLE", "50")),
+        "loaded": int(os.environ.get("QUIET_Q8_LOADED", "50")),
+    }
+    baseline_n = int(os.environ.get("QUIET_Q8_BASELINE", "5"))
+    hold_s = os.environ.get("QUIET_Q8_HOLD", "5")
+    decide_s = os.environ.get("QUIET_Q8_DECIDE", "1")
+    wait_after = float(os.environ.get("QUIET_Q8_WAIT", "2.2"))
+    h.log(f"=== Q8 probe 50+50 method C hold={hold_s} decide={decide_s} envs={envs} ===")
+    h.screen_setup("on_unlocked")
+    h.press_home()
+    cores = h.sh_q("nproc") or "4"
+    try:
+        cores_n = int(cores)
+    except Exception:
+        cores_n = 4
+
+    for env in envs:
+        n = counts.get(env, 50)
+        load_procs = []
+        if env == "loaded":
+            workers = max(2, cores_n)
+            h.add_state(
+                f"q8-load-start",
+                env=env,
+                cores=cores_n,
+                workers=workers,
+                loadavg_before=h.sh_q("cat /proc/loadavg"),
+            )
+            for _ in range(workers):
+                load_procs.append(
+                    subprocess.Popen(
+                        ADB + ["shell", "while :; do :; done"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+            time.sleep(1.0)
+            h.log(
+                f"q8 loaded env: workers={workers} cores={cores_n} loadavg={h.sh_q('cat /proc/loadavg')}"
+            )
+            h.add_state(
+                "q8-load-running",
+                env=env,
+                workers=workers,
+                cores=cores_n,
+                loadavg=h.sh_q("cat /proc/loadavg"),
+            )
+        try:
+            # Baselines: probe methods off, same sender/screen, unheld banner onset.
+            if baseline_n > 0:
+                h.ensure_clean()
+                h.screen_setup("on_unlocked")
+                h.set_method(None, hold="0", decide="0")
+                h.sleep(0.4)
+                for i in range(1, baseline_n + 1):
+                    rec = _q8_collect_trigger(
+                        h,
+                        env,
+                        f"q8-baseline-{env}-r{i}",
+                        "allow",
+                        f"Q8 baseline {env} r{i}",
+                        f"q8 baseline {env} unheld r{i}",
+                        1.1,
+                        role="baseline",
+                    )
+                    h.record(rec)
+                    h.log(
+                        f"q8 baseline {env} r{i}: binder_start_offset="
+                        f"{rec['arrival_first_start_binding_offset_ms']} "
+                        f"heads_up={rec['heads_up_first_offset_ms']} "
+                        f"loadavg={h.sh_q('cat /proc/loadavg')}"
+                    )
+            # Test runs: method C with separated hold and decide.
+            h.set_method("C", hold=hold_s, decide=decide_s)
+            h.sleep(0.5)
+            for rep in range(1, n + 1):
+                decision = "quiet" if rep % 2 == 1 else "allow"
+                h.set_quiet(decision == "quiet")
+                rec = _q8_collect_trigger(
+                    h,
+                    env,
+                    f"q8-{env}-r{rep}-{decision}",
+                    decision,
+                    f"Q8 {env} {decision} r{rep}",
+                    f"q8 {env} {decision} rep {rep}",
+                    wait_after,
+                    role="test",
+                )
+                rec["rep"] = rep
+                rec["cores"] = cores_n
+                rec["loadavg"] = h.sh_q("cat /proc/loadavg")
+                if rec["post_wall_ms"]:
+                    rec["offset_hold_from_post_ms"] = rec["hold_wall_offset_ms"]
+                if rec.get("early_finish_offset_ms") is not None:
+                    rec["hold_to_early_finish_ms"] = (
+                        rec["early_finish_offset_ms"] - rec["hold_wall_offset_ms"]
+                        if rec["hold_wall_offset_ms"] is not None
+                        else None
+                    )
+                if rec.get("early_quiet_offset_ms") is not None:
+                    rec["hold_to_early_quiet_ms"] = (
+                        rec["early_quiet_offset_ms"] - rec["hold_wall_offset_ms"]
+                        if rec["hold_wall_offset_ms"] is not None
+                        else None
+                    )
+                h.record(rec)
+                h.log(
+                    f"q8 {env} r{rep} {decision}: "
+                    f"recv={rec['received_wall_offset_ms']} hold={rec['hold_wall_offset_ms']} "
+                    f"snoozed={rec['snoozed_check_hold_offset_ms']} "
+                    f"arr_heads={rec['heads_up_first_offset_ms']} "
+                    f"arr_start_bind={rec['arrival_first_start_binding_offset_ms']} "
+                    f"gap={rec['arrival_gap_banner_minus_hold_ms']} "
+                    f"near_miss={rec['near_miss_arrival_start_binding']} "
+                    f"ret={rec['returned_wall_offset_ms']} "
+                    f"ret_late={rec['returned_lateness_ms']} "
+                    f"ret_start_bind={rec['return_start_binding_offsets_from_return_ms']} "
+                    f"ring={rec['ring_event']} audio={rec['audio_started']} vib={rec['vibrated']} "
+                    f"loadavg={rec['loadavg']}"
+                )
+        finally:
+            for p in load_procs:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            time.sleep(0.4)
+            for p in load_procs:
+                if p.poll() is None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            h.sh("pkill -f 'while :;[ ]do :; done' >/dev/null 2>&1")
+            time.sleep(0.8)
+            if env == "loaded":
+                h.add_state(
+                    "q8-load-stopped",
+                    env=env,
+                    loadavg=h.sh_q("cat /proc/loadavg"),
+                    survivors=len(load_procs),
+                )
+                h.log(f"q8 loaded env stopped: loadavg={h.sh_q('cat /proc/loadavg')}")
+        h.ensure_clean()
+
 
 if __name__ == "__main__":
     main()
