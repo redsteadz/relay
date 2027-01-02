@@ -5944,7 +5944,9 @@ VALUES
             raise CheckFailure("Delete all data dialog did not open")
         for phrase, name in (
             ("across every profile", "dialog names every profile"),
-            ("It also clears the apps you chose to save from, so Relay stops saving new messages.", "dialog warns chosen apps are cleared"),
+            ("Your app choices stay", "dialog says app choices stay"),
+            ("new notifications keep being saved unless saving is paused", "dialog says saving continues unless paused"),
+            ("SMS capture stops until you choose contacts again", "dialog says SMS capture stops until contacts are chosen"),
             ("It cannot be undone.", "dialog warns it cannot be undone"),
             ("Type DELETE to confirm", "dialog asks to type DELETE"),
             ("Cancel", "dialog has Cancel"),
@@ -5974,14 +5976,14 @@ VALUES
                 self.snapshot("delete-button-miss", include_full_logcat=True)
                 raise CheckFailure("Delete everything button not found after typing DELETE")
         success = self.wait_text_with_scroll(
-            "Deleted everything Relay saved on this phone. Chosen apps were cleared, so Relay stopped saving.",
+            "Deleted everything Relay saved on this phone. Your app choices were kept.",
             timeout=15,
         )
         self.require(
             "Deleted everything Relay saved on this phone" in success
-            and "Chosen apps were cleared, so Relay stopped saving." in success,
+            and "Your app choices were kept." in success,
             "delete success copy",
-            "success message says everything was deleted, chosen apps cleared, Relay stopped saving",
+            "success message says everything was deleted and app choices were kept",
         )
         self.snapshot("delete-success")
         prefs = self.sanitized_prefs()
@@ -7375,22 +7377,29 @@ VALUES
             "other apps still on after Delete everything",
             "second app captured after delete while fixture remains off",
         )
-        # Copy checks: the old dialog/success copy claims chosen apps are cleared and saving stops.
-        misleading_dialog = "clears the apps you chose to save from" in dialog_xml or "stops saving new messages" in dialog_xml
-        misleading_success = "Chosen apps were cleared" in (success or "")
-        self.check(
-            not misleading_dialog,
+        # Copy checks: describe what delete keeps and removes (1d8ab0b wording).
+        self.require(
+            "Your app choices stay" in dialog_xml
+            and "new notifications keep being saved unless saving is paused" in dialog_xml
+            and "SMS capture stops until you choose contacts again" in dialog_xml,
             "delete dialog copy matches kept choices",
-            "dialog does not claim the apps you chose are cleared"
-            if not misleading_dialog
-            else "dialog still says it clears the apps you chose to save from and stops saving",
+            "dialog says app choices stay, new notifications keep saving unless paused, SMS capture stops until contacts are chosen again",
+        )
+        self.require(
+            "Your app choices were kept." in (success or ""),
+            "delete success copy matches kept choices",
+            "success message says app choices were kept",
         )
         self.check(
-            not misleading_success,
-            "delete success copy matches kept choices",
-            "success message does not claim chosen apps were cleared"
-            if not misleading_success
-            else "success message still says chosen apps were cleared and saving stopped",
+            "clears the apps you chose to save from" not in dialog_xml
+            and "stops saving new messages" not in dialog_xml,
+            "delete dialog omits old misleading copy",
+            "dialog no longer claims chosen apps are cleared and saving stops",
+        )
+        self.check(
+            "Chosen apps were cleared" not in (success or ""),
+            "delete success omits old misleading copy",
+            "success message no longer claims chosen apps were cleared",
         )
         # 5. Saving an enabled rule naming the turned-off app turns it on again.
         rule_after_delete = self.create_rule_builder(
@@ -7673,78 +7682,176 @@ VALUES
         self.relaunch_inbox()
         self.snapshot("allapps-rollback-inbox")
 
-    def group_allapps_login_code(self) -> None:
-        """Post a login-code notification and report exactly what Relay saves on Android 15."""
-        self.launch_fresh_no_seed("allapps-login-code", local_pkt(2027, 1, 2, 14, 0))
+    def _login_code_case(
+        self,
+        label: str,
+        mode: str,
+        ident: int,
+        title: str,
+        text: str,
+        rule_id: str,
+    ) -> dict:
+        """Set appop/listener, post a login-code message, record saved fields and rule match."""
+        self.adb_quiet("shell", "cmd notification disallow_listener com.redsteadz.relay/.RelayNotificationListenerService")
+        self.adb_quiet(
+            "shell", f"appops set com.redsteadz.relay RECEIVE_SENSITIVE_NOTIFICATIONS {mode}"
+        )
+        self.adb_quiet("shell", "cmd notification allow_listener com.redsteadz.relay/.RelayNotificationListenerService")
+        time.sleep(2.0)
         appop = self.adb_quiet(
             "shell", "cmd appops get com.redsteadz.relay RECEIVE_SENSITIVE_NOTIFICATIONS"
         ).strip()
-        self.pass_check("relay sensitive-notification appop", f"appop at default condition: {appop!r}")
+        self.pass_check(f"login code appop ({label})", f"mode requested={mode}: {appop!r}")
+        self.relaunch_inbox()
         created = self.expect_fixture_captured(
-            2601,
-            "Your login code",
-            "482913 is your login code. Do not share it.",
-            "login code notification archived",
+            ident, title, text, f"login code notification archived ({label})"
         )
-        archive_id = created[0]["id"]
+        created_ids = ",".join("'" + row["id"] + "'" for row in created)
+        chosen = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT archive_id FROM source_items WHERE archive_id IN ({created_ids}) "
+            f"AND application_id = '{FIXTURE_PACKAGE}' ORDER BY created_at DESC, rowid DESC LIMIT 1;\n",
+        ).strip()
+        archive_id = chosen or created[0]["id"]
         time.sleep(2.0)
         fields = self.app_sql(
             "files/SQLite/relay-local.db",
             "SELECT COALESCE(subject, '') || ' | ' || COALESCE(application_id, '') || ' | ' || "
             "COALESCE(sender, '') || ' | ' || COALESCE(attributes, '') FROM source_items "
             f"WHERE archive_id = '{archive_id}' ORDER BY created_at LIMIT 1;\n",
-        )
+        ).strip()
         self.pass_check(
-            "login code saved source fields",
-            f"archive {archive_id}: {fields.strip()[:800]!r}",
+            f"login code saved source fields ({label})",
+            f"archive {archive_id}: {fields[:800]!r}",
         )
         self.relaunch_inbox()
-        inbox = self.wait_until(
-            lambda candidate: candidate
-            if "Relay Notification Fixture" in candidate
-            or "Your login code" in candidate
-            or "Sensitive notification" in candidate
-            else None,
-            15,
-            overlay=False,
+        classification = ""
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            classification = self.app_sql(
+                "files/SQLite/relay-local.db",
+                "SELECT COALESCE(c.filter_rule_id, '') || '|' || COALESCE(cat.slug, '') || '|' || "
+                "COALESCE(c.origin, '') FROM classifications c LEFT JOIN categories cat "
+                "ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+                "JOIN source_items si ON si.tenant_id = c.tenant_id AND si.id = c.source_item_id "
+                f"WHERE si.archive_id = '{archive_id}' AND c.superseded_at IS NULL;\n",
+            ).strip()
+            if classification:
+                break
+            time.sleep(0.8)
+        matched = classification == f"{rule_id}|delivery|device"
+        self.pass_check(
+            f"login code text rule match ({label})",
+            f"classification={classification!r} matched_deliveries={matched} (rule {rule_id!r})",
         )
-        if inbox is None:
-            inbox = self.dump_xml()
-        self.snapshot("allapps-login-code-inbox")
+        self.snapshot(f"allapps-login-code-{label}-inbox")
+        inbox = self.dump_xml()
         inbox_texts = sorted(
             {n.attrib.get("text", "") for n in self.nodes(inbox) if n.attrib.get("text", "")}
         )
-        self.pass_check("login code inbox visible text", " | ".join(inbox_texts)[:1200])
+        self.pass_check(f"login code inbox visible text ({label})", " | ".join(inbox_texts)[:1200])
+        detail_texts: list[str] = []
         needle = None
-        for candidate in ("Sensitive notification", "Your login code", "Relay Notification Fixture"):
+        for candidate in (title, "Sensitive notification", "Relay Notification Fixture"):
             if candidate in inbox:
                 needle = candidate
                 break
         if needle is not None:
             detail = self.open_message_detail(needle)
-            self.snapshot("allapps-login-code-detail")
+            self.relaunch_inbox()
+            time.sleep(0.5)
+            self.snapshot(f"allapps-login-code-{label}-detail")
             detail_texts = sorted(
                 {n.attrib.get("text", "") for n in self.nodes(detail) if n.attrib.get("text", "")}
             )
-            self.pass_check("login code detail visible text", " | ".join(detail_texts)[:1200])
-            (self.out / "login-code-result.json").write_text(
-                json.dumps(
-                    {
-                        "appop": appop,
-                        "archive_id": archive_id,
-                        "source_fields": fields.strip(),
-                        "inbox_texts": inbox_texts,
-                        "detail_texts": detail_texts,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
+            self.pass_check(f"login code detail visible text ({label})", " | ".join(detail_texts)[:1200])
+        return {
+            "label": label,
+            "appop_requested": mode,
+            "appop": appop,
+            "archive_id": archive_id,
+            "source_fields": fields,
+            "classification": classification,
+            "rule_matched": matched,
+            "inbox_texts": inbox_texts,
+            "detail_texts": detail_texts,
+        }
+
+    def group_allapps_login_code(self) -> None:
+        """Post a login-code message under default and allow appops and report what Relay saves and matches."""
+        self.device("clear-notifications", timeout=30)
+        time.sleep(0.6)
+        self.launch_fresh_no_seed("allapps-login-code", local_pkt(2027, 1, 2, 14, 0))
+        # Seed a deterministic text rule (the Lagoon builder only makes a semantic sentence
+        # rule, which needs a model and would not prove text matching on the captured body).
+        delivery_id = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT id FROM categories WHERE tenant_id = '{TENANT}' AND slug = 'delivery' LIMIT 1;\n",
+        ).strip()
+        rule_id = "11111111-2222-4333-8444-555555555555"
+        plan = json.dumps(
+            {
+                "schemaVersion": 1,
+                "compilerVersion": 1,
+                "intent": "body contains 482913",
+                "deterministic": {"field": "body", "operator": "contains", "value": "482913"},
+            },
+            separators=(",", ":"),
+        )
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        time.sleep(0.5)
+        self.write_app_sql(
+            "files/SQLite/relay-local.db",
+            "INSERT INTO filter_rules (tenant_id, id, series_id, version, name, intent, plan, enabled, "
+            "category_id, compiler_version, created_at, supported_predicates, unsupported_clauses) VALUES "
+            f"('{TENANT}', '{rule_id}', '{rule_id}', 1, 'Text rule 482913', 'body contains 482913', "
+            f"'{plan}', 1, '{delivery_id}', 1, '2027-01-02T14:00:00.000Z', '[]', '[]');\n",
+        )
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        time.sleep(1.5)
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';\n",
+        ).strip()
+        self.pass_check(
+            "login code text rule seeded",
+            f"rule {rule_id!r} delivery={delivery_id!r} row={rule_row[:500]!r}",
+        )
+        results = {}
+        try:
+            results["default"] = self._login_code_case(
+                "default",
+                "default",
+                2601,
+                "Your login code",
+                "482913 is your login code. Do not share it.",
+                rule_id,
             )
-        else:
-            self.pass_check(
-                "login code detail",
-                "no matching row text found in inbox; inspect snapshot allapps-login-code-inbox",
+            results["allow"] = self._login_code_case(
+                "allow",
+                "allow",
+                2602,
+                "Your sign-in code",
+                "482913 is your sign-in code. Do not share it.",
+                rule_id,
             )
+        finally:
+            self.adb_quiet("shell", "cmd notification disallow_listener com.redsteadz.relay/.RelayNotificationListenerService")
+            self.adb_quiet(
+                "shell", "appops set com.redsteadz.relay RECEIVE_SENSITIVE_NOTIFICATIONS default"
+            )
+            self.adb_quiet("shell", "cmd notification allow_listener com.redsteadz.relay/.RelayNotificationListenerService")
+            time.sleep(1.5)
+            reset_appop = self.adb_quiet(
+                "shell", "cmd appops get com.redsteadz.relay RECEIVE_SENSITIVE_NOTIFICATIONS"
+            ).strip()
+            self.pass_check("login code appop reset", f"after allow case: {reset_appop!r}")
+            results["reset_appop"] = reset_appop
+        (self.out / "login-code-result.json").write_text(
+            json.dumps(results, indent=2), encoding="utf-8"
+        )
 
     def run(self, groups: list[str]) -> int:
         mapping = {
