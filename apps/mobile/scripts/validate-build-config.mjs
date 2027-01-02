@@ -80,6 +80,18 @@ assert.equal(localOnlySideload.extra.relayLocalOnly, true);
 assert.deepEqual(localOnlySideload.android.permissions, sms.permissions);
 assert.equal(localOnlySideload.android.blockedPermissions, undefined);
 
+/** The native listener reads this meta-data; missing means hosted behaviour. */
+const LOCAL_ONLY_META_DATA = "com.redsteadz.relay.localOnly";
+function metaData(application, name) {
+  return (application["meta-data"] ?? []).find((entry) => entry.$["android:name"] === name);
+}
+const localOnlyManifest = expoConfig(buildVariants.sideload, "introspect", {
+  env: { EXPO_PUBLIC_RELAY_LOCAL_ONLY: "enabled" },
+  unset: ["EXPO_PUBLIC_SUPABASE_URL", "EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_SUPABASE_ANON_KEY"],
+})._internal.modResults.android.manifest.manifest;
+const localOnlyApplication = mainApplication(localOnlyManifest);
+assert.equal(metaData(localOnlyApplication, LOCAL_ONLY_META_DATA)?.$["android:value"], "true");
+
 for (const serverVariable of ["EXPO_PUBLIC_SUPABASE_URL", "EXPO_PUBLIC_API_URL"]) {
   const otherServerVariable =
     serverVariable === "EXPO_PUBLIC_SUPABASE_URL"
@@ -141,6 +153,7 @@ assert.equal(component(developmentApplication, "service", sms.syncServiceClass),
 
 // The generated manifest is what Android reads, so check the attribute there as well as in config.
 for (const application of [sideloadApplication, developmentApplication]) {
+  assert.equal(metaData(application, LOCAL_ONLY_META_DATA), undefined);
   assert.equal(application.$["android:allowBackup"], "false");
   // Local model servers are plain HTTP; Relay's address check (parseSemanticBaseUrl with
   // allowLocalNetwork) is what keeps public hosts on HTTPS. Without this attribute Android blocks
@@ -205,6 +218,12 @@ const sideloadEnvironment =
 assert.notEqual(sideloadEnvironment, eas.build.base.environment);
 
 assert.equal(packageJson.dependencies["expo-dev-client"], "57.0.15");
+// The expo-background-task patch only applies when Android builds that module from the patched
+// package source instead of the published AAR.
+assert.equal(
+  packageJson.expo?.autolinking?.android?.buildFromSource?.includes("expo-background-task"),
+  true,
+);
 const easPostInstall = packageJson.scripts["eas-build-post-install"];
 const workspaceDependencies = Object.entries(packageJson.dependencies)
   .filter(([, range]) => range.startsWith("workspace:"))

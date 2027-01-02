@@ -47,6 +47,7 @@ export {
   saveLocalFilterRule,
 } from "./filterRules";
 export { setLocalHidden } from "./hidden";
+export { hasLocalSortingWork } from "./sortingWork";
 export {
   ACCOUNT_IMPORT_KIND,
   completeLocalImport,

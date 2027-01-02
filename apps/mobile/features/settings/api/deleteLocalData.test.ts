@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   demoMode: false,
   notifyArchiveChanged: vi.fn(),
   prepare: vi.fn(),
+  syncLocalSortingTaskRegistration: vi.fn(),
 }));
 
 vi.mock("@/modules/relay-device-ingress", () => ({
@@ -21,6 +22,9 @@ vi.mock("@/lib/local-store", () => ({
 }));
 vi.mock("@/lib/device-semantic-config", () => ({
   clearDeviceSemanticConfig: mocks.clearDeviceModel,
+}));
+vi.mock("@/lib/background-capture-sync", () => ({
+  syncLocalSortingTaskRegistration: mocks.syncLocalSortingTaskRegistration,
 }));
 vi.mock("@/lib/archive-change-signal", () => ({
   notifyArchiveChanged: mocks.notifyArchiveChanged,
@@ -52,6 +56,7 @@ describe("deleteAllLocalData", () => {
       .sort();
     expect(modelClears).toEqual(["cleanup", "profile-a", "profile-b", "profile-c", "tenant"]);
     expect(mocks.prepare).toHaveBeenCalledWith("tenant", "cleanup", 1_000);
+    expect(mocks.syncLocalSortingTaskRegistration).toHaveBeenCalledOnce();
     expect(mocks.notifyArchiveChanged).toHaveBeenCalledWith("all");
     expect(mocks.demoClearArchive).not.toHaveBeenCalled();
   });

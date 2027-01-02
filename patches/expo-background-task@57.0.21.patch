@@ -1,0 +1,74 @@
+diff --git a/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt b/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt
+index 74c5719139a2dd00300e36af02c9b2b685bf9519..10e31436584f16b654c3abecdc88a2027b0e01f0 100644
+--- a/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt
++++ b/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt
+@@ -20,6 +20,8 @@ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.awaitAll
+ import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import java.time.Duration
+ import java.util.concurrent.TimeUnit
+@@ -43,6 +45,9 @@ object BackgroundTaskScheduler {
+   // Tracks whether in foreground
+   var inForeground: Boolean = false
+ 
++  // Serializes the check-and-enqueue so two finishing runs cannot both append a delayed worker
++  private val scheduleMutex = Mutex()
++
+   /**
+    * Call when a task is registered
+    */
+@@ -73,7 +78,12 @@ object BackgroundTaskScheduler {
+   /**
+    * Schedules the worker task to run. The worker should run periodically.
+    */
+-  private suspend fun scheduleWorker(context: Context, appScopeKey: String, cancelExisting: Boolean = true, overriddenIntervalMinutes: Long = intervalMinutes): Boolean {
++  private suspend fun scheduleWorker(context: Context, appScopeKey: String, cancelExisting: Boolean = true, overriddenIntervalMinutes: Long = intervalMinutes): Boolean =
++    scheduleMutex.withLock {
++      scheduleWorkerLocked(context, appScopeKey, cancelExisting, overriddenIntervalMinutes)
++    }
++
++  private suspend fun scheduleWorkerLocked(context: Context, appScopeKey: String, cancelExisting: Boolean, overriddenIntervalMinutes: Long): Boolean {
+     if (numberOfRegisteredTasksOfThisType == 0) {
+       Log.d(TAG, "Will not enqueue worker. No registered tasks to run.")
+       return false
+@@ -93,6 +103,14 @@ object BackgroundTaskScheduler {
+       return true
+     }
+ 
++    // A finished run appends the next delayed worker. If a delayed worker is already waiting, append
++    // nothing: each finished run would otherwise grow the chain by one more run that only drains one
++    // per interval.
++    if (!cancelExisting && hasWaitingWorker(context)) {
++      Log.d(TAG, "Worker is already waiting, skipping append.")
++      return true
++    }
++
+     // Stop the current worker (if any)
+     if (cancelExisting) {
+       stopWorker(context)
+@@ -252,6 +270,21 @@ object BackgroundTaskScheduler {
+     }
+   }
+ 
++  /**
++   * True when the unique chain already has a delayed worker waiting to run.
++   */
++  private suspend fun hasWaitingWorker(context: Context): Boolean {
++    val workManager = WorkManager.getInstance(context)
++    return try {
++      workManager.getWorkInfosForUniqueWork(WORKER_IDENTIFIER).await().any {
++        it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED
++      }
++    } catch (e: Exception) {
++      Log.d(TAG, "Calling getWorkInfosForUniqueWork failed with error " + e.message)
++      false
++    }
++  }
++
+   /**
+    * Returns the worker info object from the WorkManager if the worker has been
+    * registered, otherwise returns null

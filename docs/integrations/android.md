@@ -462,11 +462,13 @@ exactly `enabled`; builds without
 it behave as before. `app.config.ts` fails the build when the flag is on and either
 `EXPO_PUBLIC_SUPABASE_URL` or `EXPO_PUBLIC_API_URL` is set to a non-empty value, so a local-only APK
 carries no Supabase or Relay API address. Use the `sideload` variant to keep SMS permissions; the
-permission-free `development` variant still omits them. Local-only builds never register the
-background delivery task (`relay.background-capture-sync`); on launch they unregister it if an
-earlier build left it registered, even when the stored preference says enabled.
-`EXPO_PUBLIC_RELAY_LOCAL_DIAGNOSTICS=disabled` still forces the authenticated release path even if
-the local-only flag is set.
+permission-free `development` variant still omits them. Local-only builds register
+`relay.background-capture-sync` while an enabled local rule or pending filing work exists, and the
+listener requests the same immediate worker on each saved capture so sorting runs with Relay closed
+([ADR-0028](../decisions/0028-background-sorting-local-only.md)). The native listener reads the
+build flag from manifest meta-data `com.redsteadz.relay.localOnly`, written only for local-only
+builds; missing is hosted. `EXPO_PUBLIC_RELAY_LOCAL_DIAGNOSTICS=disabled` still forces the
+authenticated release path even if the local-only flag is set.
 
 Sources: [EAS profiles](https://docs.expo.dev/build/eas-json/),
 [APK builds](https://docs.expo.dev/build-reference/apk/),

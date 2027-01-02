@@ -15,7 +15,9 @@ vi.mock("@/features/device-capture/hooks/useDeviceCaptureCapabilities", () => ({
 }));
 const openLocalStore = vi.hoisted(() => vi.fn());
 const saveLocalFilterRule = vi.hoisted(() => vi.fn());
+const deleteLocalFilterRule = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 vi.mock("@/lib/local-store", () => ({
+  deleteLocalFilterRule,
   listLocalFilterRevisions: vi.fn(),
   localStoreSupported: () => false,
   openLocalStore,
@@ -23,6 +25,10 @@ vi.mock("@/lib/local-store", () => ({
 }));
 const runLocalFilingPass = vi.hoisted(() => vi.fn(() => Promise.resolve({})));
 vi.mock("@/lib/local-filing", () => ({ runLocalFilingPass }));
+const syncLocalSortingTaskRegistration = vi.hoisted(() =>
+  vi.fn<() => Promise<void>>(() => Promise.resolve()),
+);
+vi.mock("@/lib/background-capture-sync", () => ({ syncLocalSortingTaskRegistration }));
 
 const logMobileError = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/observability", async (importOriginal) => ({
@@ -60,7 +66,8 @@ vi.mock("@/features/silence/api/silence", async (importOriginal) => ({
 const saveFilterRule = vi.hoisted(() => vi.fn());
 vi.mock("../api/filters", () => ({ listFilterRevisions: vi.fn(), saveFilterRule }));
 
-const { saveLocalRuleRevision, saveRuleRevision } = await import("./useFilterRules");
+const { deleteLocalRuleRevision, saveLocalRuleRevision, saveRuleRevision } =
+  await import("./useFilterRules");
 const { publishSilenceSnapshot } = await import("@/features/silence/api/silenceSnapshot");
 
 const TENANT = "70000000-0000-4000-8000-000000000001";
@@ -265,10 +272,11 @@ describe("saving a rule from Rules", () => {
         operation: "configureNotificationCapture",
       },
     );
+    expect(syncLocalSortingTaskRegistration).toHaveBeenCalledOnce();
     expect(runLocalFilingPass).toHaveBeenCalledOnce();
   });
 
-  it("does not turn a turned-off app back on for a paused local rule", async () => {
+  it("does not turn a turned-off app back on for a paused local rule and reconciles sorting", async () => {
     getCapabilities.mockResolvedValue({
       notificationCapturePaused: false,
       notificationDisabledPackages: ["com.android.shell"],
@@ -278,6 +286,20 @@ describe("saving a rule from Rules", () => {
     await saveLocalRuleRevision({} as never, TENANT, request({ enabled: false }));
 
     expect(configureNotificationCapture).not.toHaveBeenCalled();
+    expect(syncLocalSortingTaskRegistration).toHaveBeenCalledOnce();
     expect(runLocalFilingPass).toHaveBeenCalledOnce();
+  });
+
+  it("reconciles sorting registration after deleting a local rule", async () => {
+    await deleteLocalRuleRevision({} as never, TENANT, SERIES);
+
+    expect(deleteLocalFilterRule).toHaveBeenCalledWith({}, TENANT, SERIES);
+    expect(syncLocalSortingTaskRegistration).toHaveBeenCalledOnce();
+  });
+
+  it("does not touch sorting registration when a hosted rule is saved", async () => {
+    await saveRuleRevision(client, TENANT, "token", request({}));
+
+    expect(syncLocalSortingTaskRegistration).not.toHaveBeenCalled();
   });
 });

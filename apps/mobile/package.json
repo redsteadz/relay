@@ -66,5 +66,14 @@
     "@relay/config": "workspace:*",
     "@types/react": "19.2.14",
     "eslint-config-expo": "57.0.1"
+  },
+  "expo": {
+    "autolinking": {
+      "android": {
+        "buildFromSource": [
+          "expo-background-task"
+        ]
+      }
+    }
   }
 }

@@ -19,7 +19,11 @@ class RelaySmsSyncJobService : JobService() {
         var wantsReschedule = false
         try {
           val captured = SmsInboxSynchronizer.sync(applicationContext, configuration.tenantId)
-          if (captured > 0) CaptureEventBridge.captureEnqueued("sms")
+          if (captured > 0) {
+            CaptureEventBridge.captureEnqueued("sms")
+            // A text saved while Relay is closed needs the same immediate pass as a notification.
+            ImmediateDelivery.request(applicationContext)
+          }
         } catch (error: Exception) {
           wantsReschedule = true
           SmsDebugDiagnostics.failure("sync job failed", error)

@@ -1,4 +1,5 @@
 import { notifyArchiveChanged } from "@/lib/archive-change-signal";
+import { syncLocalSortingTaskRegistration } from "@/lib/background-capture-sync";
 import { demoClearArchive } from "@/lib/demo/archive";
 import { demoModeEnabled } from "@/lib/demo/mode";
 import { clearDeviceSemanticConfig } from "@/lib/device-semantic-config";
@@ -36,5 +37,6 @@ export async function deleteAllLocalData({
     cleanupTenantId,
     Math.max(Date.now(), 1),
   );
+  await syncLocalSortingTaskRegistration();
   notifyArchiveChanged("all");
 }

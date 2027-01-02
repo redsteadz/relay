@@ -33,8 +33,11 @@ import { resolvePendingSilencesForTenant } from "@/features/silence/api/silenceR
 import { demoModeEnabled } from "./demo/mode";
 import { logMobileError } from "./observability";
 import { createConfiguredClient } from "./auth-configuration";
-import { localOnlyBuildEnabled } from "./development-access";
+import { localOnlyBuildEnabled, notificationCaptureMode } from "./development-access";
 import { syncDeviceCaptures } from "./device-capture-sync";
+import { deriveArchivedCaptures } from "./device-derivation";
+import { runLocalFilingPass } from "./local-filing";
+import { hasLocalSortingWork, openLocalStore } from "./local-store";
 
 export const BACKGROUND_CAPTURE_SYNC_TASK = "relay.background-capture-sync";
 
@@ -49,7 +52,7 @@ const BACKGROUND_SYNC_FLAG_KEY = "relay.background-capture-sync.enabled";
 export const BACKGROUND_SYNC_MINIMUM_INTERVAL_MINUTES = 15;
 
 /** Why a background run did nothing, for the one log line it is allowed to write. */
-type BackgroundSyncOutcome = "delivered" | "no-session" | "unsupported";
+type BackgroundSyncOutcome = "delivered" | "sorted" | "no-session" | "unsupported";
 
 function backgroundTaskRuntimeSupported(): boolean {
   return Platform.OS === "android" && !demoModeEnabled();
@@ -58,6 +61,71 @@ function backgroundTaskRuntimeSupported(): boolean {
 /** Whether this runtime can run background delivery at all. */
 export function backgroundSyncSupported(): boolean {
   return backgroundTaskRuntimeSupported() && !localOnlyBuildEnabled();
+}
+
+/**
+ * Works out whether the local-only profile has any sorting work before registration is changed.
+ *
+ * An unreadable store leaves the registration alone rather than unregistering on a transient
+ * failure, and a missing local profile has nothing to sort.
+ */
+async function localSortingWorkExists(): Promise<boolean | undefined> {
+  try {
+    const database = await openLocalStore();
+    const profileId = notificationCaptureMode(undefined, true, Platform.OS).tenantId;
+    if (profileId === undefined) return false;
+    return await hasLocalSortingWork(database, profileId);
+  } catch (error: unknown) {
+    logMobileError("background.local_sorting_work_query_failed", error, {
+      code: "LOCAL_SORTING_WORK_QUERY_FAILED",
+      integration: "expo-sqlite",
+      operation: "hasLocalSortingWork",
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Registers local sorting while there is a rule or pending work, and unregisters it otherwise.
+ *
+ * This runs at launch and after a rule is saved, paused or deleted, so the wake path follows the
+ * rules rather than a one-time flag. Android restricting background work is the person's setting,
+ * not a fault: it is logged and swallowed here, never thrown into a rule save.
+ */
+export async function syncLocalSortingTaskRegistration(): Promise<void> {
+  if (!backgroundTaskRuntimeSupported() || !localOnlyBuildEnabled()) return;
+  try {
+    const hasWork = await localSortingWorkExists();
+    if (hasWork === undefined) return;
+    const registered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_CAPTURE_SYNC_TASK);
+    if (!hasWork) {
+      if (registered) await BackgroundTask.unregisterTaskAsync(BACKGROUND_CAPTURE_SYNC_TASK);
+      return;
+    }
+    const status = await BackgroundTask.getStatusAsync();
+    if (status !== BackgroundTask.BackgroundTaskStatus.Available) {
+      logMobileError(
+        "background.local_sorting_restricted",
+        new Error("Background work is restricted for Relay"),
+        {
+          code: "LOCAL_SORTING_RESTRICTED",
+          integration: "relay-device-ingress",
+          operation: "syncLocalSortingTaskRegistration",
+        },
+      );
+      return;
+    }
+    if (registered) return;
+    await BackgroundTask.registerTaskAsync(BACKGROUND_CAPTURE_SYNC_TASK, {
+      minimumInterval: BACKGROUND_SYNC_MINIMUM_INTERVAL_MINUTES,
+    });
+  } catch (error: unknown) {
+    logMobileError("background.local_sorting_registration_failed", error, {
+      code: "LOCAL_SORTING_REGISTRATION_FAILED",
+      integration: "relay-device-ingress",
+      operation: "syncLocalSortingTaskRegistration",
+    });
+  }
 }
 
 export async function backgroundSyncEnabled(): Promise<boolean> {
@@ -79,7 +147,18 @@ export async function backgroundSyncEnabled(): Promise<boolean> {
  * reader's attention on something that is working correctly.
  */
 export async function runBackgroundCaptureSync(): Promise<BackgroundSyncOutcome> {
-  if (!backgroundSyncSupported() || localOnlyBuildEnabled()) return "unsupported";
+  if (!backgroundTaskRuntimeSupported()) return "unsupported";
+
+  if (localOnlyBuildEnabled()) {
+    // The local-only sort runs the same two passes the foreground runs. Derivation opens the
+    // archive through the native migration path and the local store through its own, so a wake
+    // after an app update migrates before it reads.
+    await deriveArchivedCaptures();
+    await runLocalFilingPass();
+    return "sorted";
+  }
+
+  if (!backgroundSyncSupported()) return "unsupported";
 
   // Its own client, because there is no provider tree here to take one from. Safe in this context:
   // the app is not in the foreground, so its auto-refresh controller is not also rotating the
@@ -127,8 +206,8 @@ TaskManager.defineTask(BACKGROUND_CAPTURE_SYNC_TASK, async () => {
   try {
     const outcome = await runBackgroundCaptureSync();
     // A run that found no session is not a failure, but it is the explanation for an inbox that
-    // stopped filling, so it is still recorded.
-    if (outcome !== "delivered") {
+    // stopped filling, so it is still recorded. A local sort that ran is the expected path.
+    if (outcome === "no-session" || outcome === "unsupported") {
       logMobileError(
         "background.capture_sync_skipped",
         new Error(`Background capture sync skipped: ${outcome}`),
@@ -160,19 +239,10 @@ TaskManager.defineTask(BACKGROUND_CAPTURE_SYNC_TASK, async () => {
  * reader who declines has no background work scheduled at all rather than work that wakes up to
  * decide it should not have.
  */
-async function unregisterBackgroundCaptureTaskIfRegistered(): Promise<void> {
-  if (!backgroundTaskRuntimeSupported()) return;
-  const registered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_CAPTURE_SYNC_TASK);
-  if (registered) await BackgroundTask.unregisterTaskAsync(BACKGROUND_CAPTURE_SYNC_TASK);
-}
-
 export async function syncBackgroundTaskRegistration(enabled: boolean): Promise<void> {
   if (!backgroundTaskRuntimeSupported()) return;
   if (localOnlyBuildEnabled()) {
-    // A local-only build has no server to deliver to, so the task is wasted work. An older build
-    // may have registered it already even with the saved preference on; remove it rather than
-    // leaving it scheduled.
-    await unregisterBackgroundCaptureTaskIfRegistered();
+    await syncLocalSortingTaskRegistration();
     return;
   }
 
@@ -210,7 +280,7 @@ export async function setBackgroundSyncEnabled(enabled: boolean): Promise<void> 
 export async function restoreBackgroundSyncRegistration(): Promise<void> {
   if (!backgroundTaskRuntimeSupported()) return;
   if (localOnlyBuildEnabled()) {
-    await unregisterBackgroundCaptureTaskIfRegistered();
+    await syncLocalSortingTaskRegistration();
     return;
   }
   await syncBackgroundTaskRegistration(await backgroundSyncEnabled());

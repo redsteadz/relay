@@ -67,6 +67,7 @@ This page is canonical map, not duplicate specification. Follow links to authori
 - [ADR-0025: Visual-first interface, no receipts](../decisions/0025-visual-first-interface.md)
 - [ADR-0026: Inbox repeat grouping](../decisions/0026-inbox-repeat-grouping.md)
 - [ADR-0027: All apps on by default](../decisions/0027-all-apps-on.md)
+- [ADR-0028: Background sorting in local-only builds](../decisions/0028-background-sorting-local-only.md)
 
 ## Delivery
 

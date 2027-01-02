@@ -6,6 +6,7 @@ import { useDeviceCaptureMode } from "@/features/device-capture/hooks/useDeviceC
 import { enableNamedApplications } from "@/features/device-capture/hooks/enableNamedApplications";
 import { withdrawThenSave } from "@/features/silence/api/silenceSnapshot";
 import { silenceQueryKeys } from "@/features/silence/hooks/useNotificationSilence";
+import { syncLocalSortingTaskRegistration } from "@/lib/background-capture-sync";
 import { deleteDemoFilterRule } from "@/lib/demo/relay-api";
 import { demoModeEnabled } from "@/lib/demo/mode";
 import { runLocalFilingPass } from "@/lib/local-filing";
@@ -82,12 +83,24 @@ export async function saveLocalRuleRevision(
 ): Promise<FilterCompileResponse> {
   const response = await saveLocalFilterRule(database, tenantId, request);
   await enableApplicationsNamedBySavedRule(tenantId, request, response);
+  // Saving, pausing or resuming changes whether background sorting has anything to do.
+  await syncLocalSortingTaskRegistration();
   runInBackground(runLocalFilingPass(), "filters.local_filing_failed", {
     code: "LOCAL_FILING_PASS_FAILED",
     integration: "expo-sqlite",
     operation: "runLocalFilingPass",
   });
   return response;
+}
+
+/** Deletes a local rule series and reconciles background sorting with what remains. */
+export async function deleteLocalRuleRevision(
+  database: Parameters<typeof deleteLocalFilterRule>[0],
+  tenantId: string,
+  seriesId: string,
+): Promise<void> {
+  await deleteLocalFilterRule(database, tenantId, seriesId);
+  await syncLocalSortingTaskRegistration();
 }
 
 export function useFilterRules(
@@ -143,7 +156,7 @@ export function useFilterRules(
     mutationFn: async (seriesId: string) => {
       if (isLocal) {
         const database = await openLocalStore();
-        await deleteLocalFilterRule(database, localTenantId, seriesId);
+        await deleteLocalRuleRevision(database, localTenantId, seriesId);
         return;
       }
       if (demoModeEnabled()) {

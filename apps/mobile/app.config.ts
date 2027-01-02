@@ -61,6 +61,35 @@ const withRelayLocalModelHttp: ConfigPlugin = (config) =>
     return manifestConfig;
   });
 
+/**
+ * The native side of the local-only build flag.
+ *
+ * `EXPO_PUBLIC_RELAY_LOCAL_ONLY` is read by JavaScript at build time, and the notification listener
+ * runs with no JavaScript runtime, so ImmediateDelivery needs the same fact in the manifest. Missing
+ * meta-data is the hosted behaviour. Written only for a local-only build; a hosted build keeps
+ * hosted constraints and request coalescing.
+ */
+const RELAY_LOCAL_ONLY_META_DATA = "com.redsteadz.relay.localOnly";
+
+const withRelayLocalOnlyManifest: ConfigPlugin<{ localOnly: boolean }> = (config, { localOnly }) =>
+  withAndroidManifest(config, (manifestConfig) => {
+    const application = AndroidConfig.Manifest.getMainApplicationOrThrow(manifestConfig.modResults);
+    const existing = (application["meta-data"] ?? []) as AndroidComponent[];
+    const remaining = existing.filter(
+      (entry) => entry.$["android:name"] !== RELAY_LOCAL_ONLY_META_DATA,
+    );
+    if (localOnly) {
+      remaining.push({
+        $: {
+          "android:name": RELAY_LOCAL_ONLY_META_DATA,
+          "android:value": "true",
+        },
+      } as AndroidComponent);
+    }
+    application["meta-data"] = remaining;
+    return manifestConfig;
+  });
+
 const buildVariant = process.env.RELAY_BUILD_VARIANT ?? buildVariants.development;
 if (!Object.values(buildVariants).includes(buildVariant)) {
   throw new Error(`RELAY_BUILD_VARIANT must be ${Object.values(buildVariants).join(" or ")}`);
@@ -146,4 +175,8 @@ const config: ExpoConfig = {
   },
 };
 
-export default withRelayLocalModelHttp(withRelaySms(config, { enabled: isSideload }));
+export default withRelayLocalModelHttp(
+  withRelayLocalOnlyManifest(withRelaySms(config, { enabled: isSideload }), {
+    localOnly: isLocalOnly,
+  }),
+);
