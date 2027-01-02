@@ -111,10 +111,29 @@ Each value is sanitized, redacted, and bounded, in that order:
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | Sanitize | Control and format characters are deleted; newline and tab survive as message layout                                                  |
 | Redact   | Email addresses, URLs, API-key-shaped tokens, payment cards, phone numbers, and digit runs of six or more become `[redacted:<class>]` |
+| Redact   | Login codes in subject and body become `[redacted:verification-code]` when the whole message mentions code wording                    |
 | Bound    | 2000 characters per field, 6000 across the whole disclosure                                                                           |
 
 Redaction runs before truncation on purpose. Cutting first could split a card number across the
 boundary, leaving a fragment that no longer matches its pattern and therefore is never removed.
+
+Login-code redaction is a second pass after the six rules above, outside their placeholders, and
+only over subject and body. Its gate is the whole message (sender, subject and body, including
+fields the clause does not disclose) after control characters are stripped and before any
+placeholder is inserted: `code`, `codes`, `OTP`, `PIN`, `MPIN`, `TPIN`, `passcode`, `verification`,
+`verify`, `one-time`, `2FA`, `کوڈ` and `رمز`, matched with Unicode-aware boundaries. When the gate
+matches, it removes 4-5 digit codes (optionally split by single spaces or hyphens, such as
+`4 8 2 1`), 4-12 letters-and-digits codes with optional hyphens (`G-4821`, `ABCD-12EF-3456`,
+lower case included), and 4-10 uppercase letters-only codes directly after `code`, `OTP`, `PIN` or
+`passcode` with optional `is` or `:` (`Your code is XKCDQP`). Currency amounts (symbol, ISO code or
+`Rs`, either side), decimals and thousands, times, and dates with `/` or `.` stay even when wording
+is present, while a sentence-ending period (`4821.`) and `#4821` do not stop redaction. A bare
+`2027` with wording present is removed because it can be a code.
+
+Known limits: code wording in a language other than the list above is not detected, and a code with
+no code wording anywhere in the message (`4821` alone) still goes to the model. Extra removal in a
+message that mentions a code is accepted in exchange for not leaking the code. Deterministic text
+rules and stored text are unaffected: this runs only on the payload built for a model request.
 
 `attributes.amount` is the one exception to the digit rule: redacting it would strip the value an
 amount clause exists to judge. It is disclosed verbatim only while it is provably an exact decimal

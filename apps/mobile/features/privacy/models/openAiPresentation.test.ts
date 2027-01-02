@@ -1,4 +1,8 @@
-import { openAiCredentialSubmitRequestSchema, type OpenAiCredentialStatus } from "@relay/contracts";
+import {
+  openAiCredentialSubmitRequestSchema,
+  semanticRedactionKindSchema,
+  type OpenAiCredentialStatus,
+} from "@relay/contracts";
 import { describe, expect, it } from "vitest";
 
 import { RelayApiError } from "@/lib/relay-api";
@@ -16,9 +20,17 @@ import {
   openAiPresetForBaseUrl,
   openAiSubmitRequest,
   openAiValuesForPreset,
+  semanticRedactionClasses,
   serverEvaluationRow,
   type OpenAiKeyFormValues,
 } from "./openAiPresentation";
+
+describe("disclosed redaction classes", () => {
+  it("names one class for every contract redaction kind", () => {
+    expect(semanticRedactionClasses).toHaveLength(semanticRedactionKindSchema.options.length);
+    expect(new Set(semanticRedactionClasses).size).toBe(semanticRedactionClasses.length);
+  });
+});
 
 const baseValues: OpenAiKeyFormValues = {
   apiKey: "sk-synthetic",

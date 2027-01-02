@@ -217,8 +217,36 @@ Every model clause sends the capture's sender, subject and body, plus any other 
 names (`allowedFields`). A rule compiled before this change may have only `sender` in its stored
 allowlist, and a model asked whether a message from someone is about a deadline cannot answer from
 the sender alone. The widening happens when the request and its minimized disclosure are built, so
-saved rules stay stored as they are and need no migration. The redaction, per-field bound and
-whole-disclosure bound are unchanged.
+saved rules stay stored as they are and need no migration. The per-field bound and whole-disclosure
+bound are unchanged.
+
+### Login codes are redacted by whole-message wording
+
+A second redaction pass runs over subject and body after the existing field redactions, skipping
+their placeholders. The gate is computed once per item from sender, subject and body (including
+fields the clause does not disclose), on the text after control characters are stripped and before
+any placeholder is inserted: code wording anywhere in the message (`code`, `codes`, `OTP`, `PIN`,
+`MPIN`, `TPIN`, `passcode`, `verification`, `verify`, `one-time`, `2FA`, `کوڈ`, `رمز`, matched with
+Unicode-aware boundaries) allows short codes to be redacted. A title saying "Your login code" and a
+body containing only `4821` must not leak because the body itself says nothing about a code.
+
+With the gate open, the pass removes 4-5 digit codes (standalone, or split by single spaces or
+hyphens such as `4 8 2 1`), 4-12 letters-and-digits codes with optional hyphens (`G-4821`,
+`ABCD-12EF-3456`, lower case included), and 4-10 uppercase letters-only codes directly after
+`code`, `OTP`, `PIN` or `passcode` with optional `is` or `:` (`Your code is XKCDQP`). Sender, source,
+category, attributes and the amount field are never touched by this pass; SMS short codes in the
+sender stay visible, and `123-456` keeps the existing `phone-number` class because the first pass
+already removes it. Currency amounts (symbol, ISO code or `Rs`, either side), decimals, thousands,
+times, and dates with `/` or `.` stay even with wording present, while `4821.` at the end of a
+sentence and `#4821` are redacted; a bare `2027` with wording present is redacted because it can
+be a code. The existing digit-run classifier counts non-Latin digits (`\P{Nd}` instead of `\D`), so
+a six-digit Urdu or Arabic code is removed like its Latin equivalent.
+
+Deterministic text rules and stored capture text are unaffected: this pass only builds the payload
+sent to a model. Two limits are known and accepted. A code with no code wording anywhere in the
+message (`4821` alone) still goes out, and wording in a language outside the list above is not
+detected. Extra redaction in a message that mentions a code is the accepted cost of the
+whole-message gate.
 
 ### Fixing a key does not move the boundary
 

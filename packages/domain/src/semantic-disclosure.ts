@@ -87,7 +87,7 @@ function luhnValid(digits: string): boolean {
  * redacting it would degrade the question without protecting anything.
  */
 function classifyDigitRun(match: string): SemanticRedactionKind | undefined {
-  const digits = match.replace(/\D/gu, "");
+  const digits = match.replace(/\P{Nd}/gu, "");
   if (digits.length < 6) return undefined;
   if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) return "payment-card";
   if (match.startsWith("+") || DIGIT_SEPARATOR_PATTERN.test(match)) return "phone-number";
@@ -109,6 +109,163 @@ function placeholder(kind: SemanticRedactionKind): string {
 }
 
 /**
+ * Wording that marks a short number or letter code as a login code rather than prose.
+ *
+ * The gate covers the whole message (sender, subject and body), but only subject and body are
+ * redacted: sender SMS short codes such as 8721 are ordinary sender identifiers, and URL, address
+ * or amount fields have their own rules. MPIN/TPIN are common PIN labels, and کوڈ and رمز are the
+ * Urdu words for code and secret. `\b` is not used because it treats non-Latin letters as
+ * boundaries and would let a word match inside an adjacent Urdu word.
+ */
+const CODE_WORDING_PATTERN =
+  /(?:mpin|tpin|passcode|verification|verify|one[- ]time|2fa|codes?|otp|pin|کوڈ|رمز)/giu;
+
+const WORD_CHARACTER_BEFORE = /[\p{L}\p{N}\p{M}]$/u;
+const WORD_CHARACTER_AFTER = /^[\p{L}\p{N}\p{M}]/u;
+
+function hasWordBefore(text: string, index: number): boolean {
+  return index > 0 && WORD_CHARACTER_BEFORE.test(text.slice(0, index));
+}
+
+function hasWordAfter(text: string, index: number): boolean {
+  return index < text.length && WORD_CHARACTER_AFTER.test(text.slice(index));
+}
+
+function containsCodeWording(text: string): boolean {
+  for (const match of text.matchAll(CODE_WORDING_PATTERN)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!hasWordBefore(text, start) && !hasWordAfter(text, end)) return true;
+  }
+  return false;
+}
+
+function messageMentionsCodeWording(item: Record<string, unknown>): boolean {
+  return (["sender", "subject", "body"] as const).some((field) => {
+    const value = readFilterField(item, field);
+    return typeof value === "string" && containsCodeWording(value.replace(CONTROL_CHARACTERS, ""));
+  });
+}
+
+const PLACEHOLDER_SPLIT = /(\[redacted:[a-z-]+\])/u;
+
+function outsidePlaceholders(value: string, transform: (segment: string) => string): string {
+  return value
+    .split(PLACEHOLDER_SPLIT)
+    .map((part, index) => (index % 2 === 0 ? transform(part) : part))
+    .join("");
+}
+
+/**
+ * ISO 4217 currency codes kept with the amount they label.
+ *
+ * A three-letter token next to a number is a currency only when it is one of these; otherwise
+ * "PIN 4821" or "OTP 4821" would be mistaken for a currency and never redacted.
+ */
+const ISO_CURRENCY_CODES = new Set(
+  `AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BOV BRL BSD BTN
+  BWP BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUC CUP CVE CZK DJF DKK DOP DZD EGP ERN
+  ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD
+  JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU
+  MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD
+  RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY
+  TTD TWD TZS UAH UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAF XAG XAU XBA XBB XBC XBD XCD
+  XCG XDR XOF XPD XPF XPT XSU XTS XUA XXX YER ZAR ZMW ZWG ZWL`.split(/\s+/u),
+);
+
+function currencyAdjacent(segment: string, start: number, end: number): boolean {
+  const before = segment.slice(0, start);
+  const after = segment.slice(end);
+  if (/\p{Sc}\s*$/u.test(before) || /^\s*\p{Sc}/u.test(after)) return true;
+  if (/(?:^|[^\p{L}\p{N}\p{M}])rs\.?\s*$/iu.test(before)) return true;
+  if (/^\s*rs\.?(?![\p{L}\p{N}\p{M}])/iu.test(after)) return true;
+  const beforeCode = /(?:^|[^\p{L}\p{N}\p{M}])(\p{L}{3})\s*$/u.exec(before);
+  if (beforeCode !== null && ISO_CURRENCY_CODES.has(beforeCode[1]!.toUpperCase())) return true;
+  const afterCode = /^\s*(\p{L}{3})(?![\p{L}\p{N}\p{M}])/u.exec(after);
+  return afterCode !== null && ISO_CURRENCY_CODES.has(afterCode[1]!.toUpperCase());
+}
+
+function excludedCodeValue(segment: string, start: number, end: number): boolean {
+  const before = segment.slice(0, start);
+  const after = segment.slice(end);
+  if (/^[.,]\p{Nd}/u.test(after) || /\p{Nd}[.,]$/u.test(before)) return true;
+  if (/^\/\p{Nd}/u.test(after) || /\p{Nd}\/$/u.test(before)) return true;
+  if (/^:\p{Nd}/u.test(after) || /\p{Nd}:$/u.test(before)) return true;
+  return currencyAdjacent(segment, start, end);
+}
+
+function recordVerificationCode(counts: Map<SemanticRedactionKind, number>): string {
+  counts.set("verification-code", (counts.get("verification-code") ?? 0) + 1);
+  return placeholder("verification-code");
+}
+
+/** Shape (c): 4-5 digits split by single spaces or hyphens, such as `4 8 2 1` or `48-21`. */
+const SPLIT_DIGIT_CODE = /\p{Nd}+(?:[ -]\p{Nd}+)+/gu;
+
+function redactSplitDigitCodes(
+  segment: string,
+  counts: Map<SemanticRedactionKind, number>,
+): string {
+  return segment.replace(SPLIT_DIGIT_CODE, (match: string, offset: number) => {
+    const end = offset + match.length;
+    if (hasWordBefore(segment, offset) || hasWordAfter(segment, end)) return match;
+    const digits = [...match].filter((character) => /\p{Nd}/u.test(character)).length;
+    if (digits < 4 || digits > 5) return match;
+    if (excludedCodeValue(segment, offset, end)) return match;
+    return recordVerificationCode(counts);
+  });
+}
+
+/** Shape (b): 4-12 letters and digits, hyphens allowed inside the token, no spaces. */
+const CODE_TOKEN = /[\p{L}\p{Nd}]+(?:-[\p{L}\p{Nd}]+)*/gu;
+
+function redactCodeTokens(segment: string, counts: Map<SemanticRedactionKind, number>): string {
+  return segment.replace(CODE_TOKEN, (match: string, offset: number) => {
+    const end = offset + match.length;
+    const characters = [...match];
+    const letters = characters.filter((character) => /\p{L}/u.test(character)).length;
+    const digits = characters.filter((character) => /\p{Nd}/u.test(character)).length;
+    const alphanumeric = letters + digits;
+    if (letters > 0 && digits > 0) {
+      // Shape (b): mixed letters and digits, 4-12 letters+digits in total.
+      if (alphanumeric < 4 || alphanumeric > 12) return match;
+      return recordVerificationCode(counts);
+    }
+    if (letters > 0 || digits === 0) return match;
+    // Shapes (a) and (c): 4-5 digits, with or without hyphen separators.
+    if (digits < 4 || digits > 5) return match;
+    if (excludedCodeValue(segment, offset, end)) return match;
+    return recordVerificationCode(counts);
+  });
+}
+
+/** Shape (d): 4-10 uppercase letters directly after code/OTP/PIN/passcode and optional is or :. */
+const LETTERS_ONLY_CODE =
+  /(?:code|otp|passcode|mpin|tpin|pin|کوڈ|رمز)(?=$|[^\p{L}\p{N}\p{M}])(?:\s+is(?![\p{L}\p{N}\p{M}])\s*:?\s*|\s*:\s*|\s+)([A-Za-z]{4,10})(?![\p{L}\p{N}\p{M}])/giu;
+
+function redactLettersOnlyCode(
+  segment: string,
+  counts: Map<SemanticRedactionKind, number>,
+): string {
+  return segment.replace(LETTERS_ONLY_CODE, (match: string, candidate: string, offset: number) => {
+    if (hasWordBefore(segment, offset)) return match;
+    // The wording match is case-insensitive; the code itself has to be uppercase.
+    if (!/^[A-Z]{4,10}$/u.test(candidate)) return match;
+    const prefix = match.slice(0, match.length - [...candidate].length);
+    return prefix + recordVerificationCode(counts);
+  });
+}
+
+function redactVerificationCodes(
+  value: string,
+  counts: Map<SemanticRedactionKind, number>,
+): string {
+  let current = outsidePlaceholders(value, (segment) => redactSplitDigitCodes(segment, counts));
+  current = outsidePlaceholders(current, (segment) => redactCodeTokens(segment, counts));
+  return outsidePlaceholders(current, (segment) => redactLettersOnlyCode(segment, counts));
+}
+
+/**
  * Truncates without splitting a placeholder in half.
  *
  * `[redacted:payment-` reads as if part of a card number survived. Cutting back to the start of an
@@ -124,9 +281,10 @@ function redact(
   field: FilterField,
   value: string,
   counts: Map<SemanticRedactionKind, number>,
+  codesMentioned: boolean,
 ): string {
   const skipDigitRuns = field === "attributes.amount";
-  return value.replace(REDACTION_PATTERN, (match: string, ...rest: unknown[]) => {
+  const firstPass = value.replace(REDACTION_PATTERN, (match: string, ...rest: unknown[]) => {
     const groups = rest.at(-1) as Record<string, string | undefined>;
     if (skipDigitRuns && groups.digitRun !== undefined) return match;
     const kind = classifyMatch(groups);
@@ -134,6 +292,11 @@ function redact(
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
     return placeholder(kind);
   });
+  // Codes are redacted in subject and body only, after the first pass and outside its
+  // placeholders. Adding them to REDACTION_PATTERN would either be eaten digit-by-digit by the
+  // digit-run alternative or split card and phone numbers before they can be classified.
+  if (!codesMentioned || (field !== "subject" && field !== "body")) return firstPass;
+  return redactVerificationCodes(firstPass, counts);
 }
 
 function disclosableValue(field: FilterField, raw: unknown): string | undefined {
@@ -192,6 +355,7 @@ export function minimizeSemanticDisclosure(
   options: SemanticDisclosureOptions = {},
 ): SemanticDisclosure {
   const requested = new Set(semanticDisclosureFields(clause, options));
+  const codesMentioned = messageMentionsCodeWording(item);
   const fields: SemanticDisclosedField[] = [];
   const redactions: SemanticRedaction[] = [];
   let remaining = MAX_SEMANTIC_DISCLOSURE_CHARACTERS;
@@ -204,7 +368,7 @@ export function minimizeSemanticDisclosure(
     const counts = new Map<SemanticRedactionKind, number>();
     // Redaction runs before truncation. Cutting first could split a card number across the
     // boundary, leaving a fragment that no longer matches and therefore is never removed.
-    const redacted = redact(field, value, counts);
+    const redacted = redact(field, value, counts, codesMentioned);
     const limit = Math.min(MAX_SEMANTIC_FIELD_CHARACTERS, remaining);
     const bounded = redacted.length > limit ? truncateAt(redacted, limit) : redacted;
     if (bounded.length === 0) continue;

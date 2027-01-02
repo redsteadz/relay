@@ -418,4 +418,5 @@ export const semanticRedactionClasses: readonly string[] = [
   "Payment cards",
   "Phone numbers",
   "Long digit runs",
+  "Verification codes",
 ];

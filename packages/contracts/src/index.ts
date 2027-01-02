@@ -1142,6 +1142,7 @@ export const semanticRedactionKindSchema = z.enum([
   "payment-card",
   "phone-number",
   "url",
+  "verification-code",
 ]);
 export type SemanticRedactionKind = z.infer<typeof semanticRedactionKindSchema>;
 

@@ -11,6 +11,8 @@ import {
 } from "@relay/contracts";
 
 import { minimizeSemanticDisclosure, resolveSemanticDecision } from "../src/semantic-disclosure.js";
+import { semanticEvaluationRequestBody } from "../src/semantic-request.js";
+import { systemOneRequestBody } from "../src/system-one-request.js";
 import injectionFixture from "./fixtures/semantic-injection.json" with { type: "json" };
 
 type Clause = NonNullable<FilterPlan["semantic"]>;
@@ -200,6 +202,173 @@ describe("redaction", () => {
     }
     expect(JSON.stringify(disclosure.redactions)).not.toContain("4111");
     expect(JSON.stringify(disclosure.redactions)).not.toContain("example.test");
+  });
+});
+
+describe("verification code redaction", () => {
+  it.each([
+    ["Your code is 4821", "Your code is [redacted:verification-code]"],
+    ["OTP: G-4821", "OTP: [redacted:verification-code]"],
+    ["verification code AB12CD", "verification code [redacted:verification-code]"],
+    ["PIN 4821", "PIN [redacted:verification-code]"],
+    ["Your code is 4821.", "Your code is [redacted:verification-code]."],
+    ["Your code is #4821", "Your code is #[redacted:verification-code]"],
+    ["Your code is 2027", "Your code is [redacted:verification-code]"],
+    ["Your code is 4 8 2 1", "Your code is [redacted:verification-code]"],
+    ["Your code is 48-21", "Your code is [redacted:verification-code]"],
+    ["code ABCD-12EF-3456", "code [redacted:verification-code]"],
+    ["code g-4821", "code [redacted:verification-code]"],
+    ["Your code is XKCDQP", "Your code is [redacted:verification-code]"],
+    ["passcode: ZZZZ", "passcode: [redacted:verification-code]"],
+    [
+      "MPIN 4821 and TPIN: AB12CD",
+      "MPIN [redacted:verification-code] and TPIN: [redacted:verification-code]",
+    ],
+    ["آپ کا کوڈ 4821 ہے", "آپ کا کوڈ [redacted:verification-code] ہے"],
+    ["رمز 4821", "رمز [redacted:verification-code]"],
+  ])("removes a code from %s", (body, expected) => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
+    expect(valueOf(disclosure.fields, "body")).toBe(expected);
+    expect(disclosure.redactions.some((entry) => entry.kind === "verification-code")).toBe(true);
+  });
+
+  it("keeps a similarly shaped amount next to a redacted code", () => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), {
+      body: "Your OTP is 4821 for PKR 4500",
+    });
+    expect(valueOf(disclosure.fields, "body")).toBe(
+      "Your OTP is [redacted:verification-code] for PKR 4500",
+    );
+    expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+  });
+
+  it("redacts each code and counts them once per field", () => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), {
+      body: "Your code is 4821 and 4822",
+    });
+    expect(valueOf(disclosure.fields, "body")).toBe(
+      "Your code is [redacted:verification-code] and [redacted:verification-code]",
+    );
+    expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 2 }]);
+  });
+
+  it.each([
+    ["prices", "12.99, $4.50, 4.50 EUR"],
+    ["times", "14:30 and 9:45"],
+    ["years and dates", "in 2027 on 12/05/2026"],
+    ["order numbers", "order #4821 and ORD-4821"],
+    ["quantities", "4500 items, room 4821"],
+    ["flight and reference numbers", "flight 4821, reference 4822"],
+    ["no code wording", "order 4500, room 4821"],
+    ["wording inside another word", "barcode 4821 and pinpoint 4822"],
+    ["lowercase letters only", "Your code is xkcdqp"],
+    ["too many letters only", "Your code is ABCDEFGHIJK"],
+    ["a bare code with no wording anywhere", "4821"],
+  ])("keeps %s", (_name, body) => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
+    expect(valueOf(disclosure.fields, "body")).toBe(body);
+    expect(disclosure.redactions).toEqual([]);
+  });
+
+  it("keeps currency amounts, decimals and thousands even with wording present", () => {
+    const body =
+      "Your code is 4821, PKR 4500, 4500 USD, Rs 4500, $4500, 4500€, 4500.0, 4500,000 and 4,500";
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
+    expect(valueOf(disclosure.fields, "body")).toBe(
+      "Your code is [redacted:verification-code], PKR 4500, 4500 USD, Rs 4500, $4500, 4500€, 4500.0, 4500,000 and 4,500",
+    );
+    expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+  });
+
+  it("keeps times and slash dates even with wording present", () => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), {
+      body: "Your code is 4821 at 14:30 on 12/05/2026",
+    });
+    expect(valueOf(disclosure.fields, "body")).toBe(
+      "Your code is [redacted:verification-code] at 14:30 on 12/05/2026",
+    );
+    expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+  });
+
+  it("uses wording from the whole message, including undisclosed fields and the sender", () => {
+    const titleOnly = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), {
+      subject: "Your login code",
+      body: "4821",
+    });
+    expect(valueOf(titleOnly.fields, "body")).toBe("[redacted:verification-code]");
+    expect(titleOnly.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+
+    const senderOnly = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), {
+      sender: "Bank OTP",
+      subject: "Notice",
+      body: "4821",
+    });
+    expect(valueOf(senderOnly.fields, "body")).toBe("[redacted:verification-code]");
+    expect(senderOnly.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+  });
+
+  it("redacts codes only in subject and body, never in sender or other fields", () => {
+    const disclosure = minimizeSemanticDisclosure(
+      clause({
+        allowedFields: ["sender", "subject", "source.kind", "category", "attributes.merchant"],
+      }),
+      {
+        attributes: { merchant: "G-4821" },
+        category: "PIN 4821",
+        sender: "8721",
+        source: { kind: "AB12CD" },
+        subject: "Your code is ready",
+      },
+    );
+    expect(valueOf(disclosure.fields, "sender")).toBe("8721");
+    expect(valueOf(disclosure.fields, "source.kind")).toBe("AB12CD");
+    expect(valueOf(disclosure.fields, "category")).toBe("PIN 4821");
+    expect(valueOf(disclosure.fields, "attributes.merchant")).toBe("G-4821");
+    expect(disclosure.redactions).toEqual([]);
+  });
+
+  it.each([
+    ["payment-card", "Your code is 4111111111111111"],
+    ["phone-number", "Your code is +1 (555) 0100 4242"],
+    ["phone-number", "Your code is 123-456"],
+    ["long-digit-sequence", "Your code is 98765432101"],
+    ["long-digit-sequence", "Your code is ٤٨٢١٠٣"],
+  ])("keeps the existing %s result for %s", (kind, body) => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
+    expect(disclosure.redactions).toEqual([{ field: "body", kind, count: 1 }]);
+    expect(valueOf(disclosure.fields, "body")).toContain(`[redacted:${kind}]`);
+  });
+
+  it("does not let a placeholder's own wording trigger the gate", () => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), {
+      body: "card 4111111111111111 and 4821",
+    });
+    expect(valueOf(disclosure.fields, "body")).toBe("card [redacted:payment-card] and 4821");
+    expect(disclosure.redactions).toEqual([{ field: "body", kind: "payment-card", count: 1 }]);
+  });
+
+  it("never sends the code to either protocol's request body", () => {
+    const semantic = clause({ allowedFields: ["body"] });
+    const disclosure = minimizeSemanticDisclosure(semantic, {
+      subject: "Your login code",
+      body: "4821",
+    });
+    const openAi = semanticEvaluationRequestBody(semantic, disclosure, {
+      model: "synthetic-model",
+      responseFormat: "none",
+    });
+    const systemOne = systemOneRequestBody(semantic, disclosure, { model: "synthetic-model" });
+    for (const body of [openAi, systemOne]) {
+      const serialized = JSON.stringify(body);
+      expect(serialized).not.toContain("4821");
+      expect(serialized).toContain("[redacted:verification-code]");
+    }
+  });
+
+  it("leaves the original item text untouched for deterministic rules", () => {
+    const item = { body: "Your code is 4821" };
+    minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), item);
+    expect(item.body).toBe("Your code is 4821");
   });
 });
 
