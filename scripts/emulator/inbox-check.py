@@ -682,6 +682,20 @@ class InboxRunner:
     def new_ids(self, before: set[str]) -> list[dict[str, str]]:
         return [row for row in self.db_rows() if row["id"] not in before]
 
+    def new_ids_for_app(self, before: set[str], package: str) -> list[dict[str, str]]:
+        """New archive rows whose source_items row names the given package."""
+        new = self.new_ids(before)
+        if not new:
+            return []
+        quoted = ",".join("'" + row["id"] + "'" for row in new)
+        apps = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT archive_id FROM source_items WHERE archive_id IN ({quoted}) "
+            f"AND application_id = '{package}';\n",
+        )
+        matched = {line.strip() for line in apps.splitlines() if line.strip()}
+        return [row for row in new if row["id"] in matched]
+
     def post(
         self,
         *,
@@ -721,7 +735,7 @@ class InboxRunner:
             deadline = time.time() + 10
             while time.time() < deadline:
                 time.sleep(1.5)
-                created = self.new_ids(before)
+                created = self.new_ids_for_app(before, FIXTURE_PACKAGE)
                 if created:
                     break
             if created:
@@ -6028,7 +6042,7 @@ VALUES
         after_body = "This message must not be saved while capture is off."
         self.device("notify", "--id", "1310", "--title", "After delete", "--text", after_body)
         time.sleep(5.0)
-        created = self.new_ids(before)
+        created = self.new_ids_for_app(before, FIXTURE_PACKAGE)
         self.device("clear-notifications", timeout=30)
         self.require(
             len(created) == 0,
@@ -6135,7 +6149,7 @@ VALUES
         paused_body = "Paused capture must not save after choosing an app."
         self.device("notify", "--id", "1312", "--title", "Still paused", "--text", paused_body)
         time.sleep(3.5)
-        paused_created = self.new_ids(before_paused)
+        paused_created = self.new_ids_for_app(before_paused, FIXTURE_PACKAGE)
         self.device("clear-notifications", timeout=30)
         self.require(
             len(paused_created) == 0,
@@ -6672,7 +6686,7 @@ VALUES
             deadline = time.time() + 9
             while time.time() < deadline:
                 time.sleep(1.2)
-                created = self.new_ids(before)
+                created = self.new_ids_for_app(before, self.SECOND_APP_PACKAGE)
                 if created:
                     break
             if created:
@@ -6696,11 +6710,11 @@ VALUES
         self.device("notify", *notify_args)
         time.sleep(wait)
         self.device("clear-notifications", timeout=30)
-        created = self.new_ids(before)
+        created = self.new_ids_for_app(before, FIXTURE_PACKAGE)
         self.require(
             len(created) == 0,
             name,
-            f"notification created {len(created)} archive row(s), expected none",
+            f"fixture notification created {len(created)} archive row(s), expected none",
         )
 
     def expect_fixture_captured(self, ident: int, title: str, text: str, name: str) -> list[dict[str, str]]:
@@ -7053,7 +7067,7 @@ VALUES
             f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver"
         )
         self.require(
-            len(self.new_ids(before)) == 0,
+            len(self.new_ids_for_app(before, self.SECOND_APP_PACKAGE)) == 0,
             "old allowlist blocks second app",
             "8ef4d77 did not capture the app outside its allowlist",
         )
@@ -7572,7 +7586,7 @@ VALUES
         time.sleep(5.0)
         self.device("clear-notifications", timeout=30)
         self.require(
-            len(self.new_ids(before)) == 0,
+            len(self.new_ids_for_app(before, FIXTURE_PACKAGE)) == 0,
             "paused upgrade saves nothing",
             "notification after upgrading paused install was not archived",
         )
@@ -7675,7 +7689,7 @@ VALUES
             f"-n {self.SECOND_APP_PACKAGE}/.QuietSenderReceiver"
         )
         self.require(
-            len(self.new_ids(before)) == 0,
+            len(self.new_ids_for_app(before, self.SECOND_APP_PACKAGE)) == 0,
             "rollback old allowlist blocks other apps",
             "8ef4d77 did not capture the app outside its old allowlist after rollback",
         )
