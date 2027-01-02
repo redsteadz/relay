@@ -1066,6 +1066,7 @@ async function runPass(): Promise<LocalFilingPassResult> {
 
 let runningPass: Promise<LocalFilingPassResult> | undefined;
 let rerunRequested = false;
+let passGeneration = 0;
 
 /**
  * Files every capture in every profile on the phone that has local rules.
@@ -1080,6 +1081,7 @@ export function runLocalFilingPass(): Promise<LocalFilingPassResult> {
     rerunRequested = true;
     return runningPass;
   }
+  const generation = passGeneration;
   const run = async (): Promise<LocalFilingPassResult> => {
     let combined: LocalFilingPassResult = { changed: 0, failed: 0, profiles: 0 };
     try {
@@ -1095,10 +1097,24 @@ export function runLocalFilingPass(): Promise<LocalFilingPassResult> {
       }
       return combined;
     } finally {
-      runningPass = undefined;
-      rerunRequested = false;
+      if (generation === passGeneration) {
+        runningPass = undefined;
+        rerunRequested = false;
+      }
     }
   };
   runningPass = run();
   return runningPass;
+}
+
+/**
+ * Drops the module's in-flight pass state so a failed test cannot block later ones.
+ *
+ * An abandoned pass keeps running in the background, so the generation check above keeps its
+ * `finally` from clearing a newer pass's state.
+ */
+export function resetLocalFilingPassForTests(): void {
+  passGeneration += 1;
+  runningPass = undefined;
+  rerunRequested = false;
 }

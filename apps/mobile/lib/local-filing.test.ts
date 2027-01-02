@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 const shared = vi.hoisted(() => {
   const state: {
@@ -64,7 +64,7 @@ const { deleteLocalFilterRule, listLocalFilterRevisions, saveLocalFilterRule } =
   await import("./local-store/filterRules");
 const { createLocalCategory, updateLocalCategory } = await import("./local-store/categories");
 const { loadNodeSqlite, nodeSqliteLocalStore } = await import("./local-store/node-sqlite");
-const { runLocalFilingPass } = await import("./local-filing");
+const { resetLocalFilingPassForTests, runLocalFilingPass } = await import("./local-filing");
 
 const sqlite = await loadNodeSqlite();
 const TENANT = "profile-local";
@@ -204,6 +204,7 @@ async function fileCaptureInArchivedCategory(store: LocalStore) {
 }
 
 beforeEach(() => {
+  resetLocalFilingPassForTests();
   vi.clearAllMocks();
   shared.deriveArchivedCaptures.mockResolvedValue({
     derived: 0,
@@ -216,6 +217,10 @@ beforeEach(() => {
     decisions: new Map(),
     evaluated: 0,
   });
+});
+
+afterEach(() => {
+  resetLocalFilingPassForTests();
 });
 
 describe.skipIf(sqlite === undefined)("local filing pass", () => {
