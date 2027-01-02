@@ -6710,7 +6710,11 @@ VALUES
         return created
 
     def open_manage_apps(self) -> str:
-        screen = self.open_notification_source()
+        current = self.dump_xml()
+        if "Manage apps" in current and "Android notifications" in current:
+            screen = current
+        else:
+            screen = self.open_notification_source()
         if not self.tap_text("Manage apps", screen):
             self.snapshot("manage-apps-button-miss", include_full_logcat=True)
             raise CheckFailure("Manage apps button not found on Android notifications")
