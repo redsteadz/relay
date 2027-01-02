@@ -125,9 +125,11 @@ issue numbers to be attached.
      writes nothing; editing and disabling a rule re-files and withdraws; server rows stay; a body
      rule reads the archived envelope, reads only new captures on later passes and reads the whole
      archive once more when the rule changes; a semantic clause records method and model after the
-     phone's model answers; text-rule results are saved before a model call can hang, each model
-     answer is saved before the next call finishes, captures are asked newest first and arrivals
-     saved between calls are asked next; source facts are queried only for the rows being filed;
+     phone's model answers; text-rule results are saved and announced before a model call can hang,
+     each model answer is saved before the next call finishes, captures are asked newest first and
+     arrivals saved between calls are asked next (a derivation failure in that re-check does not
+     stop filing); a match or Not sure row keeps the model that answered it across a config switch
+     and rule pause/enable; source facts are queried only for the rows being filed;
      model no-matches are remembered per capture and rule revision so the ninth capture is asked on
      the next pass, and failed requests move behind captures never asked instead of blocking the
      queue; a revision with an identical plan copies settled answers so pause, enable and rename
@@ -203,6 +205,10 @@ issue numbers to be attached.
      summaries; filtered totals narrow counts and apps by app, source and date; the Removed list
      looks up hidden ids directly instead of scanning the archive; `too-large` stays separate from
      `unreadable`; low storage is reported; demo reads nothing.
+   - `apps/mobile/lib/background-capture-sync.integration.test.ts`: the headless task runs the real
+     derivation and filing passes; an arrival placed only in the archive during the first model call
+     is derived, files its text rule and is visible before the next model call, and the model names
+     from the answered rows stay intact.
    - `apps/mobile/lib/device-derivation.test.ts`: derivation pages archive metadata across profiles
      with no session, skips already-derived rows before asking for envelopes, decrypts only the
      rest, skips unreadable envelopes, stops a background wake at the first page with nothing new

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 const shared = vi.hoisted(() => {
   const state: {
     getArchiveEnvelopes: Mock<(entries: { id: string; profileId: string }[]) => Promise<unknown[]>>;
+    deriveArchivedCaptures: Mock<(options?: unknown) => Promise<unknown>>;
     notifications: Mock<(...args: unknown[]) => void>;
     readConfig: Mock<(tenantId?: string) => Promise<unknown>>;
     resolveAwaitingModel: Mock<
@@ -19,6 +20,7 @@ const shared = vi.hoisted(() => {
     store: unknown;
   } = {
     getArchiveEnvelopes: vi.fn(),
+    deriveArchivedCaptures: vi.fn(),
     notifications: vi.fn(),
     readConfig: vi.fn(),
     resolveAwaitingModel: vi.fn(),
@@ -41,6 +43,9 @@ vi.mock("expo-crypto", () => {
 vi.mock("./local-store/database", () => ({
   localStoreSupported: () => true,
   openLocalStore: () => Promise.resolve(shared.store),
+}));
+vi.mock("./device-derivation", () => ({
+  deriveArchivedCaptures: shared.deriveArchivedCaptures,
 }));
 vi.mock("./device-semantic-config", () => ({
   readDeviceSemanticConfig: shared.readConfig,
@@ -200,6 +205,11 @@ async function fileCaptureInArchivedCategory(store: LocalStore) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  shared.deriveArchivedCaptures.mockResolvedValue({
+    derived: 0,
+    notDerivable: 0,
+    skipped: 0,
+  });
   shared.getArchiveEnvelopes.mockResolvedValue([]);
   shared.readConfig.mockResolvedValue(undefined);
   shared.resolveAwaitingModel.mockResolvedValue({
@@ -1078,7 +1088,10 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
       const pass = runLocalFilingPass();
       await vi.waitFor(() => expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(1));
 
-      // The model call is still hanging, and the text rule's row is already saved and marked.
+      // The model call is still hanging, and the text rule's row is already saved, marked and
+      // announced to archive readers.
+      expect(shared.notifications).toHaveBeenCalledTimes(1);
+      expect(shared.notifications).toHaveBeenCalledWith("all");
       const savedText = (await allClassificationRowsFor(store, textCapture)).filter(
         (row) => row.superseded_at === null,
       );
@@ -1114,6 +1127,8 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
           model: "synthetic-model",
         },
       ]);
+      // One announcement for the text stage and one for the model answer, none repeated at the end.
+      expect(shared.notifications).toHaveBeenCalledTimes(2);
     } finally {
       close();
     }
@@ -1281,6 +1296,97 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         { decision: "no-match", source_item_id: newer },
         { decision: "no-match", source_item_id: arrival },
       ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps filing when the re-check derivation fails", async () => {
+    const { close, store } = localStoreDouble();
+    shared.store = store;
+    try {
+      const shop = await createLocalCategory(store, TENANT, { slug: "shop", name: "Shop" });
+      const receipts = await createLocalCategory(store, TENANT, {
+        slug: "receipts",
+        name: "Receipts",
+      });
+      await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Alpha", intent: "sender contains shop", categoryId: shop.id },
+        () => NOW,
+      );
+      const semantic = await saveLocalFilterRule(
+        store,
+        TENANT,
+        { name: "Zeta", intent: "Does this message contain a receipt?", categoryId: receipts.id },
+        () => NOW,
+      );
+      const older = captureId(1);
+      const newer = captureId(2);
+      const arrival = captureId(3);
+      await insertCapture(store, {}, older, new Date(Date.parse(NOW) + 1_000).toISOString());
+      await insertCapture(store, {}, newer, new Date(Date.parse(NOW) + 2_000).toISOString());
+      shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+        Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+      );
+      shared.readConfig.mockResolvedValue({
+        activeSince: NOW,
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "synthetic-model",
+        protocol: "openai",
+      });
+      shared.deriveArchivedCaptures.mockRejectedValueOnce(new Error("synthetic derive failure"));
+      const pendingCalls: { filterRuleId: string; sourceItemId: string }[] = [];
+      const releases: Array<
+        (value: {
+          decisions: Map<string, Map<string, "match" | "no-match" | "undecided">>;
+          evaluated: number;
+        }) => void
+      > = [];
+      shared.resolveAwaitingModel.mockImplementation(
+        (pending: { capture: { sourceItemId: string }; filterRuleId: string }[]) => {
+          const entry = pending[0];
+          pendingCalls.push({
+            filterRuleId: entry.filterRuleId,
+            sourceItemId: entry.capture.sourceItemId,
+          });
+          return new Promise((resolve) => {
+            releases.push(resolve);
+          });
+        },
+      );
+
+      const pass = runLocalFilingPass();
+      await vi.waitFor(() => expect(pendingCalls).toHaveLength(1));
+      expect(pendingCalls[0]?.sourceItemId).toBe(newer);
+      await insertCapture(
+        store,
+        { sender: "Example Shop" },
+        arrival,
+        new Date(Date.parse(NOW) + 3_000).toISOString(),
+      );
+      releases[0]({
+        decisions: new Map([[newer, new Map([[semantic.rule.id, "no-match" as const]])]]),
+        evaluated: 1,
+      });
+
+      await vi.waitFor(() => expect(pendingCalls).toHaveLength(2));
+      expect(pendingCalls[1]?.sourceItemId).toBe(older);
+      expect(shared.deriveArchivedCaptures).toHaveBeenCalledWith({
+        stopAtFirstUnchangedPage: true,
+      });
+      expect(
+        (await allClassificationRowsFor(store, arrival)).filter(
+          (row) => row.superseded_at === null,
+        ),
+      ).toMatchObject([{ category_id: shop.id, method: "deterministic" }]);
+
+      releases[1]({
+        decisions: new Map([[older, new Map([[semantic.rule.id, "no-match" as const]])]]),
+        evaluated: 1,
+      });
+      await expect(pass).resolves.toMatchObject({ failed: 0 });
     } finally {
       close();
     }
@@ -2137,6 +2243,152 @@ describe.skipIf(sqlite === undefined)("local filing pass", () => {
         expect((await currentRows(store))[0]).toMatchObject({ category_id: work.id });
         expect(shared.resolveAwaitingModel).toHaveBeenCalledTimes(1);
         expect(asked).toEqual([[CAPTURE]]);
+      } finally {
+        close();
+      }
+    });
+
+    it("keeps the model that answered a match after a pause, enable and model switch", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const work = await createLocalCategory(store, TENANT, {
+          slug: "receipts",
+          name: "Receipts",
+        });
+        const first = await saveLocalFilterRule(
+          store,
+          TENANT,
+          { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+          () => "2027-01-01T09:00:00.000Z",
+        );
+        shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+          Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+        );
+        shared.readConfig.mockResolvedValue({ ...MODEL_CONFIG, model: "model-a" });
+        shared.resolveAwaitingModel.mockResolvedValue({
+          decisions: new Map([[CAPTURE, new Map([[first.rule.id, "match"]])]]),
+          evaluated: 1,
+        });
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({
+          filter_rule_id: first.rule.id,
+          model: "model-a",
+        });
+        shared.resolveAwaitingModel.mockClear();
+
+        shared.readConfig.mockResolvedValue({ ...MODEL_CONFIG, model: "model-b" });
+        await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: false,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        await runLocalFilingPass();
+        const enabled = await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 2,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:01:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: work.id,
+          filter_rule_id: enabled.rule.id,
+          method: "semantic",
+          model: "model-a",
+        });
+        expect(shared.resolveAwaitingModel).not.toHaveBeenCalled();
+      } finally {
+        close();
+      }
+    });
+
+    it("keeps the model that answered Not sure after a pause, enable and model switch", async () => {
+      const { close, store } = localStoreDouble();
+      shared.store = store;
+      try {
+        await insertCapture(store);
+        const work = await createLocalCategory(store, TENANT, {
+          slug: "receipts",
+          name: "Receipts",
+        });
+        const first = await saveLocalFilterRule(
+          store,
+          TENANT,
+          { name: "Receipts", intent: "Does this message contain a receipt?", categoryId: work.id },
+          () => "2027-01-01T09:00:00.000Z",
+        );
+        shared.getArchiveEnvelopes.mockImplementation((rows: { id: string; profileId: string }[]) =>
+          Promise.resolve(rows.map((row) => envelopeItem(row.id))),
+        );
+        shared.readConfig.mockResolvedValue({ ...MODEL_CONFIG, model: "model-a" });
+        shared.resolveAwaitingModel.mockResolvedValue({
+          decisions: new Map([[CAPTURE, new Map([[first.rule.id, "undecided"]])]]),
+          evaluated: 1,
+          notSure: new Map([[CAPTURE, new Map([[first.rule.id, { confidence: 0.65 }]])]]),
+        });
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: null,
+          filter_rule_id: first.rule.id,
+          method: "semantic",
+          model: "model-a",
+          rationale: "Not sure",
+        });
+        shared.resolveAwaitingModel.mockClear();
+
+        shared.readConfig.mockResolvedValue({ ...MODEL_CONFIG, model: "model-b" });
+        await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: false,
+            expectedVersion: 1,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:00:00.000Z",
+        );
+        await runLocalFilingPass();
+        await saveLocalFilterRule(
+          store,
+          TENANT,
+          {
+            name: "Receipts",
+            intent: "Does this message contain a receipt?",
+            categoryId: work.id,
+            enabled: true,
+            expectedVersion: 2,
+            seriesId: first.rule.seriesId,
+          },
+          () => "2027-01-01T11:01:00.000Z",
+        );
+        expect(await runLocalFilingPass()).toMatchObject({ changed: 1, failed: 0 });
+        expect((await currentRows(store))[0]).toMatchObject({
+          category_id: null,
+          method: "semantic",
+          model: "model-a",
+          rationale: "Not sure",
+        });
+        expect(shared.resolveAwaitingModel).not.toHaveBeenCalled();
       } finally {
         close();
       }

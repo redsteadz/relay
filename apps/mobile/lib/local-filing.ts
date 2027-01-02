@@ -37,6 +37,7 @@ import {
 
 import RelayDeviceIngress from "../modules/relay-device-ingress";
 import { notifyArchiveChanged } from "./archive-change-signal";
+import { deriveArchivedCaptures } from "./device-derivation";
 import { readDeviceSemanticConfig } from "./device-semantic-config";
 import { demoModeEnabled } from "./demo/mode";
 import { resolveAwaitingModel } from "./device-semantic-filing";
@@ -586,7 +587,9 @@ function localWritesFor(
   return writes.map((write) => {
     const key = semanticKey(write.sourceItemId, write.filterRuleId);
     const semantic = semanticDecisions.get(write.sourceItemId)?.get(write.filterRuleId) === "match";
-    const model = semanticModel ?? semanticModels.get(key);
+    // The model recorded on the answer that decided this row wins over the currently configured one:
+    // the reader may have switched endpoints after that answer and before this pass re-applied it.
+    const model = semanticModels.get(key) ?? semanticModel;
     return {
       categoryId: write.categoryId,
       filterRuleId: write.filterRuleId,
@@ -644,7 +647,8 @@ function notSureWritesFor(
       continue;
     }
     notSureWritten.add(sourceItemId);
-    const model = semanticModel ?? semanticModels.get(key);
+    // Keep the model that produced this below-threshold answer even if the configuration changed.
+    const model = semanticModels.get(key) ?? semanticModel;
     notSureWrites.push({
       categoryId: undefined,
       confidence,
@@ -836,6 +840,17 @@ async function fileProfile(
   for (;;) {
     if (recheckFresh) {
       recheckFresh = false;
+      // While Relay is closed only the archive receives arrivals; derive them before re-reading
+      // source_items. Derivation is advisory here, so a failure must not stop the filing pass.
+      try {
+        await deriveArchivedCaptures({ stopAtFirstUnchangedPage: true });
+      } catch (error: unknown) {
+        logMobileError("background.local_filing_arrival_derivation_failed", error, {
+          code: "LOCAL_FILING_ARRIVAL_DERIVATION_FAILED",
+          integration: "relay-device-ingress",
+          operation: "deriveArchivedCaptures",
+        });
+      }
       const fresh = await freshCapturesForProfile(
         database,
         profileId,
@@ -899,6 +914,9 @@ async function fileProfile(
       );
       changed += result.changed;
       failed += result.failed;
+      // Announce each settled stage while a long model wait is still running, so an open inbox
+      // shows a text-rule result without waiting for the rest of the pass.
+      if (result.changed > 0) notifyArchiveChanged("all");
       if (result.failed > 0) return { changed, failed };
       applySavedClassificationState(profile, localWrites, notSureWrites, withdrawals);
     }
@@ -1073,7 +1091,6 @@ export function runLocalFilingPass(): Promise<LocalFilingPassResult> {
           failed: combined.failed + result.failed,
           profiles: Math.max(combined.profiles, result.profiles),
         };
-        if (result.changed > 0) notifyArchiveChanged("all");
         if (!rerunRequested) break;
       }
       return combined;

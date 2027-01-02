@@ -81,10 +81,14 @@ build flag existed only in JavaScript.
 - **Text rules settle before a model can hold them up.** The filing pass records deterministic
   classifications and withdrawals before making any model request. Each model answer is recorded as
   soon as it arrives, before the next request starts; pending captures are asked newest first, and
-  between requests the pass looks for captures saved since it loaded, classifies and records their
-  text-rule results, and asks about the new arrivals before older waiting ones. A slow or hung
-  model therefore cannot delay deterministic filing, and an answer already received is not lost if
-  the wake is cut short.
+  between requests the pass derives archive arrivals (stopping at the first unchanged metadata page;
+  a derivation failure is logged and does not stop filing), looks for captures saved since it
+  loaded, classifies and records their text-rule results, and asks about the new arrivals before
+  older waiting ones. Each stage that changes rows announces an archive change immediately, so an
+  open inbox shows a text-rule result while a model call is still running. A slow or hung model
+  therefore cannot delay deterministic filing, and an answer already received is not lost if the
+  wake is cut short. A semantic row and a Not sure row keep the model recorded with the answer that
+  produced them, even if the configured model has changed before the rule is re-applied.
 - **A raced pass is followed up before anyone reports done.** Both `deriveArchivedCaptures` and
   `runLocalFilingPass` share an in-flight pass with a caller and queue one follow-up pass when that
   caller arrived during it. The promise returned to every caller resolves only after the follow-up
