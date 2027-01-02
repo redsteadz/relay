@@ -62,6 +62,7 @@ adbd shell settings put global stay_on_while_plugged_in 7 >/dev/null
 adbd shell settings put global auto_time 0 >/dev/null
 adbd shell settings put global auto_time_zone 0 >/dev/null
 adbd shell setprop persist.sys.timezone UTC >/dev/null
+adbd shell cmd alarm set-timezone UTC >/dev/null 2>&1 || true
 set_device_time_epoch "$(date +%s)"
 adbd shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 adbd shell wm dismiss-keyguard >/dev/null 2>&1 || true

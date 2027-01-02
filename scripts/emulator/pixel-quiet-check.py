@@ -8,7 +8,10 @@ test packages, com.redsteadz.quietprobe and com.redsteadz.quietsender:
   reaches the host; no --noredact, no root, no logcat clearing
 - no changes to Do Not Disturb, volume, ringer mode or screen timeout
 - refuses to start when the phone is locked or the screen is off, DND is on, the ringer is not
-  normal, notification volume is 0, or a call is active
+  normal, notification volume is 0, or any reported call state is not 0
+- locked/unlocked is worked out on the phone; the current window focus never leaves the device
+- starts an on-phone dead-man timer (~7 minutes) before installing or muting anything: if the
+  computer loses its adb connection or dies, the phone itself removes the listener and both apps
 - stops if a call comes in, DND turns on, the screen locks/turns off, or 6 minutes elapse
 - method C only: 3 unheld baselines, 20 quiet and 20 normal messages, no CPU load
 - cleanup always runs (including on failure and when killed): removes both test apps, confirms
@@ -49,6 +52,44 @@ BASELINE_WAIT = 1.2
 BASELINE_N = 3
 QUIET_N = 20
 ALLOW_N = 20
+DEADMAN_DIR = "/data/local/tmp"
+DEADMAN_TOKEN = f"{DEADMAN_DIR}/relay-quiet-deadman.token"
+DEADMAN_STATUS = f"{DEADMAN_DIR}/relay-quiet-deadman.status"
+DEADMAN_LOG = f"{DEADMAN_DIR}/relay-quiet-deadman.log"
+DEADMAN_PID = f"{DEADMAN_DIR}/relay-quiet-deadman.pid"
+DEADMAN_SCRIPT = f"{DEADMAN_DIR}/relay-quiet-deadman.sh"
+DEFAULT_DEADMAN_S = 420
+
+DEADMAN_SHELL = """#!/system/bin/sh
+# On-device dead-man cleanup for the Pixel Quiet probe check.
+# Runs on the phone; removes the listener and both test apps even if the host connection is gone.
+runid="$1"
+delay="${2:-420}"
+token=/data/local/tmp/relay-quiet-deadman.token
+status=/data/local/tmp/relay-quiet-deadman.status
+log=/data/local/tmp/relay-quiet-deadman.log
+echo "armed runid=$runid pid=$$ at=$(date +%s)" >> "$log"
+i=0
+while [ "$i" -lt "$delay" ]; do
+  sleep 1
+  i=$((i + 1))
+  if [ "$(cat "$token" 2>/dev/null)" != "$runid" ]; then
+    echo "disarmed runid=$runid at=$(date +%s)" >> "$log"
+    exit 0
+  fi
+done
+if [ "$(cat "$token" 2>/dev/null)" != "$runid" ]; then exit 0; fi
+echo "firing runid=$runid at=$(date +%s)" >> "$log"
+am broadcast -n com.redsteadz.quietprobe/.ControlReceiver -a com.redsteadz.quietprobe.RESET --include-stopped-packages >/dev/null 2>&1
+am broadcast -a com.redsteadz.quietsender.CLEAR -n com.redsteadz.quietsender/.QuietSenderReceiver >/dev/null 2>&1
+cmd notification disallow_listener com.redsteadz.quietprobe/.ProbeListenerService >/dev/null 2>&1
+pm uninstall com.redsteadz.quietprobe >/dev/null 2>&1
+pm uninstall com.redsteadz.quietsender >/dev/null 2>&1
+hints=$(dumpsys notification 2>/dev/null | grep -m1 -E 'mListenerHints:[[:space:]]*[0-9]+' | sed 's/.*mListenerHints://' | tr -d '\\r ')
+apps=$(pm list packages 2>/dev/null | grep -E '^package:com\\.redsteadz\\.(quietprobe|quietsender)$' | tr '\\n' ',')
+echo "fired runid=$runid at=$(date +%s) hints=$hints apps=$apps" > "$status"
+rm -f "$token"
+"""
 
 
 def sha256(path: Path) -> str:
@@ -172,43 +213,42 @@ class Device:
         }
 
     def safety_state(self) -> dict:
+        # Locked/unlocked is derived on the phone. The window focus names the app that is open,
+        # so it is never sent to the host, logged, or stored in the run directory.
         cmd = (
-            "echo wake=$(dumpsys power 2>/dev/null | grep -m1 -E 'mWakefulness=' "
+            "wake=$(dumpsys power 2>/dev/null | grep -m1 -E 'mWakefulness=' "
             "| sed 's/.*mWakefulness=//' | tr -d '\\r'); "
-            "echo call=$(dumpsys telephony.registry 2>/dev/null | grep -m1 -E 'mCallState=[0-9]+' "
-            "| sed 's/.*mCallState=//' | tr -d '\\r'); "
-            "echo zen=$(settings get global zen_mode 2>/dev/null | tr -d '\\r'); "
-            "dumpsys window 2>/dev/null | grep -m4 -E "
-            "'isKeyguardShowing=|mDreamingLockscreen=|mShowingLockscreen=|mKeyguardShowing=|mCurrentFocus='"
+            "calls=$(dumpsys telephony.registry 2>/dev/null | grep -E 'mCallState=[0-9]+' "
+            "| sed 's/.*mCallState=//' | tr -d '\\r' | tr '\\n' ','); "
+            "zen=$(settings get global zen_mode 2>/dev/null | tr -d '\\r'); "
+            "win=$(dumpsys window 2>/dev/null); "
+            "locked=unknown; "
+            "if echo \"$win\" | grep -Eq "
+            "'(isKeyguardShowing|mDreamingLockscreen|mShowingLockscreen|mKeyguardShowing)=true'; "
+            "then locked=1; "
+            "else focus=$(echo \"$win\" | grep -m1 'mCurrentFocus=' | sed 's/.*mCurrentFocus=//'); "
+            "case \"$focus\" in "
+            "*Keyguard*) locked=1 ;; "
+            '""|*NotificationShade*|null*) locked=unknown ;; '
+            "*) locked=0 ;; "
+            "esac; fi; "
+            "echo wake=$wake; echo calls=$calls; echo zen=$zen; echo locked=$locked"
         )
         out = self.sh(cmd, timeout=15)
-        wake = re.search(r"wake=(\w+)", out)
-        call = re.search(r"call=(\d+)", out)
+        wake = re.search(r"wake=(\S+)", out)
+        calls_raw = re.search(r"calls=([^\n]*)", out)
+        calls = [c.strip() for c in calls_raw.group(1).split(",") if c.strip()] if calls_raw else []
         zen = re.search(r"zen=(\S+)", out)
-        flags = dict(
-            re.findall(
-                r"(isKeyguardShowing|mDreamingLockscreen|mShowingLockscreen|mKeyguardShowing)=(\w+)",
-                out,
-            )
+        locked_raw = re.search(r"locked=(1|0|unknown)", out)
+        locked = (
+            {"1": True, "0": False, "unknown": None}.get(locked_raw.group(1))
+            if locked_raw
+            else None
         )
-        focus = re.search(r"mCurrentFocus=(.*)", out)
-        focus_text = focus.group(1).strip() if focus else None
-        locked = None
-        if flags:
-            locked = any(v.lower() == "true" for v in flags.values())
-        if focus_text and "Keyguard" in focus_text:
-            locked = True
-        if locked is None and focus_text and "NotificationShade" not in focus_text:
-            # no keyguard flags on this build; a normal app/launcher window means unlocked
-            locked = False
-        if locked is None and focus_text and "NotificationShade" in focus_text:
-            locked = None
         return {
             "wake": wake.group(1) if wake else None,
-            "call": call.group(1) if call else None,
+            "calls": calls,
             "zen": zen.group(1) if zen else None,
-            "keyguard_flags": flags,
-            "focus": focus_text,
             "locked": locked,
         }
 
@@ -233,6 +273,8 @@ class PixelQuietCheck:
         self.emulator = False
         self.vibration_available = True
         self.abort_reason = None
+        self.deadman_runid = None
+        self.deadman_armed = False
 
     def log(self, msg: str):
         line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
@@ -270,19 +312,16 @@ class PixelQuietCheck:
         if st["wake"] != "Awake":
             raise Refused(f"phone screen is off or asleep (mWakefulness={st['wake']})")
         if st["locked"] is not False:
-            raise Refused(
-                "phone is locked or unlock state cannot be confirmed "
-                f"(keyguard={st['keyguard_flags']} focus={st['focus']})"
-            )
+            raise Refused("phone is locked or unlock state cannot be confirmed")
         if st["zen"] != "0":
             raise Refused(f"Do Not Disturb is on (zen_mode={st['zen']}); turn it off first")
         filt = self.d.interruption_filter()
         if filt is not None and filt != "1":
             raise Refused(f"Do Not Disturb interruption filter is active (mInterruptionFilter={filt})")
-        if st["call"] is None:
+        if not st["calls"]:
             raise Refused("cannot read call state (mCallState) on this phone")
-        if st["call"] != "0":
-            raise Refused(f"a call is active (mCallState={st['call']})")
+        if any(c != "0" for c in st["calls"]):
+            raise Refused(f"a call is active (mCallState={','.join(st['calls'])})")
         snap = self.d.settings_snapshot()
         if snap["mode_ringer"] != "2":
             raise Refused(
@@ -302,11 +341,11 @@ class PixelQuietCheck:
             "preconditions ok: wake=Awake unlocked=true zen_mode=0 interruption_filter="
             f"{snap['interruption_filter']} mode_ringer={snap['mode_ringer']} "
             f"screen_off_timeout={snap['screen_off_timeout']} volume={snap['notification_volume']!r} "
-            f"relay_listener={relay} hints={self.pre_hints}"
+            f"relay_listener={relay} hints={self.pre_hints} "
+            f"call_states={len(st['calls'])} all_zero=true"
         )
         return {
-            "safety": {k: v for k, v in st.items() if k != "keyguard_flags"},
-            "keyguard_flags": st["keyguard_flags"],
+            "safety": st,
             "settings": snap,
             "relay_listeners": relay,
             "listener_hints": self.pre_hints,
@@ -319,13 +358,13 @@ class PixelQuietCheck:
         if st["wake"] != "Awake":
             raise TestAbort(f"screen_off_or_asleep:mWakefulness={st['wake']}")
         if st["locked"] is not False:
-            raise TestAbort(f"phone_locked:keyguard={st['keyguard_flags']} focus={st['focus']}")
+            raise TestAbort("phone_locked")
         if st["zen"] != "0":
             raise TestAbort(f"dnd_enabled:zen_mode={st['zen']}")
-        if st["call"] is None:
+        if not st["calls"]:
             raise TestAbort("call_state_unavailable")
-        if st["call"] != "0":
-            raise TestAbort(f"call_in_progress:mCallState={st['call']}")
+        if any(c != "0" for c in st["calls"]):
+            raise TestAbort(f"call_in_progress:mCallState={','.join(st['calls'])}")
 
     def keep_awake(self):
         # A HOME key event resets Android's user-activity timer without touching any setting.
@@ -619,6 +658,50 @@ class PixelQuietCheck:
                 out.append(ev)
         return out
 
+    # ---------- on-phone dead-man timer ----------
+    def arm_deadman(self):
+        if not self.args.deadman_s or self.args.deadman_s <= 0:
+            raise RuntimeError("dead-man timer must be enabled (positive --deadman-s)")
+        runid = f"{int(time.time())}-{os.getpid()}"
+        path = self.out / "deadman.sh"
+        path.write_text(DEADMAN_SHELL)
+        out = self.adb("push", str(path), DEADMAN_SCRIPT, timeout=30).strip()
+        if "pushed" not in out.lower() and "error" in out.lower():
+            raise RuntimeError(f"could not push dead-man script: {out}")
+        launch = (
+            f"rm -f {DEADMAN_STATUS} {DEADMAN_LOG} {DEADMAN_PID}; "
+            f"printf '%s' {shlex.quote(runid)} > {DEADMAN_TOKEN}; "
+            f"chmod 644 {DEADMAN_TOKEN} {DEADMAN_SCRIPT}; "
+            f"setsid sh {DEADMAN_SCRIPT} {shlex.quote(runid)} {int(self.args.deadman_s)} "
+            f">/dev/null 2>&1 </dev/null & "
+            f"echo $! > {DEADMAN_PID}; sleep 0.8; "
+            f"echo token=$(cat {DEADMAN_TOKEN} 2>/dev/null); "
+            f"echo pid=$(cat {DEADMAN_PID} 2>/dev/null); "
+            f"echo alive=$(kill -0 $(cat {DEADMAN_PID} 2>/dev/null) 2>/dev/null && echo yes || echo no)"
+        )
+        out = self.sh(launch, timeout=15)
+        flat = " ".join(out.split())
+        self.log(f"dead-man timer armed on phone ({self.args.deadman_s}s): {flat}")
+        log_text = self.sh(f"cat {DEADMAN_LOG} 2>/dev/null").strip()
+        if f"token={runid}" not in out or "alive=yes" not in out or f"armed runid={runid}" not in log_text:
+            raise RuntimeError(f"on-phone dead-man timer did not arm: {out.strip()!r} log={log_text!r}")
+        self.deadman_runid = runid
+        self.deadman_armed = True
+
+    def disarm_deadman(self):
+        out = self.sh(
+            f"rm -f {DEADMAN_TOKEN}; sleep 1.5; cat {DEADMAN_LOG} 2>/dev/null",
+            timeout=15,
+        ).strip()
+        try:
+            (self.out / "deadman-device.log").write_text(out + "\n")
+        except Exception:
+            pass
+        if self.deadman_runid and f"disarmed runid={self.deadman_runid}" not in out and \
+                f"fired runid={self.deadman_runid}" not in out:
+            self.log(f"warning: dead-man disarm not confirmed in device log: {out!r}")
+        return out
+
     # ---------- setup ----------
     def setup(self):
         self.log("setup: device time and APKs")
@@ -654,6 +737,9 @@ class PixelQuietCheck:
         for label, apk in (("probe", self.args.probe_apk), ("sender", self.args.sender_apk)):
             if not apk.exists():
                 raise RuntimeError(f"{label} apk not found: {apk}")
+        # Arm the on-phone cleanup timer before installing anything or changing listener state.
+        self.arm_deadman()
+        for label, apk in (("probe", self.args.probe_apk), ("sender", self.args.sender_apk)):
             out = self.adb("install", "-r", str(apk), timeout=120)
             self.log(f"install {label}: {out.strip().splitlines()[-1] if out.strip() else 'no output'}")
             if "Success" not in out:
@@ -1051,7 +1137,7 @@ class PixelQuietCheck:
 
         result = {"label": label, "apps_removed": False, "listener_hints": None,
                   "relay_listener_present": False, "test_listeners": "", "settings_unchanged": None,
-                  "ok": False}
+                  "deadman_disarmed": False, "ok": False}
         try:
             if self.pre_settings:
                 note("cancel probe work and remove both test apps")
@@ -1079,6 +1165,13 @@ class PixelQuietCheck:
                 apps_removed = installed == ""
                 relay_present = RELAY_PKG in relay
                 settings_unchanged = post_settings == self.pre_settings
+                ok = bool(
+                    apps_removed
+                    and hints == 0
+                    and relay_present
+                    and not test_listeners
+                    and settings_unchanged
+                )
                 result.update({
                     "apps_removed": apps_removed,
                     "listener_hints": hints,
@@ -1089,18 +1182,17 @@ class PixelQuietCheck:
                     "settings_before": self.pre_settings,
                     "settings_after": post_settings,
                     "settings_unchanged": settings_unchanged,
-                    "ok": bool(
-                        apps_removed
-                        and hints == 0
-                        and relay_present
-                        and not test_listeners
-                        and settings_unchanged
-                    ),
+                    "ok": ok,
                 })
+                if ok:
+                    self.disarm_deadman()
+                    result["deadman_disarmed"] = True
+                else:
+                    note("cleanup incomplete; leaving the on-phone dead-man timer armed")
                 note(
                     f"apps_removed={apps_removed} mListenerHints={hints} "
                     f"relay_listener_present={relay_present} test_listeners={test_listeners!r} "
-                    f"settings_unchanged={settings_unchanged}"
+                    f"settings_unchanged={settings_unchanged} deadman_disarmed={result['deadman_disarmed']}"
                 )
             else:
                 note("no pre-state; device not ready for cleanup")
@@ -1158,7 +1250,9 @@ class PixelQuietCheck:
         lines.append(
             "Privacy: every dump and logcat query was filtered on the device to "
             "com.redsteadz.quietprobe and com.redsteadz.quietsender; no --noredact, no root, "
-            "no logcat clearing. No DND, volume, ringer mode or screen timeout was changed."
+            "no logcat clearing. Locked/unlocked is worked out on the phone; window focus is "
+            "never sent to the host or written to the run directory. No DND, volume, ringer "
+            "mode or screen timeout was changed."
         )
         lines.append("")
         pre = getattr(self, "prestate", {})
@@ -1252,6 +1346,7 @@ class PixelQuietCheck:
             lines.append(f"- Relay notification access kept: {fmt(cleanup.get('relay_listener_present'))}")
             lines.append(f"- Test listeners left: {cleanup.get('test_listeners')!r}")
             lines.append(f"- DND/volume/ringer/screen timeout unchanged: {fmt(cleanup.get('settings_unchanged'))}")
+            lines.append(f"- On-phone dead-man timer disarmed: {fmt(cleanup.get('deadman_disarmed'))}")
             lines.append(f"- Cleanup ok: {fmt(cleanup.get('ok'))}")
             lines.append("")
         return "\n".join(lines) + "\n"
@@ -1279,7 +1374,7 @@ def cleanup_watch(serial: str, out_dir: str, parent_pid: int):
     # Reuse the checker cleanup with the stored pre-state.
     args = argparse.Namespace(
         serial=serial, out=str(out), probe_apk=DEFAULT_PROBE_APK, sender_apk=DEFAULT_SENDER_APK,
-        hard_stop_s=360,
+        hard_stop_s=360, deadman_s=DEFAULT_DEADMAN_S,
     )
     c = PixelQuietCheck(args)
     c.pre_settings = pre.get("settings")
@@ -1296,6 +1391,7 @@ def cleanup_watch(serial: str, out_dir: str, parent_pid: int):
         f"- Relay notification access kept: {res.get('relay_listener_present')}",
         f"- Test listeners left: {res.get('test_listeners')!r}",
         f"- DND/volume/ringer/screen timeout unchanged: {res.get('settings_unchanged')}",
+        f"- On-phone dead-man timer disarmed: {res.get('deadman_disarmed')}",
         f"- Cleanup ok: {res.get('ok')}",
         "",
     ]
@@ -1313,6 +1409,8 @@ def parse_args(argv=None):
     p.add_argument("--probe-apk", type=Path, default=DEFAULT_PROBE_APK)
     p.add_argument("--sender-apk", type=Path, default=DEFAULT_SENDER_APK)
     p.add_argument("--hard-stop-s", type=int, default=360)
+    p.add_argument("--deadman-s", type=int, default=DEFAULT_DEADMAN_S,
+                   help="on-phone cleanup timeout in seconds (default 420)")
     return p.parse_args(argv)
 
 
