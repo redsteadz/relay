@@ -6217,6 +6217,49 @@ VALUES
             "onboarding notification disclosure",
             "Read notifications keeps its disclosure line",
         )
+        disclosure_link = self.find_node(state, contains="How Relay handles your data")
+        self.require(
+            disclosure_link is not None,
+            "onboarding data link",
+            "setup shows How Relay handles your data",
+        )
+        if disclosure_link is not None:
+            self.tap_node(disclosure_link)
+        data_dialog = self.wait_until(
+            lambda candidate: candidate if "Your data" in candidate and "Done" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if data_dialog is None:
+            self.snapshot("onboarding-data-dialog-miss", include_full_logcat=True)
+            raise CheckFailure("data disclosure dialog did not open from setup")
+        self.require(
+            "Your data" in data_dialog and "Done" in data_dialog,
+            "onboarding data dialog opens",
+            "setup opens the Your data dialog with Done",
+        )
+        self.require(
+            "All apps except ones you turn off. Encrypted on this phone." in data_dialog,
+            "onboarding data dialog content",
+            "data dialog shows the notification disclosure text",
+        )
+        self.snapshot("onboarding-data-dialog")
+        if not self.tap_text("Done", data_dialog):
+            self.snapshot("onboarding-data-dialog-done-miss", include_full_logcat=True)
+            raise CheckFailure("Done not found in data dialog")
+        state = self.wait_until(
+            lambda candidate: candidate if "Set up Relay" in candidate and "Your data" not in candidate else None,
+            10,
+            overlay=False,
+        )
+        if state is None:
+            state = self.dump_xml()
+        self.require(
+            "Set up Relay" in state and "Read notifications" in state and "Your data" not in state,
+            "onboarding returns from data dialog",
+            "Done closes the dialog and returns to Set up Relay",
+        )
+        self.snapshot("onboarding-after-data-dialog")
         allow_bg = self.find_node(state, desc="Allow: Run in background")
         self.require(
             allow_bg is not None,
