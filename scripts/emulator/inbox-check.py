@@ -683,6 +683,20 @@ class InboxRunner:
     def new_ids(self, before: set[str]) -> list[dict[str, str]]:
         return [row for row in self.db_rows() if row["id"] not in before]
 
+    def archive_row_sources(self, archive_ids: list[str]) -> str:
+        """Describe archive rows by source app for all-app delete/rebind failure details."""
+        if not archive_ids:
+            return "[]"
+        quoted = ",".join("'" + row_id.replace("'", "''") + "'" for row_id in archive_ids)
+        out = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT archive_id || '|' || COALESCE(application_id, '?') || '|' || "
+            "COALESCE(subject, '') FROM source_items "
+            f"WHERE archive_id IN ({quoted});\n",
+        )
+        rows = [line.strip() for line in out.splitlines() if line.strip()]
+        return "[" + ", ".join(rows) + "]" if rows else f"[{len(archive_ids)} row(s), not derived]"
+
     def new_ids_for_app(self, before: set[str], package: str) -> list[dict[str, str]]:
         """New archive rows whose source_items row names the given package."""
         new = self.new_ids(before)
@@ -7505,6 +7519,162 @@ VALUES
             "normal notification still captured after skip checks",
         )
         self.snapshot("allapps-skip-kinds-done")
+        # 7. Delete/rebind and stable-capture-identity checks for the next build
+        #    (delete fix 9b8bd3f + stable capture identity). These count new archive rows across
+        #    ALL apps, not only the fixture.
+        self.device("clear-notifications", timeout=30)
+        time.sleep(0.8)
+        before_deleted_post = {row["id"] for row in self.db_rows()}
+        self.device(
+            "notify",
+            "--id",
+            "2360",
+            "--title",
+            "Deleted shade posting",
+            "--text",
+            "This deleted posting must not return.",
+        )
+        deleted_post = self.wait_new_archive_rows(before_deleted_post, 1, timeout=12)
+        self.require(
+            len(deleted_post) >= 1,
+            "fixture posting left in shade for delete",
+            f"new archive rows after posting from fixture: {[row['id'] for row in deleted_post]}",
+        )
+        listed = self.adb_quiet(
+            "shell", "cmd notification list | grep -c com.redsteadz.notificationfixture"
+        ).strip()
+        self.require(
+            listed.isdigit() and int(listed) >= 1,
+            "deleted posting still listed in shade",
+            f"shade lists {listed} fixture notification line(s) before Delete everything",
+        )
+        settings = self.open_settings()
+        xml, delete_node = self.scroll_detail_to(
+            label="Delete all data on this phone", max_swipes=15
+        )
+        self.require(
+            delete_node is not None,
+            "delete row visible for reconnect check",
+            "Settings shows Delete all data on this phone",
+        )
+        self.tap_node(delete_node)
+        dialog = self.wait_until(
+            lambda candidate: candidate
+            if "Delete everything" in candidate and "Type DELETE" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        if dialog is None:
+            self.snapshot("delete-rebind-dialog-miss", include_full_logcat=True)
+            raise CheckFailure("Delete all data dialog did not open for reconnect check")
+        edit_node = next(
+            (n for n in self.nodes(dialog) if n.attrib.get("class", "").endswith("EditText")),
+            None,
+        )
+        if edit_node is None:
+            edit_node = self.find_node(dialog, contains="Type DELETE")
+        if edit_node is None:
+            raise CheckFailure("DELETE confirmation field not found for reconnect check")
+        self.tap_node(edit_node)
+        time.sleep(0.4)
+        self.shell("input text DELETE")
+        time.sleep(0.6)
+        self.dismiss_keyboard()
+        dialog = self.dump_xml()
+        if not self.tap_text("Delete everything", dialog):
+            self.snapshot("delete-rebind-confirm-miss", include_full_logcat=True)
+            raise CheckFailure("Delete everything button not found for reconnect check")
+        success = self.wait_until(
+            lambda candidate: candidate
+            if "Deleted everything" in candidate or "Delete all data" not in candidate
+            else None,
+            25,
+            overlay=False,
+        )
+        if success is None:
+            self.snapshot("delete-rebind-success-miss", include_full_logcat=True)
+            raise CheckFailure("Delete everything success message did not appear for reconnect check")
+        after_delete = {row["id"] for row in self.db_rows()}
+        self.require(
+            len(after_delete) == 0,
+            "delete clears shade posting before listener rebind",
+            f"archive rows still present after Delete everything: {self.archive_row_sources(list(after_delete))}",
+        )
+        # Rebind the listener without opening or relaunching Relay.
+        self.device("listener", "revoke")
+        time.sleep(1.2)
+        self.device("listener", "grant")
+        time.sleep(5.0)
+        returned = self.new_ids(after_delete)
+        self.require(
+            len(returned) == 0,
+            "deleted posting does not return on listener rebind (all apps)",
+            f"rows saved after Delete everything + listener rebind across all apps: "
+            f"{self.archive_row_sources([row['id'] for row in returned])}",
+        )
+        self.snapshot("delete-rebind-no-return")
+        # An edited copy of the deleted posting (same notification id, later post time) and a
+        # brand new notification must both be saved live after the delete.
+        before_edit = {row["id"] for row in self.db_rows()}
+        self.device(
+            "notify",
+            "--id",
+            "2360",
+            "--title",
+            "Edited after delete",
+            "--text",
+            "Edited shade posting after delete.",
+        )
+        edited = self.wait_new_archive_rows(before_edit, 1, timeout=12)
+        self.require(
+            len(edited) >= 1,
+            "edited posting saved after delete",
+            f"new archive rows after editing deleted posting id 2360: "
+            f"{self.archive_row_sources([row['id'] for row in edited])}",
+        )
+        before_brand_new = {row["id"] for row in self.db_rows()}
+        self.device(
+            "notify",
+            "--id",
+            "2361",
+            "--title",
+            "Brand new after delete",
+            "--text",
+            "Brand new posting after delete.",
+        )
+        brand_new = self.wait_new_archive_rows(before_brand_new, 1, timeout=12)
+        self.require(
+            len(brand_new) >= 1,
+            "brand new posting saved after delete",
+            f"new archive rows after posting new id 2361: "
+            f"{self.archive_row_sources([row['id'] for row in brand_new])}",
+        )
+        time.sleep(1.0)
+        listed_after = self.adb_quiet(
+            "shell", "cmd notification list | grep -c com.redsteadz.notificationfixture"
+        ).strip()
+        self.require(
+            listed_after.isdigit() and int(listed_after) >= 2,
+            "edited and brand new postings both remain in shade",
+            f"shade lists {listed_after} fixture notification line(s) before no-delete rebind",
+        )
+        # (3) Without a delete, rebind the listener with those same notifications in the shade:
+        #     no duplicate rows across all apps.
+        before_no_delete_rebind = {row["id"] for row in self.db_rows()}
+        self.device("listener", "revoke")
+        time.sleep(1.2)
+        self.device("listener", "grant")
+        time.sleep(5.0)
+        duplicates = self.new_ids(before_no_delete_rebind)
+        self.require(
+            len(duplicates) == 0,
+            "no duplicate rows on listener rebind without delete (all apps)",
+            f"rows saved again on listener rebind with same notifications in shade: "
+            f"{self.archive_row_sources([row['id'] for row in duplicates])}",
+        )
+        self.snapshot("delete-rebind-stable-identity")
+        self.device("clear-notifications", timeout=30)
         ledger = {
             "archive_ids": self.archive_row_ids(),
             "message_texts": [
