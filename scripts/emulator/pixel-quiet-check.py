@@ -100,6 +100,20 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def cleanup_flag_text(v) -> str:
+    if v is None:
+        return "unknown"
+    return "yes" if v else "no"
+
+
+def cleanup_value_text(v) -> str:
+    if v is None:
+        return "unknown"
+    if isinstance(v, bool):
+        return str(v)
+    return str(v)
+
+
 def new_lines(before, after):
     remaining = Counter(before)
     out = []
@@ -168,44 +182,85 @@ class Device:
         )
         return p.stdout.decode("utf-8", "replace")
 
+    def sh_result(self, cmd: str, timeout: int = 20):
+        """Return (ok, stdout). ok is False when adb got no reply from the device."""
+        try:
+            p = subprocess.run(
+                ["adb", "-s", self.serial, "shell", cmd],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except Exception:
+            return False, ""
+        out = p.stdout.decode("utf-8", "replace")
+        err = p.stderr.decode("utf-8", "replace").strip()
+        if p.returncode != 0 and not out.strip() and err:
+            return False, ""
+        return True, out
+
     def sh_q(self, cmd: str, timeout: int = 20) -> str:
         return self.sh(cmd, timeout=timeout).strip()
 
+    def device_reachable(self) -> bool:
+        try:
+            p = subprocess.run(
+                ["adb", "-s", self.serial, "get-state"],
+                capture_output=True,
+                timeout=10,
+            )
+        except Exception:
+            return False
+        return p.returncode == 0 and p.stdout.decode("utf-8", "replace").strip() == "device"
+
     # ---------- filtered state reads ----------
     def listener_hints(self):
-        out = self.sh("dumpsys notification 2>/dev/null | grep -m1 -E 'mListenerHints:[[:space:]]*[0-9]+'")
+        ok, out = self.sh_result(
+            "dumpsys notification 2>/dev/null | grep -m1 -E 'mListenerHints:[[:space:]]*[0-9]+'"
+        )
+        if not ok:
+            return None
         m = re.search(r"mListenerHints:\s*(\d+)", out)
         return int(m.group(1)) if m else None
 
-    def relay_listeners(self) -> str:
-        return self.sh(
+    def relay_listeners(self):
+        ok, out = self.sh_result(
             "settings get secure enabled_notification_listeners 2>/dev/null "
             "| tr ':' '\\n' | grep -F 'com.redsteadz.relay'"
-        ).strip()
+        )
+        return out.strip() if ok else None
 
-    def test_listeners(self) -> str:
-        return self.sh(
+    def test_listeners(self):
+        ok, out = self.sh_result(
             "settings get secure enabled_notification_listeners 2>/dev/null "
             "| tr ':' '\\n' | grep -E 'com\\.redsteadz\\.(quietprobe|quietsender)'"
-        ).strip()
+        )
+        return out.strip() if ok else None
 
-    def test_packages_installed(self) -> str:
-        return self.sh(
+    def test_packages_installed(self):
+        ok, out = self.sh_result(
             "pm list packages 2>/dev/null "
             "| grep -E '^package:com\\.redsteadz\\.(quietprobe|quietsender)$'"
-        ).strip()
+        )
+        return out.strip() if ok else None
 
     def interruption_filter(self):
-        out = self.sh("dumpsys notification 2>/dev/null | grep -m1 -E 'mInterruptionFilter=[0-9]+'")
+        ok, out = self.sh_result(
+            "dumpsys notification 2>/dev/null | grep -m1 -E 'mInterruptionFilter=[0-9]+'"
+        )
+        if not ok:
+            return None
         m = re.search(r"mInterruptionFilter=(\d+)", out)
         return m.group(1) if m else None
 
     def settings_snapshot(self) -> dict:
+        def q(cmd):
+            ok, out = self.sh_result(cmd)
+            return out.strip() if ok else None
         return {
-            "zen_mode": self.sh_q("settings get global zen_mode"),
-            "mode_ringer": self.sh_q("settings get global mode_ringer"),
-            "screen_off_timeout": self.sh_q("settings get system screen_off_timeout"),
-            "notification_volume": self.sh_q(
+            "zen_mode": q("settings get global zen_mode"),
+            "mode_ringer": q("settings get global mode_ringer"),
+            "screen_off_timeout": q("settings get system screen_off_timeout"),
+            "notification_volume": q(
                 "cmd media_session volume --stream 5 --get 2>/dev/null "
                 "| grep -E 'volume is [0-9]+ in range' | tail -1 || true"
             ),
@@ -329,11 +384,14 @@ class PixelQuietCheck:
                 f"ringer mode is not normal (mode_ringer={snap['mode_ringer']}); "
                 "this test does not change volume or ringer mode"
             )
-        vol = re.search(r"volume is (\d+) in range \[(\d+)\.\.(\d+)\]", snap["notification_volume"])
+        vol = re.search(
+            r"volume is (\d+) in range \[(\d+)\.\.(\d+)\]",
+            snap["notification_volume"] or "",
+        )
         if vol and int(vol.group(1)) == 0:
             raise Refused(f"notification volume is 0 ({snap['notification_volume']})")
         relay = self.d.relay_listeners()
-        if RELAY_PKG not in relay:
+        if not relay or RELAY_PKG not in relay:
             raise Refused("Relay does not have notification access on this phone; refusing to start")
         self.pre_settings = snap
         self.pre_relay_listeners = relay
@@ -1124,23 +1182,31 @@ class PixelQuietCheck:
     # ---------- cleanup ----------
     def do_cleanup(self, label: str = "main"):
         d = self.d
-        lines = []
 
         def note(msg):
             line = f"[cleanup:{label} {datetime.now().strftime('%H:%M:%S')}] {msg}"
             print(line, flush=True)
-            lines.append(line)
             try:
                 with open(self.out / "cleanup.log", "a", buffering=1) as f:
                     f.write(line + "\n")
             except Exception:
                 pass
 
-        result = {"label": label, "apps_removed": False, "listener_hints": None,
-                  "relay_listener_present": False, "test_listeners": "", "settings_unchanged": None,
-                  "deadman_disarmed": False, "ok": False}
+        result = {"label": label, "apps_removed": None, "listener_hints": None,
+                  "relay_listener_present": None, "test_listeners": None,
+                  "settings_unchanged": None, "deadman_disarmed": None, "ok": False,
+                  "unknown_checks": []}
         try:
-            if self.pre_settings:
+            if not self.pre_settings:
+                note("no pre-state; device not ready for cleanup")
+            elif not d.device_reachable():
+                note("device did not reply; cleanup checks unknown")
+                result["unknown_checks"] = [
+                    "apps_removed", "listener_hints", "relay_listener_present",
+                    "test_listeners", "settings_unchanged", "deadman_disarmed", "ok",
+                ]
+                result["error"] = "device_unreachable"
+            else:
                 note("cancel probe work and remove both test apps")
                 self.sh(
                     f"am broadcast -n {PROBE_CTRL} -a {PROBE_PKG}.RESET "
@@ -1163,15 +1229,21 @@ class PixelQuietCheck:
                 relay = self.d.relay_listeners()
                 test_listeners = self.d.test_listeners()
                 post_settings = self.d.settings_snapshot()
-                apps_removed = installed == ""
-                relay_present = RELAY_PKG in relay
-                settings_unchanged = post_settings == self.pre_settings
-                ok = bool(
-                    apps_removed
-                    and hints == 0
-                    and relay_present
-                    and not test_listeners
-                    and settings_unchanged
+                reachable_after = d.device_reachable()
+                apps_removed = (
+                    None if installed is None
+                    else installed == ""
+                )
+                relay_present = None if relay is None else RELAY_PKG in relay
+                test_listeners_clear = None if test_listeners is None else test_listeners == ""
+                settings_after_valid = (
+                    post_settings
+                    if post_settings and all(v is not None for v in post_settings.values())
+                    else None
+                )
+                settings_unchanged = (
+                    None if settings_after_valid is None
+                    else settings_after_valid == self.pre_settings
                 )
                 result.update({
                     "apps_removed": apps_removed,
@@ -1183,23 +1255,50 @@ class PixelQuietCheck:
                     "settings_before": self.pre_settings,
                     "settings_after": post_settings,
                     "settings_unchanged": settings_unchanged,
-                    "ok": ok,
                 })
-                if ok:
-                    self.disarm_deadman()
-                    result["deadman_disarmed"] = True
-                else:
-                    note("cleanup incomplete; leaving the on-phone dead-man timer armed")
-                note(
-                    f"apps_removed={apps_removed} mListenerHints={hints} "
-                    f"relay_listener_present={relay_present} test_listeners={test_listeners!r} "
-                    f"settings_unchanged={settings_unchanged} deadman_disarmed={result['deadman_disarmed']}"
+                result["deadman_disarmed"] = False
+                base_ok = bool(
+                    reachable_after
+                    and apps_removed is True
+                    and hints == 0
+                    and relay_present is True
+                    and test_listeners_clear is True
+                    and settings_unchanged is True
                 )
-            else:
-                note("no pre-state; device not ready for cleanup")
+                if base_ok:
+                    out = self.disarm_deadman()
+                    if not out:
+                        result["deadman_disarmed"] = None
+                    elif self.deadman_runid and (
+                        f"disarmed runid={self.deadman_runid}" in out
+                        or f"fired runid={self.deadman_runid}" in out
+                    ):
+                        result["deadman_disarmed"] = True
+                    else:
+                        result["deadman_disarmed"] = False
+                    result["ok"] = result["deadman_disarmed"] is True
+                else:
+                    note("cleanup incomplete or unknown; leaving the on-phone dead-man timer armed")
+                    result["ok"] = False
+                for key in ("apps_removed", "listener_hints", "relay_listener_present",
+                            "test_listeners", "settings_unchanged", "deadman_disarmed"):
+                    if result.get(key) is None:
+                        result["unknown_checks"].append(key)
+                if not reachable_after:
+                    result["unknown_checks"].append("ok")
+                note(
+                    f"apps_removed={cleanup_value_text(apps_removed)} "
+                    f"mListenerHints={cleanup_value_text(hints)} "
+                    f"relay_listener_present={cleanup_value_text(relay_present)} "
+                    f"test_listeners={cleanup_value_text(test_listeners)!r} "
+                    f"settings_unchanged={cleanup_value_text(settings_unchanged)} "
+                    f"deadman_disarmed={cleanup_value_text(result['deadman_disarmed'])} "
+                    f"ok={result['ok']}"
+                )
         except Exception as e:
             note(f"cleanup exception: {type(e).__name__}: {e}")
             result["error"] = f"{type(e).__name__}: {e}"
+            result["ok"] = False
         (self.out / "cleanup.json").write_text(json.dumps(result, indent=2) + "\n")
         with open(self.out / "cleanup.done", "w") as f:
             f.write("done\n")
@@ -1342,13 +1441,36 @@ class PixelQuietCheck:
         if cleanup is not None:
             lines.append("## Cleanup")
             lines.append("")
-            lines.append(f"- Both test apps removed: {fmt(cleanup.get('apps_removed'))}")
-            lines.append(f"- mListenerHints after uninstall: {cleanup.get('listener_hints')}")
-            lines.append(f"- Relay notification access kept: {fmt(cleanup.get('relay_listener_present'))}")
-            lines.append(f"- Test listeners left: {cleanup.get('test_listeners')!r}")
-            lines.append(f"- DND/volume/ringer/screen timeout unchanged: {fmt(cleanup.get('settings_unchanged'))}")
-            lines.append(f"- On-phone dead-man timer disarmed: {fmt(cleanup.get('deadman_disarmed'))}")
-            lines.append(f"- Cleanup ok: {fmt(cleanup.get('ok'))}")
+            lines.append(
+                f"- Both test apps removed: {cleanup_flag_text(cleanup.get('apps_removed'))}"
+            )
+            lines.append(
+                f"- mListenerHints after uninstall: "
+                f"{cleanup_value_text(cleanup.get('listener_hints'))}"
+            )
+            lines.append(
+                f"- Relay notification access kept: "
+                f"{cleanup_flag_text(cleanup.get('relay_listener_present'))}"
+            )
+            tl = cleanup.get("test_listeners")
+            lines.append(
+                f"- Test listeners left: {'unknown' if tl is None else repr(tl)}"
+            )
+            lines.append(
+                f"- DND/volume/ringer/screen timeout unchanged: "
+                f"{cleanup_flag_text(cleanup.get('settings_unchanged'))}"
+            )
+            lines.append(
+                f"- On-phone dead-man timer disarmed: "
+                f"{cleanup_flag_text(cleanup.get('deadman_disarmed'))}"
+            )
+            lines.append(
+                f"- Cleanup ok: {cleanup_flag_text(cleanup.get('ok'))}"
+            )
+            if cleanup.get("unknown_checks"):
+                lines.append(
+                    f"- Unknown cleanup checks: {', '.join(cleanup['unknown_checks'])}"
+                )
             lines.append("")
         return "\n".join(lines) + "\n"
 
@@ -1382,20 +1504,24 @@ def cleanup_watch(serial: str, out_dir: str, parent_pid: int):
     c.pre_relay_listeners = pre.get("relay_listeners")
     c.cleanup_running = True
     res = c.do_cleanup("watchdog")
+    tl = res.get("test_listeners")
     summary = [
         "# Pixel Quiet probe check (method C, screen on)",
         "",
         "Status: **killed** (main process ended without finishing; watchdog ran cleanup)",
         "",
-        f"- Both test apps removed: {res.get('apps_removed')}",
-        f"- mListenerHints after uninstall: {res.get('listener_hints')}",
-        f"- Relay notification access kept: {res.get('relay_listener_present')}",
-        f"- Test listeners left: {res.get('test_listeners')!r}",
-        f"- DND/volume/ringer/screen timeout unchanged: {res.get('settings_unchanged')}",
-        f"- On-phone dead-man timer disarmed: {res.get('deadman_disarmed')}",
-        f"- Cleanup ok: {res.get('ok')}",
-        "",
+        f"- Both test apps removed: {cleanup_flag_text(res.get('apps_removed'))}",
+        f"- mListenerHints after uninstall: {cleanup_value_text(res.get('listener_hints'))}",
+        f"- Relay notification access kept: {cleanup_flag_text(res.get('relay_listener_present'))}",
+        f"- Test listeners left: {'unknown' if tl is None else repr(tl)}",
+        f"- DND/volume/ringer/screen timeout unchanged: "
+        f"{cleanup_flag_text(res.get('settings_unchanged'))}",
+        f"- On-phone dead-man timer disarmed: {cleanup_flag_text(res.get('deadman_disarmed'))}",
+        f"- Cleanup ok: {cleanup_flag_text(res.get('ok'))}",
     ]
+    if res.get("unknown_checks"):
+        summary.append(f"- Unknown cleanup checks: {', '.join(res['unknown_checks'])}")
+    summary.append("")
     try:
         (out / "SUMMARY.md").write_text("\n".join(summary) + "\n")
         c.run_log.close()
