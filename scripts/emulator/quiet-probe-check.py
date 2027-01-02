@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 ADB = ["adb", "-s", "emulator-5554"]
@@ -71,6 +71,7 @@ class Harness:
         self.sender_uid = "0"
         self.screen_off_timeout_saved = None
         self.id_counter = 8000
+        self.sysui_tz = timezone.utc
 
     # ---------- adb helpers ----------
     def host(self, *args, timeout=60, binary=False):
@@ -326,12 +327,10 @@ class Harness:
         )
         return int(dt.timestamp() * 1000)
 
-    @staticmethod
-    def parse_sysui_time(ts: str, year: int) -> int:
-        """SystemUI dumpsys timestamps use the emulator host local timezone (e.g. PKT +05),
-        while logcat and date epoch are UTC on this image."""
+    def parse_sysui_time(self, ts: str, year: int) -> int:
+        """SystemUI dumpsys timestamps are in the device's current local timezone."""
         dt = datetime.strptime(f"{year}-{ts}", "%Y-%m-%d %H:%M:%S.%f").replace(
-            tzinfo=datetime.now().astimezone().tzinfo
+            tzinfo=self.sysui_tz
         )
         return int(dt.timestamp() * 1000)
 
@@ -825,6 +824,12 @@ class Harness:
         self.host("root", timeout=20)
         self.sleep(1.0)
         self.year = int(self.sh_q("date +%Y") or "2027")
+        tz_raw = self.sh_q("date +%z").strip()
+        m = re.match(r"^([+-])(\d{2})(\d{2})$", tz_raw)
+        if m:
+            sign = 1 if m.group(1) == "+" else -1
+            self.sysui_tz = timezone(timedelta(minutes=sign * (int(m.group(2)) * 60 + int(m.group(3)))))
+        self.log(f"setup: device timezone offset {tz_raw!r} -> {self.sysui_tz}")
         self.sh("settings put global stay_on_while_plugged_in 0 >/dev/null 2>&1")
         self.sh("settings put system screen_off_timeout 1800000 >/dev/null 2>&1")
         # reinstall probe/sender only if missing; keep state deterministic via reset
@@ -868,6 +873,7 @@ class Harness:
                 or self.sh_q("getprop ro.boot.qemu.avd_name"),
                 "audio": "emulator started with -no-audio (headless); sound measured by "
                 "dumpsys audio playback/focus events, not audible output",
+                "device_timezone_offset": tz_raw,
             },
             "apks": {
                 "probe": {"path": str(PROBE_APK), "sha256": sha256(PROBE_APK)},
