@@ -7626,7 +7626,7 @@ VALUES
             "--text",
             "Edited shade posting after delete.",
         )
-        edited = self.wait_new_archive_rows(before_edit, 1, timeout=12)
+        edited = self.wait_new_archive_rows(before_edit, 1, timeout=12, package=FIXTURE_PACKAGE)
         self.require(
             len(edited) >= 1,
             "edited posting saved after delete",
@@ -7643,7 +7643,7 @@ VALUES
             "--text",
             "Brand new posting after delete.",
         )
-        brand_new = self.wait_new_archive_rows(before_brand_new, 1, timeout=12)
+        brand_new = self.wait_new_archive_rows(before_brand_new, 1, timeout=12, package=FIXTURE_PACKAGE)
         self.require(
             len(brand_new) >= 1,
             "brand new posting saved after delete",
@@ -8174,11 +8174,13 @@ VALUES
             f"WHERE si.archive_id = '{archive_id}' AND si.application_id = '{FIXTURE_PACKAGE}' LIMIT 1;\n",
         ).strip()
 
-    def wait_new_archive_rows(self, before: set[str], expected: int, timeout: float = 18.0) -> list[dict[str, str]]:
+    def wait_new_archive_rows(
+        self, before: set[str], expected: int, timeout: float = 18.0, package: str | None = None
+    ) -> list[dict[str, str]]:
         deadline = time.time() + timeout
         created: list[dict[str, str]] = []
         while time.time() < deadline:
-            created = self.new_ids(before)
+            created = self.new_ids_for_app(before, package) if package else self.new_ids(before)
             if len(created) >= expected:
                 break
             time.sleep(0.5)
@@ -8556,7 +8558,7 @@ VALUES
         self.snapshot("coldwake-update-seeded-old-build")
 
     def group_coldwake_update_first_wake(self) -> None:
-        """After update, post before first open; migration and headless sorting must work."""
+        """Update 2b97d85 -> new, post before first open: captured and kept, then filed on first open."""
         self.current_group = "coldwake-update-first-wake"
         self.log("=== group coldwake-update-first-wake ===")
         self.clear_shade()
@@ -8597,18 +8599,159 @@ VALUES
             f"new archive rows: {[row['id'] for row in created]}",
         )
         archive_ids = [row["id"] for row in created]
+        # The one-time update limit is accepted: the new build has no headless consumer before
+        # its first open. The message must still be captured and kept while Relay stays closed.
+        time.sleep(8.0)
+        present_closed = {row["id"] for row in self.db_rows()}
+        missing_closed = [archive_id for archive_id in archive_ids if archive_id not in present_closed]
+        self.require(
+            not missing_closed,
+            "message captured before first open is kept while Relay stays closed",
+            f"captured {archive_ids}; missing after 8s closed: {missing_closed}; work={self.work_format()}",
+        )
+        pre_open = self.fixture_rule_row(archive_ids[0])
+        pre_open_filed = bool(pre_open) and pre_open.split("~")[1] == rule_id and pre_open.split("~")[2] == "delivery"
+        self.log(
+            f"before first open: captured kept, classification row={pre_open!r} filed={pre_open_filed}; "
+            f"work={self.work_format()}"
+        )
+        # First open with no other action: launch normally and stop at Inbox. The kept capture
+        # must then be derived and filed by the seeded rule.
+        self.launch_direct()
+        self._finish_launch_to_inbox()
         result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
         self.finish_coldwake_evidence("coldwake-update-first-wake", result)
         filed_row = next(iter(result["rows"].values()), "")
         self.check(
             result["filed"],
-            "update then message before first open is derived and filed headless",
-            f"row={filed_row!r} rule={rule_id!r}; work={result['final_work']}; "
+            "message captured before first open is filed after first open without other action",
+            f"row={filed_row!r} rule={rule_id!r}; pre_open_row={pre_open!r}; "
+            f"work={result['final_work']}",
+        )
+        present_open = {row["id"] for row in self.db_rows()}
+        missing_open = [archive_id for archive_id in archive_ids if archive_id not in present_open]
+        self.check(
+            not missing_open,
+            "message captured before first open is not lost after first open",
+            f"captured {archive_ids}; missing after first open: {missing_open}",
+        )
+        inbox = self.wait_for_inbox_text("UPDATEWAKE message before first open", timeout=15) or self.dump_xml()
+        self.check(
+            "UPDATEWAKE message before first open" in inbox,
+            "Inbox shows message captured before first open after update",
+            f"Inbox contains the update-stage message text: "
+            f"{'UPDATEWAKE message before first open' in inbox}",
+        )
+        self.device("clear-notifications", timeout=30)
+
+    def group_coldwake_update_registered_seed(self) -> None:
+        """Seed cc6c00d, open with an enabled rule so the background task is registered."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("coldwake-update-registered-seed", local_pkt(2027, 1, 2, 7, 25))
+        rule_id = self.seed_coldwake_rule("REGWAKE", "Update registered cold wake rule")
+        self.launch_direct()
+        self._finish_launch_to_inbox()
+        time.sleep(2.5)
+        waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            waiting == 1,
+            "old build task registered after opening with enabled rule",
+            f"EXPO_BACKGROUND_WORKER waiting={waiting}; work={self.work_format()}",
+        )
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';\n",
+        ).strip()
+        self.require(
+            rule_row.startswith(rule_id + "|1|") and "REGWAKE" in rule_row,
+            "registered seed has enabled update rule",
+            f"rule row: {rule_row[:300]!r}; work={self.work_format()}",
+        )
+        ledger = {
+            "rule_id": rule_id,
+            "rule_row": rule_row,
+            "archive_rows": len(self.db_rows()),
+            "work": self.work_format(),
+        }
+        (self.out / "update-registered-ledger.json").write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+        self.snapshot("coldwake-update-registered-seeded-old-build")
+
+    def group_coldwake_update_registered(self) -> None:
+        """Update cc6c00d with task registered; do not open, kill, post: must file headless."""
+        self.current_group = "coldwake-update-registered"
+        self.log("=== group coldwake-update-registered ===")
+        self.clear_shade()
+        top = self.adb_quiet(
+            "shell", "dumpsys activity activities | grep -E 'topResumedActivity' | head -1"
+        ).strip()
+        self.require(
+            "com.redsteadz.relay" not in top,
+            "updated app not opened after registered update",
+            f"topResumedActivity before posting: {top!r}",
+        )
+        ledger_path = self.out / "update-registered-ledger.json"
+        if not ledger_path.exists():
+            sibling = self.out.parent / "update-registered-seed" / "update-registered-ledger.json"
+            if sibling.exists():
+                ledger_path = sibling
+        if not ledger_path.exists():
+            raise CheckFailure("update registered seed ledger not found")
+        seed_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        rule_id = seed_ledger["rule_id"]
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';\n",
+        ).strip()
+        self.require(
+            rule_row.startswith(rule_id + "|1|") and "REGWAKE" in rule_row,
+            "registered rule kept across update before first open",
+            f"rule row after update: {rule_row[:300]!r}; work={self.work_format()}",
+        )
+        waiting_before = self.wait_expo_waiting(1, timeout=12)
+        self.check(
+            waiting_before == 1,
+            "registered task remains waiting after update before first open",
+            f"EXPO_BACKGROUND_WORKER waiting={waiting_before}; work={self.work_format()}",
+        )
+        kill = self.stop_for_cold_wake()
+        self.require(
+            kill["pid_before"] != kill["pid_after"]
+            and "com.redsteadz.relay" not in kill["top"]
+            and "com.redsteadz.relay/.MainActivity" not in kill["activities"],
+            "updated app process killed with no Relay Activity before registered wake",
+            f"force-stop: pid {kill['pid_before']!r} -> {kill['pid_after']!r}; top={kill['top']!r}; activities={kill['activities']!r}",
+        )
+        before = {row["id"] for row in self.db_rows()}
+        self.device(
+            "notify",
+            "--id",
+            "9651",
+            "--title",
+            "Registered update cold wake",
+            "--text",
+            "REGWAKE message after registered update",
+        )
+        created = self.wait_new_archive_rows(before, 1, timeout=12)
+        self.require(
+            len(created) >= 1,
+            "notification captured after registered update without opening Relay",
+            f"new archive rows after post: {[row['id'] for row in created]}",
+        )
+        archive_ids = [row["id"] for row in created]
+        result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
+        self.finish_coldwake_evidence("coldwake-update-registered", result)
+        filed_row = next(iter(result["rows"].values()), "")
+        self.check(
+            result["filed"],
+            "registered update then message before first open is filed headless",
+            f"row={filed_row!r} rule={rule_id!r}; final work={result['final_work']}; "
             f"opened_relay_during_wait={[top for top in result['top_values'] if 'com.redsteadz.relay' in top]}",
         )
         self.check(
             not any("com.redsteadz.relay" in t for t in result["top_values"]),
-            "updated Relay Activity never opened during first wake",
+            "updated Relay Activity never opened during registered cold wake",
             f"topResumedActivity values seen: {result['top_values']!r}",
         )
         self.device("clear-notifications", timeout=30)
@@ -8686,6 +8829,8 @@ VALUES
             "coldwake-burst": self.group_coldwake_burst,
             "coldwake-update-seed": self.group_coldwake_update_seed,
             "coldwake-update-first-wake": self.group_coldwake_update_first_wake,
+            "coldwake-update-registered-seed": self.group_coldwake_update_registered_seed,
+            "coldwake-update-registered": self.group_coldwake_update_registered,
             "coldwake-rollback": self.group_coldwake_rollback,
         }
         for name in groups:
