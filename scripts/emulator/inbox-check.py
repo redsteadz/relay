@@ -2121,7 +2121,11 @@ class InboxRunner:
             raise CheckFailure("Settings tab not found")
         xml = self.wait_until(
             lambda candidate: candidate
-            if "Appearance" in candidate and "Model on this phone" in candidate
+            if "Settings" in candidate
+            and (
+                ("Notification access" in candidate and "Apps" in candidate)
+                or ("Appearance" in candidate and "Model on this phone" in candidate)
+            )
             else None,
             15,
             overlay=False,
@@ -2130,6 +2134,161 @@ class InboxRunner:
             self.snapshot(f"settings-miss-{self.current_group}", include_full_logcat=True)
             raise CheckFailure("Settings screen did not open")
         return xml
+
+    def resumed_package(self) -> str:
+        out = self.adb_quiet(
+            "shell",
+            "dumpsys activity activities 2>/dev/null "
+            "| grep -m1 -E 'mResumedActivity|topResumedActivity|ResumedActivity'",
+        )
+        match = re.search(r"u\d+ ([A-Za-z0-9_.]+)/", out)
+        if match is None:
+            match = re.search(r" ([A-Za-z0-9_.]+)/[.]", out)
+        return match.group(1) if match else ""
+
+    def battery_exempt(self) -> bool:
+        out = self.adb_quiet(
+            "shell",
+            "dumpsys deviceidle whitelist 2>/dev/null | grep -c com.redsteadz.relay",
+        ).strip()
+        try:
+            return int(out) > 0
+        except ValueError:
+            return "com.redsteadz.relay" in out
+
+    def set_battery_exempt(self, enabled: bool) -> None:
+        sign = "+" if enabled else "-"
+        self.adb_quiet("shell", f"dumpsys deviceidle whitelist {sign}com.redsteadz.relay")
+        time.sleep(0.5)
+
+    def open_new_settings(self, timeout: float = 15) -> str:
+        """Settings on a build with the capture rows (cc6a730 and later)."""
+        if not self.tap_tab("Settings"):
+            raise CheckFailure("Settings tab not found")
+        xml = self.wait_until(
+            lambda candidate: candidate
+            if "Notification access" in candidate
+            and "Run in background" in candidate
+            and "Apps" in candidate
+            and "Notification access, Checking" not in candidate
+            else None,
+            timeout,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot(f"new-settings-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("new Settings capture rows did not appear")
+        return xml
+
+    def find_node_prefix(
+        self, xml: str, prefix: str, *, class_suffix: str | None = None
+    ) -> ET.Element | None:
+        for node in self.nodes(xml):
+            if parse_bounds(node) is None:
+                continue
+            if class_suffix is not None and not node.attrib.get("class", "").endswith(class_suffix):
+                continue
+            if node.attrib.get("content-desc", "").startswith(prefix) or node.attrib.get(
+                "text", ""
+            ).startswith(prefix):
+                return node
+        return None
+
+    def capture_rows_present(self, xml: str) -> bool:
+        return (
+            "Notification access" in xml
+            and "Run in background" in xml
+            and self.find_node_prefix(xml, "Apps, ") is not None
+        )
+
+    def open_apps_screen(self, timeout: float = 15) -> str:
+        screen = self.open_new_settings(timeout)
+        row = None
+        for node in self.nodes(screen):
+            if node.attrib.get("content-desc", "").startswith("Apps, "):
+                row = node
+                break
+        if row is None:
+            self.snapshot(f"apps-row-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("Settings Apps row not found")
+        self.tap_node(row)
+        apps = self.wait_until(
+            lambda candidate: candidate
+            if "Search apps" in candidate and "Apps" in candidate and "Back" in candidate
+            else None,
+            timeout,
+            overlay=False,
+        )
+        if apps is None:
+            self.snapshot(f"apps-screen-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("Apps screen did not open from Settings")
+        return apps
+
+    def search_apps_screen(self, query: str) -> str:
+        xml = self.dump_xml()
+        search = self.find_node(xml, desc="Search apps")
+        if search is None:
+            search = next(
+                (n for n in self.nodes(xml) if n.attrib.get("class", "").endswith("EditText")),
+                None,
+            )
+        if search is None:
+            self.snapshot(f"apps-search-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("Search apps field not found")
+        self.tap_node(search)
+        time.sleep(0.4)
+        self.shell("input keyevent 123")
+        self.shell("for i in $(seq 1 60); do input keyevent 67; done")
+        time.sleep(0.3)
+        self.shell("input text " + query.replace(" ", "%s"))
+        time.sleep(1.0)
+        self.dismiss_keyboard()
+        time.sleep(0.3)
+        return self.dump_xml()
+
+    def wait_disabled_prefs(self, package: str, should_be_off: bool, timeout: float = 12) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            disabled = self.disabled_packages_from_prefs()
+            if (package in disabled) == should_be_off:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def toggle_app_via_apps_screen(
+        self, package: str, label: str, query: str, enabled: bool
+    ) -> str:
+        """Turn one app on/off in Settings > Apps (new path) and return to Settings."""
+        self.open_apps_screen()
+        screen = self.search_apps_screen(query)
+        switch = None
+        for node in self.nodes(screen):
+            if not node.attrib.get("class", "").endswith("Switch"):
+                continue
+            combined = f"{node.attrib.get('text', '')} {node.attrib.get('content-desc', '')}"
+            if label in combined or package in combined:
+                switch = node
+                break
+        if switch is None:
+            self.snapshot(f"apps-switch-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure(f"switch for {label!r} not found in Apps screen")
+        self.tap_node(switch)
+        if not self.wait_disabled_prefs(package, not enabled):
+            self.snapshot(f"apps-toggle-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure(f"Apps screen did not save {label!r} enabled={enabled}")
+        time.sleep(0.7)
+        if not self.tap_desc("Back"):
+            self.shell("input keyevent 4")
+        back = self.wait_until(
+            lambda candidate: candidate
+            if "Notification access" in candidate and "Run in background" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if back is None:
+            self.snapshot(f"apps-back-settings-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("did not return to Settings from Apps")
+        return back
 
     def wait_text_with_scroll(self, needle: str, timeout: float = 12) -> str:
         deadline = time.time() + timeout
@@ -3135,7 +3294,17 @@ VALUES
                 return node
         return None
 
+    def apps_count_desc(self, xml: str) -> str:
+        for node in self.nodes(xml):
+            desc = node.attrib.get("content-desc", "")
+            if desc.startswith("Apps, "):
+                return desc
+        return ""
+
     def open_notification_source(self) -> str:
+        settings = self.open_settings()
+        if self.capture_rows_present(settings):
+            return settings
         if not self.tap_tab("Sources"):
             raise CheckFailure("Sources tab not found")
         sources = self.wait_until(
@@ -5877,6 +6046,537 @@ VALUES
         }
         (self.out / "message-ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
 
+    def find_text_ci(self, xml: str, labels: tuple[str, ...]) -> ET.Element | None:
+        wanted = {label.lower() for label in labels}
+        for node in self.nodes(xml):
+            if parse_bounds(node) is None:
+                continue
+            for attr in ("text", "content-desc"):
+                value = node.attrib.get(attr, "").strip()
+                if value.lower() in wanted:
+                    return node
+        return None
+
+    def wait_outside_relay(self, timeout: float = 10) -> tuple[str, str]:
+        deadline = time.time() + timeout
+        xml = self.dump_xml()
+        package = self.resumed_package()
+        while time.time() < deadline:
+            xml = self.dump_xml()
+            package = self.resumed_package()
+            if package and package != PACKAGE:
+                return package, xml
+            if any(
+                marker in xml
+                for marker in (
+                    "Allow Relay to run in the background",
+                    "Battery optimization",
+                    "App info",
+                    "App details",
+                )
+            ) and "Run in background" not in xml:
+                return package, xml
+            time.sleep(0.5)
+        return package, xml
+
+    def wait_relay_settings(self, timeout: float = 15) -> str:
+        xml = self.wait_until(
+            lambda candidate: candidate
+            if self.resumed_package() == PACKAGE
+            and "Notification access" in candidate
+            and "Run in background" in candidate
+            else None,
+            timeout,
+            overlay=False,
+        )
+        if xml is None:
+            self.snapshot(f"relay-settings-return-miss-{self.current_group}", include_full_logcat=True)
+            raise CheckFailure("did not return to Relay Settings")
+        return xml
+
+    def launch_fresh_to_setup(self, name: str, epoch: int) -> str:
+        """Fresh install stopped on the onboarding permissions step, battery exemption off."""
+        self.current_group = name
+        self.log(f"=== group {name} ===")
+        self.set_timezone()
+        self.set_clock(epoch)
+        self.wake_screen()
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.adb_quiet("shell", f"pm clear {PACKAGE}")
+        self.shell(f"pm grant {PACKAGE} android.permission.POST_NOTIFICATIONS")
+        self.device("listener", "grant")
+        self.set_battery_exempt(False)
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        state = self.wait_until(
+            lambda candidate: candidate
+            if "Set up Relay" in candidate or "Get started" in candidate
+            else None,
+            60,
+        )
+        if state is None:
+            self.snapshot("onboarding-miss", include_full_logcat=True)
+            raise CheckFailure("onboarding did not open")
+        if "Get started" in state:
+            if not self.tap_text("Get started", state):
+                raise CheckFailure("Get started not tappable")
+            state = self.wait_until(
+                lambda candidate: candidate if "Set up Relay" in candidate else None,
+                30,
+                overlay=False,
+            )
+        if state is None:
+            self.snapshot("setup-miss", include_full_logcat=True)
+            raise CheckFailure("Set up Relay did not open")
+        return state
+
+    def group_settings_onboarding(self) -> None:
+        """Onboarding: Run in background asks Android, refreshes to Allowed, no helper paragraph;
+        declining it never blocks Continue, rule saves or capture."""
+        state = self.launch_fresh_to_setup("settings-onboarding", local_pkt(2027, 1, 2, 14, 0))
+        self.snapshot("onboarding-before-allow")
+        self.require(
+            "Set up Relay" in state and "Read notifications" in state and "Run in background" in state,
+            "onboarding rows",
+            "onboarding shows Read notifications and Run in background",
+        )
+        self.require(
+            "Run in the background" not in state
+            and "Keeps sorting while Relay is closed." not in state
+            and "Android is blocking this. Allow Relay in battery settings, then try again." not in state,
+            "onboarding old background copy removed",
+            "background row uses Run in background with no helper paragraph",
+        )
+        self.require(
+            "All apps except ones you turn off. Encrypted on this phone." in state,
+            "onboarding notification disclosure",
+            "Read notifications keeps its disclosure line",
+        )
+        allow_bg = self.find_node(state, desc="Allow: Run in background")
+        self.require(
+            allow_bg is not None,
+            "onboarding background allow button",
+            "Run in background offers Allow",
+        )
+        if allow_bg is not None:
+            self.tap_node(allow_bg)
+        package, dialog = self.wait_outside_relay(10)
+        self.snapshot("battery-prompt-allow")
+        self.require(
+            package != PACKAGE or "Allow" in dialog,
+            "onboarding battery prompt opens",
+            f"tapping Allow opened Android's battery prompt (package={package})",
+        )
+        allow = self.find_text_ci(dialog, ("Allow", "ALLOW"))
+        if allow is not None:
+            self.tap_node(allow)
+        else:
+            self.shell("input keyevent 4")
+        allowed = self.wait_until(
+            lambda candidate: candidate
+            if self.resumed_package() == PACKAGE
+            and "Set up Relay" in candidate
+            and ("Allowed" in candidate and "Run in background" in candidate)
+            else None,
+            15,
+            overlay=False,
+        )
+        if allowed is None:
+            allowed = self.dump_xml()
+        self.snapshot("onboarding-allowed")
+        self.require(
+            allowed.count("Allowed") >= 2 and "Run in background" in allowed,
+            "onboarding background refreshes to Allowed",
+            "returning from Android's prompt shows Allowed for Run in background",
+        )
+        self.require(
+            self.battery_exempt(),
+            "onboarding battery exemption granted",
+            "Android battery whitelist contains com.redsteadz.relay after Allow",
+        )
+        # Continue works and capture still works with the exemption granted.
+        if not self.tap_text("Continue", allowed):
+            raise CheckFailure("Continue not tappable after Allow")
+        if not self.wait_until(lambda x: "Today" in x and "Inbox" in x, 45, overlay=False):
+            raise CheckFailure("onboarding did not reach the tab shell after Allow")
+
+        # Decline path on a fresh install: prompt opens, negative answer keeps the row Needed,
+        # Continue stays available, capture and rule saving work with the exemption off.
+        state = self.launch_fresh_to_setup("settings-onboarding", local_pkt(2027, 1, 2, 14, 5))
+        allow_bg = self.find_node(state, desc="Allow: Run in background")
+        self.require(allow_bg is not None, "onboarding decline allow button", "Run in background offers Allow")
+        if allow_bg is not None:
+            self.tap_node(allow_bg)
+        package, dialog = self.wait_outside_relay(10)
+        self.snapshot("battery-prompt-decline")
+        negative = self.find_text_ci(dialog, ("Cancel", "Don't allow", "Don’t allow", "Deny", "Not now"))
+        if negative is not None:
+            self.tap_node(negative)
+        else:
+            self.shell("input keyevent 4")
+        declined = self.wait_until(
+            lambda candidate: candidate
+            if self.resumed_package() == PACKAGE and "Set up Relay" in candidate else None,
+            15,
+            overlay=False,
+        )
+        if declined is None:
+            declined = self.dump_xml()
+        self.require(
+            self.find_node(declined, desc="Allow: Run in background") is not None
+            and not self.battery_exempt(),
+            "onboarding decline keeps background off",
+            "declining Android's prompt leaves Run in background at Allow with no exemption",
+        )
+        if not self.tap_text("Continue", declined):
+            raise CheckFailure("Continue not tappable after declining background")
+        if not self.wait_until(lambda x: "Today" in x and "Inbox" in x, 45, overlay=False):
+            raise CheckFailure("onboarding did not reach tabs after declining background")
+        self.device("seed-capture", FIXTURE_PACKAGE)
+        time.sleep(0.5)
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        self.require(
+            not self.battery_exempt(),
+            "onboarding decline exemption stays off",
+            "battery exemption is still off after onboarding",
+        )
+        created = self.expect_fixture_captured(
+            2901,
+            "Declined background message",
+            "Capture works with background exemption off.",
+            "message captured with battery exemption off",
+        )
+        self.require(bool(created), "onboarding decline capture", "capture is not blocked by declining")
+        rule_name = self.create_rule_builder(FIXTURE_LABEL, "A parcel delivery message", "Deliveries")
+        self.dismiss_keyboard()
+        self.require(
+            bool(rule_name),
+            "onboarding decline rule save",
+            f"rule {rule_name!r} saves with battery exemption off",
+        )
+        self.snapshot("onboarding-declined-done")
+
+    def group_settings_capture(self) -> None:
+        """New Settings capture rows: real access state, Run in background prompt and App info,
+        Apps screen with search and per-app switches, Off tag in the rule picker, Paused consent,
+        and no Sources tab or Rules gear."""
+        self.start_group("settings-capture", local_pkt(2027, 1, 2, 14, 20))
+        self.set_battery_exempt(False)
+        screen = self.open_new_settings()
+        self.snapshot("settings-capture-top")
+        for label in ("Today", "Inbox", "Rules", "Settings"):
+            self.require(
+                self.find_node(screen, desc=label, bottom_only=True) is not None
+                or self.find_node(screen, text=label, bottom_only=True) is not None,
+                f"settings tab {label}",
+                f"bottom bar shows {label}",
+            )
+        self.require(
+            self.find_node(screen, desc="Sources", bottom_only=True) is None
+            and "Sources" not in screen,
+            "settings Sources tab gone",
+            "Sources tab is absent from the four-tab bar",
+        )
+        self.require(
+            "Notification access, On" in screen,
+            "settings notification access On",
+            "Notification access shows the real On state",
+        )
+        self.require(
+            "Run in background" in screen
+            and "Apps" in screen
+            and "Notification access" in screen,
+            "settings capture rows",
+            "Settings shows Notification access, Run in background and Apps",
+        )
+        self.require(
+            not any(
+                node.attrib.get("text", "") == "Texts"
+                or node.attrib.get("content-desc", "").startswith("Texts,")
+                for node in self.nodes(screen)
+            ),
+            "settings Texts hidden when unused",
+            "Texts row is hidden before SMS capture is used",
+        )
+        apps_node = None
+        for node in self.nodes(screen):
+            if node.attrib.get("content-desc", "").startswith("Apps, "):
+                apps_node = node
+                break
+        self.require(apps_node is not None, "settings Apps row", "Apps row reports app count")
+        apps_desc = apps_node.attrib.get("content-desc", "") if apps_node is not None else ""
+        match = re.match(r"Apps, (\d+) on(?:, (\d+) off)?$", apps_desc)
+        self.require(match is not None, "settings Apps count all on", f"Apps row reads {apps_desc!r}")
+        total_apps = int(match.group(1)) if match else 0
+        self.require(
+            "off" not in apps_desc,
+            "settings Apps count no off",
+            "fresh Settings shows every launchable app on",
+        )
+        rb = self.find_switch(screen, "Run in background")
+        self.require(
+            rb is not None and "off" in (rb.attrib.get("content-desc", "") + rb.attrib.get("text", "")),
+            "settings background switch off",
+            "Run in background switch reads off from Android's real state",
+        )
+        if rb is not None:
+            self.tap_node(rb)
+        package, prompt = self.wait_outside_relay(10)
+        self.snapshot("settings-battery-prompt")
+        self.require(
+            package != PACKAGE or "Allow" in prompt,
+            "settings battery prompt opens",
+            f"turn Run in background on opened Android's prompt (package={package})",
+        )
+        allow = self.find_text_ci(prompt, ("Allow", "ALLOW"))
+        if allow is not None:
+            self.tap_node(allow)
+        else:
+            self.shell("input keyevent 4")
+        screen = self.wait_relay_settings(15)
+        self.require(
+            "Run in background, on" in screen and self.battery_exempt(),
+            "settings background switch on after prompt",
+            "switch refreshes to on and Android whitelist has Relay",
+        )
+        self.snapshot("settings-background-on")
+        rb = self.find_switch(screen, "Run in background")
+        if rb is not None:
+            self.tap_node(rb)
+        package, info = self.wait_outside_relay(10)
+        self.snapshot("settings-app-info")
+        self.require(
+            package == "com.android.settings"
+            and ("App info" in info or "App details" in info or "Relay" in info),
+            "settings background off opens App info",
+            f"turning Run in background off opens Relay App info (package={package})",
+        )
+        self.shell("input keyevent 4")
+        screen = self.wait_relay_settings(15)
+        self.require(
+            "Run in background, on" in screen,
+            "settings background state after App info",
+            "App info back returns to Settings with exemption still on",
+        )
+        self.set_battery_exempt(False)
+        if self.tap_tab("Inbox"):
+            self.tap_tab("Settings")
+        screen = self.wait_until(
+            lambda candidate: candidate
+            if "Run in background, off" in candidate and "Notification access" in candidate
+            else None,
+            12,
+            overlay=False,
+        )
+        if screen is None:
+            screen = self.dump_xml()
+        self.require(
+            "Run in background, off" in screen,
+            "settings background refreshes off",
+            "Settings re-reads Android's real state after returning to it",
+        )
+        # Apps screen: count, search, per-app switch saves immediately, Settings count updates.
+        screen = self.open_apps_screen()
+        self.snapshot("apps-screen")
+        self.require(
+            "Search apps" in screen
+            and "Apps" in screen
+            and "Back" in screen
+            and (f"{total_apps} on" in screen or " on" in screen),
+            "apps screen content",
+            "Apps screen shows search, back and count",
+        )
+        screen = self.search_apps_screen("fixture")
+        fixture_switch = self.find_switch(screen, f"{FIXTURE_LABEL} notifications")
+        if fixture_switch is None:
+            fixture_switch = self.find_switch(screen, FIXTURE_LABEL)
+        self.require(
+            fixture_switch is not None,
+            "apps screen search fixture",
+            "searching Apps finds Relay Notification Fixture switch",
+        )
+        if fixture_switch is not None:
+            self.tap_node(fixture_switch)
+        self.require(
+            self.wait_disabled_prefs(FIXTURE_PACKAGE, True),
+            "apps screen toggle off saves",
+            "turning fixture off saves disabled_packages without a Save button",
+        )
+        time.sleep(0.8)
+        self.snapshot("apps-screen-fixture-off")
+        screen = self.dump_xml()
+        self.require(
+            "1 off" in screen,
+            "apps screen off count",
+            "Apps screen count updates to show 1 off",
+        )
+        self.dismiss_keyboard()
+        if not self.tap_desc("Back"):
+            self.shell("input keyevent 4")
+        screen = self.wait_relay_settings(12)
+        apps_node = None
+        for node in self.nodes(screen):
+            if node.attrib.get("content-desc", "").startswith("Apps, "):
+                apps_node = node
+                break
+        self.require(
+            apps_node is not None and "1 off" in apps_node.attrib.get("content-desc", ""),
+            "settings Apps row shows one off",
+            f"Settings Apps row reads {apps_node.attrib.get('content-desc') if apps_node is not None else None!r}",
+        )
+        # Rule picker marks turned-off apps with Off.
+        if not self.tap_tab("Rules"):
+            raise CheckFailure("Rules tab not found")
+        rules_screen = self.wait_until(
+            lambda candidate: candidate if "New rule" in candidate and "Rules" in candidate else None,
+            12,
+            overlay=False,
+        )
+        self.require(
+            rules_screen is not None,
+            "rules screen opens",
+            "Rules screen opens after Settings changes",
+        )
+        gear_nodes = [
+            node
+            for node in self.nodes(rules_screen or "")
+            if node.attrib.get("content-desc") == "Settings"
+            and parse_bounds(node) is not None
+            and parse_bounds(node)[1] < 1900
+        ]
+        self.require(
+            not gear_nodes,
+            "rules header gear gone",
+            "Rules header no longer has a Settings gear",
+        )
+        if rules_screen is not None and (
+            not self.tap_desc("New rule", rules_screen) and not self.tap_text("New rule", rules_screen)
+        ):
+            raise CheckFailure("New rule button not found")
+        editor = self.wait_until(
+            lambda candidate: candidate
+            if "WHEN" in candidate and "THEN" in candidate and "What should match" in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if editor is None:
+            self.snapshot("settings-rule-editor-miss", include_full_logcat=True)
+            raise CheckFailure("New rule builder did not open")
+        if not self.tap_desc_prefix_ic("Apps,", editor) and not self.tap_text("Choose apps", editor):
+            raise CheckFailure("Apps row not found in rule editor")
+        sheet = self.wait_until(
+            lambda candidate: candidate if "Search apps" in candidate and "Done" in candidate else None,
+            10,
+            overlay=False,
+        )
+        if sheet is None:
+            sheet = self.dump_xml()
+        if f"{FIXTURE_LABEL}, off" not in sheet:
+            sheet = self.search_apps_screen("fixture")
+            sheet = self.wait_until(
+                lambda candidate: candidate if "Search apps" in candidate and "Done" in candidate else None,
+                8,
+                overlay=False,
+            ) or self.dump_xml()
+        self.snapshot("rule-picker-off-tag")
+        self.require(
+            f"{FIXTURE_LABEL}, off" in sheet,
+            "rule picker Off tag",
+            "turned-off fixture is marked off in the rule app picker",
+        )
+        if "Done" in sheet:
+            self.tap_desc("Done", sheet)
+        else:
+            self.shell("input keyevent 4")
+        time.sleep(0.7)
+        self.ensure_tabbar()
+        # Turn the fixture back on through Settings > Apps.
+        if self.tap_tab("Settings"):
+            pass
+        self.toggle_app_via_apps_screen(FIXTURE_PACKAGE, FIXTURE_LABEL, "fixture", True)
+        self.require(
+            FIXTURE_PACKAGE not in self.disabled_packages_from_prefs(),
+            "apps screen toggle on saves",
+            "turning fixture back on clears disabled_packages",
+        )
+        # Paused state opens the consent to resume.
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.device("seed-capture", "--paused", FIXTURE_PACKAGE)
+        time.sleep(0.5)
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        screen = self.open_new_settings()
+        paused = self.wait_until(
+            lambda candidate: candidate if "Notification access, Paused" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if paused is None:
+            paused = self.dump_xml()
+        self.snapshot("settings-paused")
+        self.require(
+            "Notification access, Paused" in paused,
+            "settings notification access Paused",
+            "Settings shows Paused when capture is paused with access granted",
+        )
+        paused_row = self.find_node(paused, desc="Notification access, Paused")
+        if paused_row is not None:
+            self.tap_node(paused_row)
+        consent = self.wait_until(
+            lambda candidate: candidate
+            if "Authorize Android notifications" in candidate and "Resume capture" in candidate
+            else None,
+            10,
+            overlay=False,
+        )
+        self.require(
+            consent is not None,
+            "settings paused opens consent",
+            "tapping Paused opens the existing resume consent",
+        )
+        if consent is not None:
+            checkbox = self.find_node(consent, contains="I understand what Android notifications")
+            if checkbox is not None:
+                self.tap_node(checkbox)
+            time.sleep(0.7)
+            dialog = self.dump_xml()
+            if not self.tap_text("Resume capture", dialog):
+                raise CheckFailure("Resume capture not found")
+            resumed = self.wait_until(
+                lambda candidate: candidate
+                if "Notification access, On" in candidate and "Resume capture" not in candidate
+                else None,
+                12,
+                overlay=False,
+            )
+            if resumed is None:
+                resumed = self.dump_xml()
+            self.snapshot("settings-resumed")
+            self.require(
+                "Notification access, On" in resumed
+                and 'name="paused" value="false"' in self.prefs_xml(),
+                "settings paused resume updates to On",
+                "confirming consent resumes capture and the tag reads On",
+            )
+
+    def group_timing_seed(self) -> None:
+        """Fresh install with a deterministic SORTWAKE rule registered for screen-off timing."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("timing-seed", local_pkt(2027, 1, 2, 15, 0))
+        rule_id = self.seed_coldwake_rule("SORTWAKE", "Screen-off timing rule")
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        time.sleep(2.5)
+        waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            waiting == 1,
+            "timing rule registered",
+            f"EXPO_BACKGROUND_WORKER waiting={waiting} for SORTWAKE rule {rule_id!r}",
+        )
+        self.snapshot("timing-seed-ready")
+
     def group_settings_dark(self) -> None:
         """Dark palette on Inbox, the message screen, Settings and the tab bar."""
         self.shell("cmd uimode night yes")
@@ -5898,8 +6598,13 @@ VALUES
                 overlay=False,
             )
             self.require(inbox is not None, "dark inbox row", "Inbox shows the saved row in dark mode")
-            for tab in ("Today", "Inbox", "Rules", "Sources", "Settings"):
+            for tab in ("Today", "Inbox", "Rules", "Settings"):
                 self.require(tab in inbox, f"dark tab label {tab}", f"tab bar shows {tab}")
+            self.require(
+                self.find_node(inbox, desc="Sources", bottom_only=True) is None,
+                "dark tab bar no Sources",
+                "the four-tab bar no longer shows Sources",
+            )
             self.snapshot("dark-inbox")
             self.dark_palette_checks("dark-inbox", "inbox", tab_bar=True)
 
@@ -5921,15 +6626,40 @@ VALUES
             self.back_to_inbox()
 
             settings = self.open_settings()
-            self.require(
-                "Settings" in settings
-                and "Appearance" in settings
-                and "Model on this phone" in settings
-                and "Storage" in settings,
-                "dark settings content",
-                "Settings shows Appearance, Model on this phone and Storage & data",
-            )
+            new_settings = "Notification access" in settings and "Run in background" in settings
+            if new_settings:
+                self.require(
+                    "Settings" in settings
+                    and "Notification access" in settings
+                    and "Run in background" in settings
+                    and "Apps" in settings,
+                    "dark settings content",
+                    "Settings shows Notification access, Run in background, Apps and the rest",
+                )
+                self.snapshot("dark-settings-top")
+                self.dark_palette_checks("dark-settings-top", "settings", tab_bar=True)
+                settings, _ = self.scroll_detail_to(label="Appearance", max_swipes=11)
+                self.require(
+                    "Appearance" in settings
+                    and "Model on this phone" in settings
+                    and "Storage" in settings,
+                    "dark settings lower cards",
+                    "Settings keeps Appearance, Model on this phone and Storage & data",
+                )
+            else:
+                self.require(
+                    "Settings" in settings
+                    and "Appearance" in settings
+                    and "Model on this phone" in settings
+                    and "Storage" in settings,
+                    "dark settings content",
+                    "Settings shows Appearance, Model on this phone and Storage & data",
+                )
+                self.snapshot("dark-settings-top")
+                self.dark_palette_checks("dark-settings-top", "settings", tab_bar=True)
             for label in ("System theme", "Light theme", "Dark theme"):
+                if f'content-desc="{label}"' not in settings:
+                    settings, _ = self.scroll_detail_to(label=label, max_swipes=13)
                 self.require(
                     f'content-desc="{label}"' in settings,
                     f"dark settings option {label}",
@@ -5942,8 +6672,9 @@ VALUES
                 "dark settings no sign in",
                 "Settings asks for no sign-in in the local-only build",
             )
-            self.snapshot("dark-settings-top")
-            self.dark_palette_checks("dark-settings-top", "settings", tab_bar=True)
+            if new_settings:
+                self.snapshot("dark-settings-appearance")
+                self.dark_palette_checks("dark-settings-appearance", "settings appearance", tab_bar=False)
             xml, delete_node = self.scroll_detail_to(
                 label="Delete all data on this phone", max_swipes=15
             )
@@ -6829,7 +7560,12 @@ VALUES
         return selector
 
     def toggle_app_off_ui(self, package: str, label: str) -> None:
-        """Turn an app off (or back on) through Settings > Sources > Android notifications."""
+        """Turn an app off (or back on) through the current Settings UI."""
+        settings = self.open_settings()
+        if self.capture_rows_present(settings):
+            query = "fixture" if package == FIXTURE_PACKAGE else label.split()[0]
+            self.toggle_app_via_apps_screen(package, label, query, enabled=False)
+            return
         self.open_manage_apps()
         self.select_app_in_manage_apps(package, label)
         screen = self.wait_until(
@@ -7305,15 +8041,24 @@ VALUES
         """Turned-off apps stay off through pause and delete; enabled rule save turns them on;
         live/media/progress notifications are skipped."""
         self.resume_session("allapps-features", local_pkt(2027, 1, 2, 12, 30))
-        # Source screen copy and empty disabled list.
+        # Capture settings copy and empty disabled list (new Settings rows or old Sources).
         screen = self.open_notification_source()
-        self.require(
-            "All apps on" in screen and "Manage apps" in screen,
-            "all apps on UI",
-            "Android notifications screen says All apps on with Manage apps",
-        )
+        new_ui = self.capture_rows_present(screen)
+        if new_ui:
+            self.require(
+                "Notification access, On" in screen
+                and re.match(r"Apps, \d+ on$", self.apps_count_desc(screen)) is not None,
+                "all apps on UI",
+                "Settings shows Notification access On and every app on",
+            )
+        else:
+            self.require(
+                "All apps on" in screen and "Manage apps" in screen,
+                "all apps on UI",
+                "Android notifications screen says All apps on with Manage apps",
+            )
         self.snapshot("allapps-source-initial")
-        # 1. Turn the fixture app off through Manage apps.
+        # 1. Turn the fixture app off through Apps (new) or Manage apps (old).
         self.toggle_app_off_ui(FIXTURE_PACKAGE, FIXTURE_LABEL)
         prefs = self.prefs_xml()
         self.require(
@@ -7321,13 +8066,22 @@ VALUES
             "turn app off stores disabled_packages",
             f"prefs after turning fixture off: {prefs[:360]!r}",
         )
-        screen = self.dump_xml()
-        self.require(
-            "1 app off" in screen or "one app off" in screen,
-            "turned-off app copy",
-            "Android notifications says 1 app off",
-        )
         self.snapshot("allapps-one-app-off")
+        if new_ui:
+            screen = self.open_new_settings()
+            desc = self.apps_count_desc(screen)
+            self.require(
+                "1 off" in desc,
+                "turned-off app copy",
+                f"Settings Apps row shows one off ({desc!r})",
+            )
+        else:
+            screen = self.dump_xml()
+            self.require(
+                "1 app off" in screen or "one app off" in screen,
+                "turned-off app copy",
+                "Android notifications says 1 app off",
+            )
         # Off app is not captured; another app still is.
         self.expect_not_captured(
             ["notify", "--id", "2301", "--title", "Off app message", "--text", "Off app body."],
@@ -7516,11 +8270,19 @@ VALUES
             "fixture captured after rule save post-delete",
         )
         screen = self.open_notification_source()
-        self.require(
-            "All apps on" in screen,
-            "source screen all apps on after rule save",
-            "Android notifications shows All apps on again",
-        )
+        if self.capture_rows_present(screen):
+            desc = self.apps_count_desc(screen)
+            self.require(
+                re.match(r"Apps, \d+ on$", desc) is not None,
+                "source screen all apps on after rule save",
+                f"Settings Apps row shows all apps on again ({desc!r})",
+            )
+        else:
+            self.require(
+                "All apps on" in screen,
+                "source screen all apps on after rule save",
+                "Android notifications shows All apps on again",
+            )
         self.snapshot("allapps-all-apps-on-again")
         # 6. Ongoing, media, foreground-service, navigation and progress notifications are skipped.
         self.expect_fixture_captured(
@@ -7835,11 +8597,18 @@ VALUES
             "notification after upgrading paused install was not archived",
         )
         screen = self.open_notification_source()
-        self.require(
-            "Paused" in screen,
-            "paused upgrade UI",
-            "Android notifications screen shows Paused after upgrade",
-        )
+        if self.capture_rows_present(screen):
+            self.require(
+                "Notification access, Paused" in screen,
+                "paused upgrade UI",
+                "Settings Notification access shows Paused after upgrade",
+            )
+        else:
+            self.require(
+                "Paused" in screen,
+                "paused upgrade UI",
+                "Android notifications screen shows Paused after upgrade",
+            )
         self.snapshot("allapps-paused-upgrade-source")
 
     def group_allapps_rollback(self) -> None:
@@ -8959,6 +9728,9 @@ VALUES
             "unknown": self.group_unknown,
             "message-screen": self.group_message_screen,
             "settings-dark": self.group_settings_dark,
+            "settings-capture": self.group_settings_capture,
+            "settings-onboarding": self.group_settings_onboarding,
+            "timing-seed": self.group_timing_seed,
             "delete-all": self.group_delete_all,
             "tab-probe": self.group_tab_probe,
             "today-probe": self.group_today_probe,
