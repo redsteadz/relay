@@ -219,6 +219,15 @@ describe("demo capture queue", () => {
     ).toBe("package-turned-off");
   });
 
+  it("records the background run permission when the prompt is accepted and keeps it on delete", async () => {
+    expect(await demoDeviceIngress.isIgnoringBatteryOptimizations()).toBe(false);
+    await demoDeviceIngress.openBatteryOptimizationPrompt();
+    expect(await demoDeviceIngress.isIgnoringBatteryOptimizations()).toBe(true);
+
+    await demoDeviceIngress.clearAllCaptureData();
+    expect(await demoDeviceIngress.isIgnoringBatteryOptimizations()).toBe(true);
+  });
+
   it("keeps a capture pause when all local data is deleted", async () => {
     await demoDeviceIngress.configureNotificationCapture(TENANT, ["com.example.chat"], true);
     await demoDeviceIngress.clearAllCaptureData();

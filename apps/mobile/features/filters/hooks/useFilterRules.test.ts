@@ -51,8 +51,14 @@ const getCapabilities = vi.hoisted(() =>
     () => Promise<{ notificationCapturePaused: boolean; notificationDisabledPackages: string[] }>
   >(),
 );
+const isIgnoringBatteryOptimizations = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 vi.mock("@/modules/relay-device-ingress", () => ({
-  default: { configureNotificationCapture, configureNotificationSilence, getCapabilities },
+  default: {
+    configureNotificationCapture,
+    configureNotificationSilence,
+    getCapabilities,
+    isIgnoringBatteryOptimizations,
+  },
   SILENCE_OUTCOME_LIMIT: 200,
 }));
 
@@ -295,6 +301,23 @@ describe("saving a rule from Rules", () => {
 
     expect(deleteLocalFilterRule).toHaveBeenCalledWith({}, TENANT, SERIES);
     expect(syncLocalSortingTaskRegistration).toHaveBeenCalledOnce();
+  });
+
+  it("saves a local rule and registers sorting while the battery exemption is off", async () => {
+    const response = { rule: { enabled: true, plan } };
+    getCapabilities.mockResolvedValue({
+      notificationCapturePaused: false,
+      notificationDisabledPackages: [],
+    });
+    isIgnoringBatteryOptimizations.mockResolvedValue(false);
+    saveLocalFilterRule.mockResolvedValue(response);
+
+    await expect(saveLocalRuleRevision({} as never, TENANT, request({}))).resolves.toBe(response);
+
+    expect(saveLocalFilterRule).toHaveBeenCalledOnce();
+    expect(syncLocalSortingTaskRegistration).toHaveBeenCalledOnce();
+    expect(runLocalFilingPass).toHaveBeenCalledOnce();
+    expect(isIgnoringBatteryOptimizations).not.toHaveBeenCalled();
   });
 
   it("does not touch sorting registration when a hosted rule is saved", async () => {

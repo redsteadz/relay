@@ -219,6 +219,27 @@ class RelayDeviceIngressModule : Module() {
     }
 
     /**
+     * Reads Android's real battery-optimization exemption state for Relay (ADR-0029).
+     *
+     * Called on screen mount and again when the app resumes from the prompt. Advisory only: no
+     * capture, registration or rule-save path checks this.
+     */
+    AsyncFunction("isIgnoringBatteryOptimizations") {
+      val context = requireNotNull(appContext.reactContext).applicationContext
+      BackgroundRun.isIgnoringBatteryOptimizations(context)
+    }
+
+    /**
+     * Opens Android's own prompt to let Relay run without battery limits, or the battery-optimization
+     * list when the direct prompt cannot open. Declining or backing out leaves capture and rule
+     * saving untouched; the screen re-reads the real state when it resumes.
+     */
+    AsyncFunction("openBatteryOptimizationPrompt") {
+      val activity = requireNotNull(appContext.currentActivity)
+      require(BackgroundRun.openPrompt(activity)) { "battery_optimization_prompt_unavailable" }
+    }
+
+    /**
      * Opens Android's own notification settings for one application.
      *
      * This is the only thing on the device that can stop that application ringing, and Relay is not

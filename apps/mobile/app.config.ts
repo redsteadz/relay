@@ -4,7 +4,7 @@ import { AndroidConfig, withAndroidManifest, type ConfigPlugin } from "expo/conf
 import buildConstants from "./config/build.constants.json";
 import palette from "./theme/palette.json";
 
-const { app, buildVariants, sms } = buildConstants;
+const { app, backgroundRun, buildVariants, sms } = buildConstants;
 type AndroidComponent = { $: { "android:name": string }; [key: string]: unknown };
 
 function withoutComponent(
@@ -149,7 +149,12 @@ const config: ExpoConfig = {
     // rules. A backup would carry them off the phone, and the Keystore keys the rest needs never
     // leave it, so nothing a backup restores would be usable.
     allowBackup: false,
-    ...(isSideload ? { permissions: sms.permissions } : { blockedPermissions: sms.permissions }),
+    // Android restricts SMS to sideload builds. The battery-exemption permission is a normal
+    // permission every build declares so the "Run in background" switch can open Android's prompt
+    // (ADR-0029); declining the prompt never gates capture or rule saves.
+    ...(isSideload
+      ? { permissions: [...sms.permissions, backgroundRun.permission] }
+      : { permissions: [backgroundRun.permission], blockedPermissions: sms.permissions }),
     adaptiveIcon: {
       backgroundColor: palette.dark.background,
       foregroundImage: "./assets/adaptive-icon.png",

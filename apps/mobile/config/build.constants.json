@@ -8,6 +8,9 @@
     "scheme": "com.redsteadz.relay",
     "slug": "relay"
   },
+  "backgroundRun": {
+    "permission": "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+  },
   "buildVariants": {
     "development": "development",
     "sideload": "sideload"

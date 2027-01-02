@@ -186,6 +186,12 @@ issue numbers to be attached.
      `launch-failed`.
    - `DeviceStorageTest.kt`: the low-space threshold warns below 500 MB and a wrapped full-storage
      migration failure is recognised.
+   - `BackgroundRunTest.kt`: Android's real battery-optimization exemption is read per package, the
+     allow prompt targets Relay's package first, an unavailable prompt falls back to the battery
+     list, and no settings screen reports unavailable without throwing.
+   - `useFilterRules.test.ts` and `lib/demo/device-ingress.test.ts`: a local rule saves, registers
+     sorting and files while the battery exemption is off and is never gated on it; the demo records
+     the run-in-background state across Delete all data.
    - Emulator runs 2026-12-28 (current app before fixes,
      `~/.bloks/relay-emulator/runs/orion-check-sign-out` and `orion-check-prepare-switch`): signing
      out after capturing under a signed-in account cleared all 4 queue rows, 4 retained content rows

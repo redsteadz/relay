@@ -8,6 +8,9 @@ superseded_by: 0024-local-only-keep-everything
 # ADR-0018: Background Capture Delivery
 
 > Superseded by [ADR-0024](0024-local-only-keep-everything.md): nothing is uploaded.
+>
+> Amended by [ADR-0029](0029-run-in-background.md): Relay now requests a battery-optimization
+> exemption through an opt-in Android switch. The decision not to run a foreground service stands.
 
 ## Context
 
@@ -45,9 +48,9 @@ short-circuiting, so a reader who declines has no background work scheduled at a
 
 Latency is accepted rather than fought. WorkManager's floor is a fifteen-minute inexact interval, and
 Doze and app-standby buckets stretch it further. Relay therefore promises that a capture arrives
-without the app being opened, never that it arrives immediately, and the UI says so. Relay does not
-request a battery-optimization exemption and does not run a foreground service: a permanent
-notification is the wrong thing for a product whose premise is a quieter phone.
+without the app being opened, never that it arrives immediately, and the UI says so. Relay does not run a foreground service: a permanent notification is the wrong thing for a product
+whose premise is a quieter phone. Relay now requests a battery-optimization exemption through an
+opt-in Android switch; see [ADR-0029](0029-run-in-background.md).
 
 A background run with no session records that and stops. It does not retry into a loop, and it does
 not treat a missing session as a failure to report — a signed-out phone having nothing to upload is

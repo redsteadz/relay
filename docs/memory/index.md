@@ -68,6 +68,7 @@ This page is canonical map, not duplicate specification. Follow links to authori
 - [ADR-0026: Inbox repeat grouping](../decisions/0026-inbox-repeat-grouping.md)
 - [ADR-0027: All apps on by default](../decisions/0027-all-apps-on.md)
 - [ADR-0028: Background sorting in local-only builds](../decisions/0028-background-sorting-local-only.md)
+- [ADR-0029: Run in background without battery limits](../decisions/0029-run-in-background.md)
 
 ## Delivery
 

@@ -216,6 +216,10 @@ type RelayDeviceIngressNativeModule = {
   getCapabilities(): Promise<NativeDeviceCapabilities>;
   getSelectableNotificationApps(): Promise<SelectableNotificationApp[]>;
   openNotificationAccessSettings(): Promise<void>;
+  /** Android's real battery-optimization exemption state; false off Android and in demo. */
+  isIgnoringBatteryOptimizations(): Promise<boolean>;
+  /** Opens Android's allow prompt (falling back to the battery list); no-op off Android. */
+  openBatteryOptimizationPrompt(): Promise<void>;
   configureNotificationCapture(
     tenantId: string,
     disabledPackages: string[],

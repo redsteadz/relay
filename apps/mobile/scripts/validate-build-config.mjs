@@ -11,7 +11,7 @@ const expoCli = resolve(appRoot, "node_modules/expo/bin/cli");
 const buildConstants = JSON.parse(
   readFileSync(resolve(appRoot, "config/build.constants.json"), "utf8"),
 );
-const { app, buildVariants, sms } = buildConstants;
+const { app, backgroundRun, buildVariants, sms } = buildConstants;
 
 function expoConfigResult(buildVariant, type = "public", options = {}) {
   const environment = {
@@ -55,7 +55,7 @@ const moduleManifest = readFileSync(
 assert.equal(development.android.package, app.androidApplicationId);
 assert.equal(development.owner, app.owner);
 assert.deepEqual(development.android.blockedPermissions, sms.permissions);
-assert.equal(development.android.permissions, undefined);
+assert.deepEqual(development.android.permissions, [backgroundRun.permission]);
 assert.equal(development.extra.relayBuildVariant, buildVariants.development);
 assert.equal(development.extra.relayLocalOnly, false);
 assert.equal(development.extra.eas.projectId, app.projectId);
@@ -63,7 +63,7 @@ assert.equal(development.android.allowBackup, false);
 
 assert.equal(sideload.android.package, app.androidApplicationId);
 assert.equal(sideload.owner, app.owner);
-assert.deepEqual(sideload.android.permissions, sms.permissions);
+assert.deepEqual(sideload.android.permissions, [...sms.permissions, backgroundRun.permission]);
 assert.equal(sideload.android.blockedPermissions, undefined);
 assert.equal(sideload.extra.relayBuildVariant, buildVariants.sideload);
 assert.equal(sideload.extra.relayLocalOnly, false);
@@ -77,7 +77,10 @@ const localOnlySideload = expoConfig(buildVariants.sideload, "public", {
   unset: ["EXPO_PUBLIC_SUPABASE_URL", "EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_SUPABASE_ANON_KEY"],
 });
 assert.equal(localOnlySideload.extra.relayLocalOnly, true);
-assert.deepEqual(localOnlySideload.android.permissions, sms.permissions);
+assert.deepEqual(localOnlySideload.android.permissions, [
+  ...sms.permissions,
+  backgroundRun.permission,
+]);
 assert.equal(localOnlySideload.android.blockedPermissions, undefined);
 
 /** The native listener reads this meta-data; missing means hosted behaviour. */
@@ -112,7 +115,12 @@ for (const serverVariable of ["EXPO_PUBLIC_SUPABASE_URL", "EXPO_PUBLIC_API_URL"]
 }
 
 function permissionNames(manifest) {
-  return new Set((manifest["uses-permission"] ?? []).map((entry) => entry.$["android:name"]));
+  return new Set(
+    (manifest["uses-permission"] ?? [])
+      // Expo writes blockedPermissions as tools:node="remove"; those are not declared.
+      .filter((entry) => entry.$["tools:node"] !== "remove")
+      .map((entry) => entry.$["android:name"]),
+  );
 }
 
 function mainApplication(manifest) {
@@ -129,6 +137,7 @@ const sideloadApplication = mainApplication(sideloadManifest);
 for (const permission of sms.permissions) {
   assert.equal(sideloadPermissions.has(permission), true);
 }
+assert.equal(sideloadPermissions.has(backgroundRun.permission), true);
 assert.equal(sideloadPermissions.has("android.permission.READ_CONTACTS"), false);
 
 const smsReceiver = component(sideloadApplication, "receiver", sms.receiverClass);
@@ -145,11 +154,17 @@ assert.notEqual(smsSyncService, undefined);
 assert.equal(smsSyncService.$["android:exported"], "false");
 assert.equal(smsSyncService.$["android:permission"], sms.jobServicePermission);
 
-// `app.config.ts` is the sole flavor boundary, so the permission-free profile a later Play-safe
-// build would extend must carry none of the sideload components.
+// `app.config.ts` is the sole flavor boundary, so the SMS-free profile a later Play-safe build
+// would extend must carry none of the sideload components. The battery-exemption permission is
+// declared in both profiles because the "Run in background" switch is offered in both (ADR-0029).
 const developmentApplication = mainApplication(developmentManifest);
 assert.equal(component(developmentApplication, "receiver", sms.receiverClass), undefined);
 assert.equal(component(developmentApplication, "service", sms.syncServiceClass), undefined);
+const developmentPermissions = permissionNames(developmentManifest);
+assert.equal(developmentPermissions.has(backgroundRun.permission), true);
+for (const permission of sms.permissions) {
+  assert.equal(developmentPermissions.has(permission), false);
+}
 
 // The generated manifest is what Android reads, so check the attribute there as well as in config.
 for (const application of [sideloadApplication, developmentApplication]) {
@@ -250,6 +265,7 @@ if (!easPostInstall.includes(`${packageJson.name}^...`)) {
 assert.match(gitignore, /^apps\/mobile\/android\/$/mu);
 assert.match(gitignore, /^apps\/mobile\/ios\/$/mu);
 for (const permission of sms.permissions) assert.equal(moduleManifest.includes(permission), false);
+assert.equal(moduleManifest.includes(backgroundRun.permission), false);
 assert.equal(moduleManifest.includes(sms.receivedAction), false);
 // Nothing in the reusable module manifest may bind a notification assistant. The pre-posting hook is
 // `@SystemApi` and unavailable to a sideloaded app, so a declaration here could only be a mistake --

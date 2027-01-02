@@ -203,6 +203,24 @@ const RelayDeviceIngress = {
       await NativeRelayDeviceIngress.openNotificationAccessSettings();
     }
   },
+  /**
+   * Whether Android currently lets Relay run without battery limits (ADR-0029).
+   *
+   * Read on screen mount and again when the app resumes from the prompt. Saying no leaves capture
+   * and rule saving working, so this is shown as state, never used as a gate.
+   */
+  async isIgnoringBatteryOptimizations(): Promise<boolean> {
+    if (demoModeEnabled()) return demoDeviceIngress.isIgnoringBatteryOptimizations();
+    if (Platform.OS !== "android" || NativeRelayDeviceIngress === null) return false;
+    return NativeRelayDeviceIngress.isIgnoringBatteryOptimizations();
+  },
+  /** Opens Android's prompt to let Relay run without battery limits; no-op off Android. */
+  async openBatteryOptimizationPrompt(): Promise<void> {
+    if (demoModeEnabled()) return demoDeviceIngress.openBatteryOptimizationPrompt();
+    if (Platform.OS === "android" && NativeRelayDeviceIngress !== null) {
+      await NativeRelayDeviceIngress.openBatteryOptimizationPrompt();
+    }
+  },
   async configureNotificationCapture(
     tenantId: string,
     disabledPackages: string[],

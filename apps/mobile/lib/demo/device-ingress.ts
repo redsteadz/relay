@@ -77,6 +77,7 @@ const INSTALLED_APPS: readonly SelectableNotificationApp[] = [
 ];
 
 const DEFAULT_SETTINGS: DemoRow = {
+  background_unrestricted: false,
   notification_disabled_packages: [],
   notification_capture_paused: false,
   notification_listener: true,
@@ -745,6 +746,8 @@ export type DemoDeviceIngress = {
   getNotificationSilenceOutcomes(tenantId: string, limit: number): Promise<NativeSilenceOutcome[]>;
   openApplicationNotificationSettings(packageName: string): Promise<void>;
   openNotificationAccessSettings(): Promise<void>;
+  isIgnoringBatteryOptimizations(): Promise<boolean>;
+  openBatteryOptimizationPrompt(): Promise<void>;
   setNotificationSilenceKillSwitch(tenantId: string, engaged: boolean): Promise<void>;
   pickSmsSender(): Promise<{ label: string; sender: string }>;
   prepareNotificationCaptureState(
@@ -813,6 +816,17 @@ export const demoDeviceIngress: DemoDeviceIngress = {
   // listener grant it would otherwise ask Android for is one it already holds.
   openApplicationNotificationSettings: () => Promise.resolve(),
   openNotificationAccessSettings: () => Promise.resolve(),
+  // A demo cannot open Android's battery prompt, so accepting it records the same on state the
+  // real screen reads back after the prompt.
+  isIgnoringBatteryOptimizations: async () => {
+    await demoDatabase.ready();
+    return settings().background_unrestricted === true;
+  },
+  openBatteryOptimizationPrompt: async () => {
+    await demoDatabase.ready();
+    settings().background_unrestricted = true;
+    demoDatabase.touch();
+  },
   setNotificationSilenceKillSwitch: (_, engaged) => demoSetSilenceKillSwitch(engaged),
   pickSmsSender: () => Promise.resolve(demoSmsSenderChoice()),
   prepareNotificationCaptureState: (tenantId) => demoPrepareNotificationCaptureState(tenantId),

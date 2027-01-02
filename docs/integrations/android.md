@@ -10,6 +10,10 @@ sources:
   - https://developer.android.com/reference/android/service/notification/NotificationListenerService
   - https://developer.android.com/reference/android/provider/Settings#ACTION_APP_NOTIFICATION_SETTINGS
   - https://docs.expo.dev/versions/latest/sdk/background-task/
+  - https://developer.android.com/training/monitoring-device-state/doze-standby
+  - https://developer.android.com/reference/android/provider/Settings#ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+  - https://developer.android.com/reference/android/provider/Settings#ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+  - https://developer.android.com/reference/android/os/PowerManager#isIgnoringBatteryOptimizations(java.lang.String)
 ---
 
 # Android Notifications And SMS
@@ -159,9 +163,11 @@ JavaScript task
 triggers. It is opt-in, described on the Sources screen, and unregistered rather than short-circuited
 when switched off. WorkManager's floor is a fifteen-minute inexact interval and Doze stretches it
 further, so the promise is delivery without opening the app, never immediate delivery. A background
-run with no session records that and stops rather than retrying. Relay requests no battery-optimization
-exemption and runs no foreground service. See
-[ADR-0018](../decisions/0018-background-capture-delivery.md).
+run with no session records that and stops rather than retrying. Relay runs no foreground service.
+See [ADR-0018](../decisions/0018-background-capture-delivery.md). Relay asks for a
+battery-optimization exemption through the "Run in background" switch described under
+[Running In The Background](#running-in-the-background); declining it never blocks saving rules or
+capturing messages ([ADR-0029](../decisions/0029-run-in-background.md)).
 
 `READ_SMS` and `RECEIVE_SMS` are sensitive Google Play permissions. Google documents possible
 exceptions for device automation and SMS-based money management, subject to review. MVP therefore
@@ -301,6 +307,27 @@ and never touches the device. `features/inbox/models/dismissalBoundary.test.ts` 
 that no inbox surface can reach the cancel or snooze capability, and that nothing in the module
 reaches for the pre-posting hook, so neither can be acquired by accident. See
 [ADR-0017](../decisions/0017-notification-dismissal-after-posting.md).
+
+## Running In The Background
+
+Android can defer background work when a phone sits idle: Doze and app-standby buckets hold
+WorkManager jobs until a maintenance window, which delays sorting a message that arrived with the
+screen off. Relay declares `android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` in both Android
+build profiles and offers a "Run in background" switch in Settings and first-time setup that asks
+Android for an exemption. The switch shows Android's real state through
+`isIgnoringBatteryOptimizations` (`PowerManager.isIgnoringBatteryOptimizations`), and tapping it
+calls `openBatteryOptimizationPrompt`, which opens `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+for Relay and falls back to `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` when the direct prompt is
+unavailable. The screen re-reads the state when it resumes after the prompt.
+
+The exemption is advisory and opt-in. Declining or leaving it off never blocks saving rules,
+capturing messages, registering the background task or opening the app; no capture or rule-save path
+reads the state. Relay still runs no foreground service; if the exemption does not make sorting fast
+enough on an idle phone, a permanent foreground service would be a new decision. Android does not
+promise instant execution even with the exemption, so arrival-to-sorted latency is measured with
+the exemption off and on. `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` is a Google Play restricted
+permission; sideload/local-only builds are unaffected. See
+[ADR-0029](../decisions/0029-run-in-background.md).
 
 ## Sideload SMS Capture
 
@@ -462,7 +489,8 @@ exactly `enabled`; builds without
 it behave as before. `app.config.ts` fails the build when the flag is on and either
 `EXPO_PUBLIC_SUPABASE_URL` or `EXPO_PUBLIC_API_URL` is set to a non-empty value, so a local-only APK
 carries no Supabase or Relay API address. Use the `sideload` variant to keep SMS permissions; the
-permission-free `development` variant still omits them. Local-only builds register
+`development` variant still omits them. Both variants declare the battery-optimization permission
+for the "Run in background" switch ([ADR-0029](../decisions/0029-run-in-background.md)). Local-only builds register
 `relay.background-capture-sync` while an enabled local rule or pending filing work exists, and the
 listener requests the same immediate worker on each saved capture so sorting runs with Relay closed
 ([ADR-0028](../decisions/0028-background-sorting-local-only.md)). The native listener reads the
