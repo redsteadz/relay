@@ -6690,7 +6690,8 @@ VALUES
 
     def expect_not_captured(self, args: list[str], name: str, wait: float = 4.5) -> None:
         before = {row["id"] for row in self.db_rows()}
-        self.device("notify", *args)
+        notify_args = list(args[1:] if args and args[0] == "notify" else args)
+        self.device("notify", *notify_args)
         time.sleep(wait)
         self.device("clear-notifications", timeout=30)
         created = self.new_ids(before)
