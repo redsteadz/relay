@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7867,6 +7868,618 @@ VALUES
             json.dumps(results, indent=2), encoding="utf-8"
         )
 
+
+    # ---- cold wake (background sorting while Relay is closed) -------------------------------
+    COLD_WAKE_WORK_NAMES = ("EXPO_BACKGROUND_WORKER", "relay-immediate-capture-delivery")
+
+    def work_db(self, sql: str) -> str:
+        return self.app_sql("no_backup/androidx.work.workdb", sql)
+
+    def work_counts(self) -> dict[str, dict[int, int]]:
+        """Count WorkSpec rows per unique work name and WorkInfo state (0 ENQUEUED, 1 RUNNING, 2 SUCCEEDED, 3 FAILED, 4 BLOCKED, 5 CANCELLED)."""
+        counts: dict[str, dict[int, int]] = {}
+        out = self.work_db(
+            "SELECT n.name || '|' || ws.state || '|' || COUNT(*) FROM WorkName n "
+            "JOIN WorkSpec ws ON ws.id = n.work_spec_id "
+            "WHERE n.name IN ('EXPO_BACKGROUND_WORKER', 'relay-immediate-capture-delivery') "
+            "GROUP BY n.name, ws.state ORDER BY n.name, ws.state;\n"
+        )
+        for line in out.splitlines():
+            parts = line.strip().split("|")
+            if len(parts) != 3:
+                continue
+            name, state, count = parts[0], int(parts[1]), int(parts[2])
+            counts.setdefault(name, {})[state] = count
+        return counts
+
+    def work_waiting(self, name: str) -> int:
+        states = self.work_counts().get(name, {})
+        return states.get(0, 0) + states.get(4, 0)
+
+    def work_format(self, counts: dict[str, dict[int, int]] | None = None) -> str:
+        counts = self.work_counts() if counts is None else counts
+        state_names = {0: "ENQUEUED", 1: "RUNNING", 2: "SUCCEEDED", 3: "FAILED", 4: "BLOCKED", 5: "CANCELLED"}
+        parts = []
+        for name in self.COLD_WAKE_WORK_NAMES:
+            entries = counts.get(name, {})
+            rendered = ", ".join(
+                f"{state_names.get(state, state)}={count}" for state, count in sorted(entries.items())
+            )
+            parts.append(f"{name}[{rendered or 'none'}]")
+        return "; ".join(parts)
+
+    def write_group_log(self, filename: str, text: str) -> None:
+        directory = self.out / "evidence" / self.current_group / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / filename).write_text(text, encoding="utf-8")
+
+    def clear_shade(self) -> int:
+        """Dismiss every notification already in the shade so only fixture posts are tested."""
+        self.adb_quiet("shell", "cmd statusbar expand-notifications")
+        time.sleep(1.2)
+        xml = self.dump_xml()
+        node = self.find_node(xml, desc="Clear all notifications.")
+        if node is None:
+            node = self.find_node(xml, text="Clear all")
+        if node is not None:
+            self.tap_node(node)
+            time.sleep(1.0)
+            xml2 = self.dump_xml()
+            node2 = self.find_node(xml2, text="Clear all")
+            if node2 is not None:
+                self.tap_node(node2)
+                time.sleep(1.0)
+        self.adb_quiet("shell", "cmd statusbar collapse")
+        time.sleep(0.5)
+        remaining_text = self.adb_quiet("shell", "cmd notification list | wc -l").strip()
+        remaining = int(remaining_text or "0") if remaining_text.isdigit() else -1
+        self.log(f"shade cleared before group: {remaining} notification line(s) remain")
+        return remaining
+
+    def seed_coldwake_rule(self, token: str, name: str) -> str:
+        """Seed an enabled deterministic text rule (body contains token -> Deliveries)."""
+        delivery_id = self.app_sql(
+            "files/SQLite/relay-local.db",
+            f"SELECT id FROM categories WHERE tenant_id = '{TENANT}' AND slug = 'delivery' LIMIT 1;\n",
+        ).strip()
+        if not delivery_id:
+            raise CheckFailure("Deliveries category not found before seeding a cold-wake rule")
+        rule_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"orion-coldwake-rule:{token}"))
+        plan = json.dumps(
+            {
+                "schemaVersion": 1,
+                "compilerVersion": 1,
+                "intent": f"body contains {token}",
+                "deterministic": {"field": "body", "operator": "contains", "value": token},
+            },
+            separators=(",", ":"),
+        )
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        time.sleep(0.5)
+        self.write_app_sql(
+            "files/SQLite/relay-local.db",
+            "INSERT INTO filter_rules (tenant_id, id, series_id, version, name, intent, plan, enabled, "
+            "category_id, compiler_version, created_at, supported_predicates, unsupported_clauses) VALUES "
+            f"('{TENANT}', '{rule_id}', '{rule_id}', 1, '{name}', 'body contains {token}', "
+            f"'{plan}', 1, '{delivery_id}', 1, '2027-01-02T01:50:00.000Z', '[]', '[]');\n",
+        )
+        return rule_id
+
+    def wait_expo_waiting(self, target: int, timeout: float = 12.0) -> int:
+        deadline = time.time() + timeout
+        waiting = self.work_waiting("EXPO_BACKGROUND_WORKER")
+        while time.time() < deadline and waiting != target:
+            time.sleep(0.8)
+            waiting = self.work_waiting("EXPO_BACKGROUND_WORKER")
+        return waiting
+
+    def stop_for_cold_wake(self) -> dict[str, str]:
+        """Force-stop Relay, wait, and record that no Relay Activity is resumed."""
+        before_pid = self.adb_quiet("shell", f"pidof {PACKAGE}").strip()
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        time.sleep(2.0)
+        after_pid = self.adb_quiet("shell", f"pidof {PACKAGE}").strip()
+        top = self.adb_quiet(
+            "shell", "dumpsys activity activities | grep -E 'topResumedActivity' | head -1"
+        ).strip()
+        activities = self.adb_quiet(
+            "shell",
+            "dumpsys activity activities | grep -E 'com.redsteadz.relay/.MainActivity' | head -5",
+        ).strip()
+        return {
+            "pid_before": before_pid,
+            "pid_after": after_pid,
+            "top": top,
+            "activities": activities,
+        }
+
+    def fixture_rule_row(self, archive_id: str) -> str:
+        return self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COALESCE(si.id, '') || '~' || COALESCE(c.filter_rule_id, '') || '~' || "
+            "COALESCE(cat.slug, '') || '~' || COALESCE(c.method, '') || '~' || COALESCE(c.origin, '') "
+            "FROM source_items si LEFT JOIN classifications c "
+            "ON c.source_item_id = si.id AND c.superseded_at IS NULL "
+            "LEFT JOIN categories cat ON cat.tenant_id = c.tenant_id AND cat.id = c.category_id "
+            f"WHERE si.archive_id = '{archive_id}' AND si.application_id = '{FIXTURE_PACKAGE}' LIMIT 1;\n",
+        ).strip()
+
+    def wait_new_archive_rows(self, before: set[str], expected: int, timeout: float = 18.0) -> list[dict[str, str]]:
+        deadline = time.time() + timeout
+        created: list[dict[str, str]] = []
+        while time.time() < deadline:
+            created = self.new_ids(before)
+            if len(created) >= expected:
+                break
+            time.sleep(0.5)
+        return created
+
+    def wait_coldwake_filing(
+        self, archive_ids: list[str], rule_id: str, timeout: float = 45.0
+    ) -> dict:
+        """Poll the local store for deterministic filing while never opening Relay."""
+        deadline = time.time() + timeout
+        timeline: list[str] = []
+        max_expo_waiting = self.work_waiting("EXPO_BACKGROUND_WORKER")
+        max_immediate_active = sum(
+            count
+            for state, count in self.work_counts().get("relay-immediate-capture-delivery", {}).items()
+            if state in (0, 1, 4)
+        )
+        max_immediate_waiting = sum(
+            count
+            for state, count in self.work_counts().get("relay-immediate-capture-delivery", {}).items()
+            if state in (0, 4)
+        )
+        top_values: set[str] = set()
+        rows: dict[str, str] = {}
+        while True:
+            fixture_ids: list[str] = []
+            if archive_ids:
+                quoted = ",".join("'" + archive_id + "'" for archive_id in archive_ids)
+                fixture_out = self.app_sql(
+                    "files/SQLite/relay-local.db",
+                    "SELECT archive_id FROM source_items WHERE application_id = "
+                    f"'{FIXTURE_PACKAGE}' AND archive_id IN ({quoted});\n",
+                )
+                fixture_ids = [line.strip() for line in fixture_out.splitlines() if line.strip()]
+            target_ids = fixture_ids or archive_ids
+            counts = self.work_counts()
+            expo_waiting = counts.get("EXPO_BACKGROUND_WORKER", {}).get(0, 0) + counts.get(
+                "EXPO_BACKGROUND_WORKER", {}
+            ).get(4, 0)
+            max_expo_waiting = max(max_expo_waiting, expo_waiting)
+            imm = counts.get("relay-immediate-capture-delivery", {})
+            max_immediate_active = max(
+                max_immediate_active, sum(c for s, c in imm.items() if s in (0, 1, 4))
+            )
+            max_immediate_waiting = max(
+                max_immediate_waiting, sum(c for s, c in imm.items() if s in (0, 4))
+            )
+            rows = {archive_id: self.fixture_rule_row(archive_id) for archive_id in target_ids}
+            top = self.adb_quiet(
+                "shell", "dumpsys activity activities | grep -E 'topResumedActivity' | head -1"
+            ).strip()
+            top_values.add(top)
+            line = (
+                f"t={int(timeout - max(0.0, deadline - time.time()))}s "
+                f"work={self.work_format(counts)} rows={rows} top={top}"
+            )
+            timeline.append(line)
+            all_filed = bool(target_ids) and all(
+                (row and row.split("~")[1] == rule_id and row.split("~")[2] == "delivery")
+                for row in rows.values()
+            )
+            if all_filed or time.time() >= deadline:
+                break
+            time.sleep(1.5)
+        return {
+            "timeline": timeline,
+            "rows": rows,
+            "filed": bool(rows)
+            and all(
+                (row and row.split("~")[1] == rule_id and row.split("~")[2] == "delivery")
+                for row in rows.values()
+            ),
+            "target_ids": list(rows),
+            "max_expo_waiting": max_expo_waiting,
+            "max_immediate_active": max_immediate_active,
+            "max_immediate_waiting": max_immediate_waiting,
+            "top_values": sorted(top_values),
+            "final_work": self.work_format(),
+        }
+
+    def logcat_relay_headless(self) -> str:
+        log = self.adb_quiet("logcat", "-d", "-v", "threadtime")
+        interesting = ("BackgroundTask", "WM-", "ReactNativeJS", "RelayNotification", "AndroidRuntime", "FATAL")
+        lines = [line for line in log.splitlines() if any(marker in line for marker in interesting)]
+        return "\n".join(lines[-300:]) + "\n"
+
+    def finish_coldwake_evidence(self, label: str, result: dict) -> None:
+        self.write_group_log(f"{label}-timeline.txt", "\n".join(result["timeline"]) + "\n")
+        self.write_group_log(f"{label}-work.txt", result["final_work"] + "\n")
+        self.write_group_log(f"{label}-rows.txt", json.dumps(result["rows"], indent=2) + "\n")
+        self.write_group_log(f"{label}-relay-log.txt", self.logcat_relay_headless())
+        self.snapshot(f"{label}-evidence", include_full_logcat=True)
+
+    def group_coldwake_registration(self) -> None:
+        """Saving an enabled rule registers the background task; pausing and deleting unregister it."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("coldwake-registration", local_pkt(2027, 1, 2, 7, 0))
+        time.sleep(1.5)
+        initial = self.work_waiting("EXPO_BACKGROUND_WORKER")
+        self.require(
+            initial == 0,
+            "no background sorting task before any rule",
+            f"EXPO_BACKGROUND_WORKER waiting={initial}; work={self.work_format()}",
+        )
+        rule_name = self.create_rule_builder(FIXTURE_LABEL, "A parcel delivery message", "Deliveries")
+        self.dismiss_keyboard()
+        saved_waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            saved_waiting == 1,
+            "rule save registers background sorting task",
+            f"EXPO_BACKGROUND_WORKER waiting={saved_waiting} after saving enabled rule {rule_name!r}; work={self.work_format()}",
+        )
+        self.snapshot("coldwake-rule-saved-registered")
+        edit = self.open_saved_rule(rule_name)
+        if not self.tap_desc("Pause rule", edit):
+            raise CheckFailure("Pause rule switch not found in saved rule editor")
+        time.sleep(0.5)
+        edit = self.dump_xml()
+        if not self.tap_desc("Save", edit) and not self.tap_text("Save", edit):
+            raise CheckFailure("Save button not found while pausing rule")
+        paused_waiting = self.wait_expo_waiting(0, timeout=12)
+        self.require(
+            paused_waiting == 0,
+            "rule pause unregisters background sorting task",
+            f"EXPO_BACKGROUND_WORKER waiting={paused_waiting} after pausing {rule_name!r}; work={self.work_format()}",
+        )
+        self.snapshot("coldwake-rule-paused-unregistered")
+        # Turn it back on and save: registration must come back.
+        edit = self.open_saved_rule(rule_name)
+        if not self.tap_desc("Turn rule on", edit):
+            raise CheckFailure("Turn rule on switch not found in saved rule editor")
+        time.sleep(0.5)
+        edit = self.dump_xml()
+        if not self.tap_desc("Save", edit) and not self.tap_text("Save", edit):
+            raise CheckFailure("Save button not found while enabling rule")
+        reenabled_waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            reenabled_waiting == 1,
+            "rule re-enable registers background sorting task",
+            f"EXPO_BACKGROUND_WORKER waiting={reenabled_waiting} after re-enabling {rule_name!r}; work={self.work_format()}",
+        )
+        # Delete the rule through its editor menu: registration must be removed.
+        edit = self.open_saved_rule(rule_name)
+        if not self.tap_desc("Rule menu", edit):
+            raise CheckFailure("Rule menu button not found in saved rule editor")
+        menu = self.wait_until(
+            lambda candidate: candidate if "Delete rule" in candidate else None, 8, overlay=False
+        )
+        if menu is None or not self.tap_desc("Delete rule", menu):
+            raise CheckFailure("Delete rule menu item not found")
+        confirm = self.wait_until(
+            lambda candidate: candidate if "Delete this rule?" in candidate else None, 8, overlay=False
+        )
+        if confirm is None:
+            raise CheckFailure("Delete rule confirmation sheet did not open")
+        if not self.tap_text("Delete rule", confirm) and not self.tap_desc("Delete rule", confirm):
+            raise CheckFailure("Delete rule confirm button not found")
+        deleted_waiting = self.wait_expo_waiting(0, timeout=12)
+        self.require(
+            deleted_waiting == 0,
+            "rule delete unregisters background sorting task",
+            f"EXPO_BACKGROUND_WORKER waiting={deleted_waiting} after deleting {rule_name!r}; work={self.work_format()}",
+        )
+        self.snapshot("coldwake-rule-deleted-unregistered")
+
+    def group_coldwake_fresh(self) -> None:
+        """Process killed, text rule files a matching message with Relay never opened."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("coldwake-fresh", local_pkt(2027, 1, 2, 7, 5))
+        rule_id = self.seed_coldwake_rule("COLDWAKE", "Cold wake text rule")
+        self.launch_direct()
+        self._finish_launch_to_inbox()
+        time.sleep(2.5)
+        waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            waiting == 1,
+            "cold wake task registered after rule launch reconciliation",
+            f"EXPO_BACKGROUND_WORKER waiting={waiting}; work={self.work_format()}",
+        )
+        kill = self.stop_for_cold_wake()
+        self.require(
+            kill["pid_before"] != kill["pid_after"]
+            and "com.redsteadz.relay" not in kill["top"]
+            and "com.redsteadz.relay/.MainActivity" not in kill["activities"],
+            "app process killed with no Relay Activity",
+            f"force-stop: pid {kill['pid_before']!r} -> {kill['pid_after']!r}; top={kill['top']!r}; activities={kill['activities']!r}",
+        )
+        before = {row["id"] for row in self.db_rows()}
+        self.device("notify", "--id", "9401", "--title", "Cold wake probe", "--text", "COLDWAKE headless filing test")
+        created = self.wait_new_archive_rows(before, 1, timeout=12)
+        self.require(
+            len(created) >= 1,
+            "notification captured while Relay process was killed",
+            f"new archive rows after post: {[row['id'] for row in created]}",
+        )
+        archive_ids = [row["id"] for row in created]
+        result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
+        self.finish_coldwake_evidence("coldwake-fresh", result)
+        filed_row = next(iter(result["rows"].values()), "")
+        self.check(
+            result["filed"],
+            "text rule files message without opening Relay",
+            f"source_items+classification row={filed_row!r} rule={rule_id!r}; final work={result['final_work']}; "
+            f"opened_relay_during_wait={[top for top in result['top_values'] if 'com.redsteadz.relay' in top]}",
+        )
+        self.check(
+            not any("com.redsteadz.relay" in top for top in result["top_values"]),
+            "Relay Activity never opened during cold wake",
+            f"topResumedActivity values seen: {result['top_values']!r}",
+        )
+        self.check(
+            result["max_expo_waiting"] <= 1,
+            "at most one waiting EXPO_BACKGROUND_WORKER after single wake",
+            f"max waiting EXPO_BACKGROUND_WORKER={result['max_expo_waiting']}; final work={result['final_work']}",
+        )
+        self.device("clear-notifications", timeout=30)
+
+    def group_coldwake_airplane(self) -> None:
+        """Same cold wake in airplane mode; a deterministic text rule must sort offline."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("coldwake-airplane", local_pkt(2027, 1, 2, 7, 10))
+        rule_id = self.seed_coldwake_rule("AIRWAKE", "Airplane cold wake rule")
+        self.launch_direct()
+        self._finish_launch_to_inbox()
+        time.sleep(2.5)
+        waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            waiting == 1,
+            "airplane test task registered",
+            f"EXPO_BACKGROUND_WORKER waiting={waiting}; work={self.work_format()}",
+        )
+        try:
+            self.device("airplane", "on")
+            time.sleep(2.0)
+            state = self.device("airplane", "status").strip()
+            self.require(
+                state == "1",
+                "airplane mode on for cold wake",
+                f"airplane_mode_on={state!r}",
+            )
+            kill = self.stop_for_cold_wake()
+            self.require(
+                kill["pid_before"] != kill["pid_after"]
+                and "com.redsteadz.relay" not in kill["top"]
+                and "com.redsteadz.relay/.MainActivity" not in kill["activities"],
+                "app process killed in airplane mode",
+                f"pid {kill['pid_before']!r} -> {kill['pid_after']!r}; top={kill['top']!r}",
+            )
+            before = {row["id"] for row in self.db_rows()}
+            self.device("notify", "--id", "9411", "--title", "Airplane cold wake", "--text", "AIRWAKE offline filing test")
+            created = self.wait_new_archive_rows(before, 1, timeout=12)
+            self.require(
+                len(created) >= 1,
+                "notification captured in airplane mode while process killed",
+                f"new archive rows: {[row['id'] for row in created]}",
+            )
+            archive_ids = [row["id"] for row in created]
+            result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
+            self.finish_coldwake_evidence("coldwake-airplane", result)
+            filed_row = next(iter(result["rows"].values()), "")
+            self.check(
+                result["filed"],
+                "text rule files message in airplane mode without opening Relay",
+                f"airplane_mode_on={state}; row={filed_row!r} rule={rule_id!r}; work={result['final_work']}; "
+                f"opened_relay_during_wait={[top for top in result['top_values'] if 'com.redsteadz.relay' in top]}",
+            )
+            self.check(
+                not any("com.redsteadz.relay" in top for top in result["top_values"]),
+                "Relay Activity never opened during airplane cold wake",
+                f"topResumedActivity values seen: {result['top_values']!r}",
+            )
+        finally:
+            self.device("airplane", "off")
+            time.sleep(1.0)
+            self.device("clear-notifications", timeout=30)
+
+    def group_coldwake_burst(self) -> None:
+        """Burst of 10 messages while closed: all captured, all filed, one waiting periodic worker."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("coldwake-burst", local_pkt(2027, 1, 2, 7, 15))
+        rule_id = self.seed_coldwake_rule("BURSTWAKE", "Burst cold wake rule")
+        self.launch_direct()
+        self._finish_launch_to_inbox()
+        time.sleep(2.5)
+        waiting = self.wait_expo_waiting(1, timeout=12)
+        self.require(
+            waiting == 1,
+            "burst test task registered",
+            f"EXPO_BACKGROUND_WORKER waiting={waiting}; work={self.work_format()}",
+        )
+        baseline_work = self.work_format()
+        kill = self.stop_for_cold_wake()
+        self.require(
+            kill["pid_before"] != kill["pid_after"]
+            and "com.redsteadz.relay" not in kill["top"]
+            and "com.redsteadz.relay/.MainActivity" not in kill["activities"],
+            "app process killed before burst",
+            f"pid {kill['pid_before']!r} -> {kill['pid_after']!r}; top={kill['top']!r}",
+        )
+        before = {row["id"] for row in self.db_rows()}
+        for index in range(10):
+            self.device(
+                "notify",
+                "--id",
+                str(9501 + index),
+                "--title",
+                f"Burst cold wake {index + 1}",
+                "--text",
+                f"BURSTWAKE burst message {index + 1}",
+            )
+        created = self.wait_new_archive_rows(before, 10, timeout=25)
+        self.check(
+            len(created) >= 10,
+            "burst of 10 notifications captured while process killed",
+            f"captured {len(created)} new archive rows (expected 10); ids={[row['id'] for row in created]}",
+        )
+        archive_ids = [row["id"] for row in created]
+        result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
+        result["timeline"].insert(0, f"work before burst: {baseline_work}")
+        self.finish_coldwake_evidence("coldwake-burst", result)
+        filed_count = sum(
+            1
+            for row in result["rows"].values()
+            if row and row.split("~")[1] == rule_id and row.split("~")[2] == "delivery"
+        )
+        target_count = len(result.get("target_ids", []))
+        self.check(
+            filed_count == target_count and target_count >= 10,
+            "burst of 10 all filed by text rule without opening Relay",
+            f"filed {filed_count} of {target_count} captured (fixture rows); report={json.dumps(result['rows'])}; final work={result['final_work']}",
+        )
+        self.check(
+            not any("com.redsteadz.relay" in top for top in result["top_values"]),
+            "Relay Activity never opened during burst",
+            f"topResumedActivity values seen: {result['top_values']!r}",
+        )
+        self.check(
+            result["max_expo_waiting"] <= 1,
+            "at most one waiting EXPO_BACKGROUND_WORKER during burst",
+            f"max waiting EXPO_BACKGROUND_WORKER={result['max_expo_waiting']}; final work={result['final_work']}",
+        )
+        self.check(
+            result["max_immediate_active"] <= 2 and result["max_immediate_waiting"] <= 1,
+            "immediate requests stay at one running plus one waiting",
+            f"max active immediate={result['max_immediate_active']}, max waiting immediate={result['max_immediate_waiting']}; final work={result['final_work']}",
+        )
+        self.device("clear-notifications", timeout=30)
+
+    def group_coldwake_update_seed(self) -> None:
+        """Seed the previous build with an enabled deterministic rule before the update."""
+        self.clear_shade()
+        self.launch_fresh_no_seed("coldwake-update-seed", local_pkt(2027, 1, 2, 7, 20))
+        rule_id = self.seed_coldwake_rule("UPDATEWAKE", "Update cold wake rule")
+        self.launch_direct()
+        self._finish_launch_to_inbox()
+        time.sleep(2.0)
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';\n",
+        ).strip()
+        self.require(
+            rule_row.startswith(rule_id + "|1|") and "UPDATEWAKE" in rule_row,
+            "old build seeded with enabled update rule",
+            f"rule row: {rule_row[:300]!r}; work={self.work_format()}",
+        )
+        archive_count = len(self.db_rows())
+        ledger = {
+            "rule_id": rule_id,
+            "rule_row": rule_row,
+            "archive_rows": archive_count,
+            "work": self.work_format(),
+        }
+        (self.out / "update-seed-ledger.json").write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+        self.snapshot("coldwake-update-seeded-old-build")
+
+    def group_coldwake_update_first_wake(self) -> None:
+        """After update, post before first open; migration and headless sorting must work."""
+        self.current_group = "coldwake-update-first-wake"
+        self.log("=== group coldwake-update-first-wake ===")
+        self.clear_shade()
+        top = self.adb_quiet(
+            "shell", "dumpsys activity activities | grep -E 'topResumedActivity' | head -1"
+        ).strip()
+        self.require(
+            "com.redsteadz.relay" not in top,
+            "updated app not opened before first wake",
+            f"topResumedActivity before posting: {top!r}",
+        )
+        ledger_path = self.out / "update-seed-ledger.json"
+        if not ledger_path.exists():
+            # seed ledger may be in parent wrapper dir; look in sibling seed directory
+            sibling = self.out.parent / "update-seed" / "update-seed-ledger.json"
+            if sibling.exists():
+                ledger_path = sibling
+        if not ledger_path.exists():
+            raise CheckFailure("update seed ledger not found")
+        seed_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        rule_id = seed_ledger["rule_id"]
+        rule_row = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';\n",
+        ).strip()
+        self.require(
+            rule_row.startswith(rule_id + "|1|") and "UPDATEWAKE" in rule_row,
+            "rule kept across update before first open",
+            f"rule row after update: {rule_row[:300]!r}; work={self.work_format()}",
+        )
+        before = {row["id"] for row in self.db_rows()}
+        self.device("notify", "--id", "9601", "--title", "Update cold wake", "--text", "UPDATEWAKE message before first open")
+        created = self.wait_new_archive_rows(before, 1, timeout=12)
+        self.require(
+            len(created) >= 1,
+            "notification captured after update before first open",
+            f"new archive rows: {[row['id'] for row in created]}",
+        )
+        archive_ids = [row["id"] for row in created]
+        result = self.wait_coldwake_filing(archive_ids, rule_id, timeout=45.0)
+        self.finish_coldwake_evidence("coldwake-update-first-wake", result)
+        filed_row = next(iter(result["rows"].values()), "")
+        self.check(
+            result["filed"],
+            "update then message before first open is derived and filed headless",
+            f"row={filed_row!r} rule={rule_id!r}; work={result['final_work']}; "
+            f"opened_relay_during_wait={[top for top in result['top_values'] if 'com.redsteadz.relay' in top]}",
+        )
+        self.check(
+            not any("com.redsteadz.relay" in t for t in result["top_values"]),
+            "updated Relay Activity never opened during first wake",
+            f"topResumedActivity values seen: {result['top_values']!r}",
+        )
+        self.device("clear-notifications", timeout=30)
+
+    def group_coldwake_rollback(self) -> None:
+        """Rollback build opens, keeps seeded rule and captures, and drops the background task."""
+        self.current_group = "coldwake-rollback"
+        self.log("=== group coldwake-rollback ===")
+        self.clear_shade()
+        self.resume_session("coldwake-rollback", local_pkt(2027, 1, 2, 7, 30))
+        time.sleep(2.0)
+        ledger = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT id || '|' || enabled || '|' || name FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND intent LIKE '%UPDATEWAKE%' ORDER BY created_at DESC LIMIT 1;\n",
+        ).strip()
+        self.require(
+            ledger.endswith("|1|Update cold wake rule"),
+            "rollback build keeps seeded rule",
+            f"rule after rollback: {ledger!r}",
+        )
+        archive_count = len(self.db_rows())
+        self.require(
+            archive_count >= 1,
+            "rollback build keeps archived captures",
+            f"capture_archive rows after rollback: {archive_count}",
+        )
+        inbox = self.wait_for_inbox_text("UPDATEWAKE message before first open", timeout=15) or self.dump_xml()
+        self.check(
+            "UPDATEWAKE message before first open" in inbox,
+            "rolled back Inbox shows message captured before first open",
+            f"Inbox contains the update-stage message text: {'UPDATEWAKE message before first open' in inbox}",
+        )
+        cancelled = self.wait_expo_waiting(0, timeout=12)
+        self.require(
+            cancelled == 0,
+            "rollback launch unregisters background sorting task",
+            f"EXPO_BACKGROUND_WORKER waiting={cancelled}; work={self.work_format()}",
+        )
+        self.snapshot("coldwake-rollback-opened")
+
     def run(self, groups: list[str]) -> int:
         mapping = {
             "titles": self.group_titles,
@@ -7897,6 +8510,13 @@ VALUES
             "allapps-paused-upgrade": self.group_allapps_paused_upgrade,
             "allapps-rollback": self.group_allapps_rollback,
             "allapps-login-code": self.group_allapps_login_code,
+            "coldwake-registration": self.group_coldwake_registration,
+            "coldwake-fresh": self.group_coldwake_fresh,
+            "coldwake-airplane": self.group_coldwake_airplane,
+            "coldwake-burst": self.group_coldwake_burst,
+            "coldwake-update-seed": self.group_coldwake_update_seed,
+            "coldwake-update-first-wake": self.group_coldwake_update_first_wake,
+            "coldwake-rollback": self.group_coldwake_rollback,
         }
         for name in groups:
             self.run_group(name, mapping[name])
