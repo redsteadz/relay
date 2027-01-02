@@ -41,7 +41,7 @@ RELAY_PKG = "com.redsteadz.relay"
 PROBE_CTRL = f"{PROBE_PKG}/.ControlReceiver"
 SENDER_RCVR = f"{SENDER_PKG}/.QuietSenderReceiver"
 APK_DIR = Path.home() / ".bloks/relay-emulator/apks"
-DEFAULT_PROBE_APK = Path(os.environ.get("QUIET_PROBE_APK", str(APK_DIR / "quiet-probe-v7.apk")))
+DEFAULT_PROBE_APK = Path(os.environ.get("QUIET_PROBE_APK", str(APK_DIR / "quiet-probe-v8.apk")))
 DEFAULT_SENDER_APK = Path(os.environ.get("QUIET_SENDER_APK", str(APK_DIR / "quiet-sender.apk")))
 TAG_PAT = re.compile(r'(\w+)=("[^"]*"|\S+)')
 
