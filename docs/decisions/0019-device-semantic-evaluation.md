@@ -228,25 +228,36 @@ fields the clause does not disclose), on the text after control characters are s
 any placeholder is inserted: code wording anywhere in the message (`code`, `codes`, `OTP`, `PIN`,
 `MPIN`, `TPIN`, `passcode`, `verification`, `verify`, `one-time`, `2FA`, `کوڈ`, `رمز`, matched with
 Unicode-aware boundaries) allows short codes to be redacted. A title saying "Your login code" and a
-body containing only `4821` must not leak because the body itself says nothing about a code.
+body containing only `4821` must not leak because the body itself says nothing about a code. After
+a wording word, a letter or mark blocks the match (`barcode`, `pinpoint`), while a digit does not
+(`OTP4821`, `PIN4821`, `code4821`). Hyphens in `one-time` and everywhere a shape accepts `-` also
+accept U+2010 to U+2015.
 
 With the gate open, the pass removes 4-5 digit codes (standalone, or split by single spaces or
 hyphens such as `4 8 2 1`), 4-12 letters-and-digits codes with optional hyphens (`G-4821`,
 `ABCD-12EF-3456`, lower case included), and 4-10 uppercase letters-only codes directly after
-`code`, `OTP`, `PIN` or `passcode` with optional `is` or `:` (`Your code is XKCDQP`). Sender, source,
-category, attributes and the amount field are never touched by this pass; SMS short codes in the
-sender stay visible, and `123-456` keeps the existing `phone-number` class because the first pass
-already removes it. Currency amounts (symbol, ISO code or `Rs`, either side), decimals, thousands,
-times, and dates with `/` or `.` stay even with wording present, while `4821.` at the end of a
-sentence and `#4821` are redacted; a bare `2027` with wording present is redacted because it can
-be a code. The existing digit-run classifier counts non-Latin digits (`\P{Nd}` instead of `\D`), so
-a six-digit Urdu or Arabic code is removed like its Latin equivalent.
+`code`, `OTP`, `PIN` or `passcode` with optional `is` or `:` (`Your code is XKCDQP`, with inner
+hyphens accepted as in `XKCD-QPRS`). Sender, source, category, attributes and the amount field are
+never touched by this pass; SMS short codes in the sender stay visible, and `123-456` keeps the
+existing `phone-number` class because the first pass already removes it. Currency amounts keep
+their number when a currency symbol, ISO code or `Rs` labels it on the same line (space, tab or
+NBSP, never a newline), either side, and a token that is exactly a currency label glued to digits
+(`PKR4500`, `Rs4500`, `PKR4,500`) stays. A currency label standing between two numbers protects
+neither (`OTP 4821 PKR 4500` redacts both), and ambiguous ISO codes that are ordinary words
+(`ALL`, `TRY`, `TOP`, `COP`, `PEN`, `CUP`, `MOP`, `GEL`, `MAD`, `BAM`, `BOB`, `RON`, `SOS`, `XXX`,
+`XTS`) are not currency labels. Decimals, thousands, times, and dates with `/` or `.` stay even
+with wording present, while `4821.` at the end of a sentence and `#4821` are redacted; a bare
+`2027` with wording present is redacted because it can be a code. The existing digit-run classifier
+counts non-Latin digits (`\P{Nd}` instead of `\D`), so a six-digit Urdu or Arabic code is removed
+like its Latin equivalent.
 
 Deterministic text rules and stored capture text are unaffected: this pass only builds the payload
-sent to a model. Two limits are known and accepted. A code with no code wording anywhere in the
-message (`4821` alone) still goes out, and wording in a language outside the list above is not
-detected. Extra redaction in a message that mentions a code is the accepted cost of the
-whole-message gate.
+sent to a model. Known and accepted limits: a code with no code wording anywhere in the message
+(`4821` alone) still goes out; wording in a language outside the list above is not detected; a
+capitals-only code before the wording (`XKCDQP is your code`) or in quotes is not redacted; and
+comma-decimal forms such as `4821,5 min` are not redacted. Times written like `10min` are redacted
+as letter-and-digit codes, which is accepted. Extra redaction in a message that mentions a code is
+the accepted cost of the whole-message gate.
 
 ### Fixing a key does not move the boundary
 

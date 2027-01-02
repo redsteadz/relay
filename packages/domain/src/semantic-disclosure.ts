@@ -118,10 +118,12 @@ function placeholder(kind: SemanticRedactionKind): string {
  * boundaries and would let a word match inside an adjacent Urdu word.
  */
 const CODE_WORDING_PATTERN =
-  /(?:mpin|tpin|passcode|verification|verify|one[- ]time|2fa|codes?|otp|pin|کوڈ|رمز)/giu;
+  /(?:mpin|tpin|passcode|verification|verify|one[ \u2010-\u2015-]time|2fa|codes?|otp|pin|کوڈ|رمز)/giu;
 
 const WORD_CHARACTER_BEFORE = /[\p{L}\p{N}\p{M}]$/u;
 const WORD_CHARACTER_AFTER = /^[\p{L}\p{N}\p{M}]/u;
+const LETTER_OR_MARK_AFTER = /^[\p{L}\p{M}]/u;
+const LETTER_OR_MARK_BEFORE = /[\p{L}\p{M}]$/u;
 
 function hasWordBefore(text: string, index: number): boolean {
   return index > 0 && WORD_CHARACTER_BEFORE.test(text.slice(0, index));
@@ -135,7 +137,10 @@ function containsCodeWording(text: string): boolean {
   for (const match of text.matchAll(CODE_WORDING_PATTERN)) {
     const start = match.index;
     const end = start + match[0].length;
-    if (!hasWordBefore(text, start) && !hasWordAfter(text, end)) return true;
+    // A letter or combining mark right after a wording word blocks it ("pinpoint"), but a digit
+    // does not: "OTP4821" and "code4821" are glued wording with a real code behind it.
+    const gluedToLetter = end < text.length && LETTER_OR_MARK_AFTER.test(text.slice(end));
+    if (!hasWordBefore(text, start) && !gluedToLetter) return true;
   }
   return false;
 }
@@ -160,29 +165,94 @@ function outsidePlaceholders(value: string, transform: (segment: string) => stri
  * ISO 4217 currency codes kept with the amount they label.
  *
  * A three-letter token next to a number is a currency only when it is one of these; otherwise
- * "PIN 4821" or "OTP 4821" would be mistaken for a currency and never redacted.
+ * "PIN 4821" or "OTP 4821" would be mistaken for a currency and never redacted. Codes that are
+ * ordinary English words or testing codes (`ALL`, `TRY`, `TOP`, `COP`, `PEN`, `CUP`, `MOP`, `GEL`,
+ * `MAD`, `BAM`, `BOB`, `RON`, `SOS`, `XXX`, `XTS`) are left out so "use code 4821 try again" and
+ * "ALL 4821 is your code" still redact the code.
  */
 const ISO_CURRENCY_CODES = new Set(
-  `AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BOV BRL BSD BTN
-  BWP BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUC CUP CVE CZK DJF DKK DOP DZD EGP ERN
-  ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD
-  JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU
-  MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD
-  RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY
-  TTD TWD TZS UAH UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAF XAG XAU XBA XBB XBC XBD XCD
-  XCG XDR XOF XPD XPF XPT XSU XTS XUA XXX YER ZAR ZMW ZWG ZWL`.split(/\s+/u),
+  `AED AFN AMD ANG AOA ARS AUD AWG AZN BBD BDT BGN BHD BIF BMD BND BOV BRL BSD BTN BWP BYN BZD CAD
+  CDF CHE CHF CHW CLF CLP CNY COU CRC CUC CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GHS
+  GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW
+  KWD KYD KZT LAK LBP LKR LRD LSL LYD MDL MGA MKD MMK MNT MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN
+  NIO NOK NPR NZD OMR PAB PGK PHP PKR PLN PYG QAR RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL
+  SRD SSP STN SVC SYP SZL THB TJS TMT TND TTD TWD TZS UAH UGX USD USN UYI UYU UYW UZS VED VES VND
+  VUV WST XAF XAG XAU XBA XBB XBC XBD XCD XCG XDR XOF XPD XPF XPT XSU XUA YER ZAR ZMW ZWG ZWL`.split(
+    /\s+/u,
+  ),
 );
 
+function isCurrencyLabelWord(word: string): boolean {
+  const normalized = word.toLowerCase();
+  return normalized === "rs" || ISO_CURRENCY_CODES.has(normalized.toUpperCase());
+}
+
+/** Start index of a currency label ending the text (trailing same-line spaces already removed). */
+function trailingCurrencyLabelStart(text: string): number | undefined {
+  const symbol = /\p{Sc}$/u.exec(text);
+  if (symbol !== null) return symbol.index;
+  const rs = /rs\.?$/iu.exec(text);
+  if (rs !== null) {
+    const start = rs.index;
+    if (!LETTER_OR_MARK_BEFORE.test(text.slice(0, start))) return start;
+  }
+  const iso = /([\p{L}]{3})$/u.exec(text);
+  if (
+    iso !== null &&
+    ISO_CURRENCY_CODES.has(iso[1]!.toUpperCase()) &&
+    !LETTER_OR_MARK_BEFORE.test(text.slice(0, iso.index))
+  ) {
+    return iso.index;
+  }
+  return undefined;
+}
+
+/** End index of a currency label after leading same-line spaces in `after`. */
+function leadingCurrencyLabelEnd(after: string): number | undefined {
+  const leading = /^[ \t\u00A0]*/u.exec(after)![0];
+  const offset = leading.length;
+  const rest = after.slice(offset);
+  const symbol = /^\p{Sc}/u.exec(rest);
+  if (symbol !== null) return offset + symbol[0].length;
+  const rs = /^rs\.?/iu.exec(rest);
+  if (rs !== null) {
+    const end = offset + rs[0].length;
+    if (!LETTER_OR_MARK_AFTER.test(after.slice(end))) return end;
+  }
+  const iso = /^([\p{L}]{3})/u.exec(rest);
+  if (iso !== null && ISO_CURRENCY_CODES.has(iso[1]!.toUpperCase())) {
+    const end = offset + iso[0].length;
+    if (!LETTER_OR_MARK_AFTER.test(after.slice(end))) return end;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a currency label next to a number actually labels that number.
+ *
+ * A label and its number have to be on the same line (space, tab or NBSP, never a newline), and a
+ * label standing between two numbers protects neither: in "OTP 4821 PKR 4500" PKR belongs to the
+ * following 4500, so 4821 is still redacted and 4500 is redacted too.
+ */
 function currencyAdjacent(segment: string, start: number, end: number): boolean {
-  const before = segment.slice(0, start);
+  const before = segment.slice(0, start).replace(/[ \t\u00A0]+$/u, "");
+  const labelStart = trailingCurrencyLabelStart(before);
+  if (labelStart !== undefined) {
+    const beforeLabel = before.slice(0, labelStart).replace(/[ \t\u00A0]+$/u, "");
+    if (!/\p{Nd}$/u.test(beforeLabel)) return true;
+  }
   const after = segment.slice(end);
-  if (/\p{Sc}\s*$/u.test(before) || /^\s*\p{Sc}/u.test(after)) return true;
-  if (/(?:^|[^\p{L}\p{N}\p{M}])rs\.?\s*$/iu.test(before)) return true;
-  if (/^\s*rs\.?(?![\p{L}\p{N}\p{M}])/iu.test(after)) return true;
-  const beforeCode = /(?:^|[^\p{L}\p{N}\p{M}])(\p{L}{3})\s*$/u.exec(before);
-  if (beforeCode !== null && ISO_CURRENCY_CODES.has(beforeCode[1]!.toUpperCase())) return true;
-  const afterCode = /^\s*(\p{L}{3})(?![\p{L}\p{N}\p{M}])/u.exec(after);
-  return afterCode !== null && ISO_CURRENCY_CODES.has(afterCode[1]!.toUpperCase());
+  const labelEnd = leadingCurrencyLabelEnd(after);
+  if (labelEnd === undefined) return false;
+  const afterLabel = after.slice(labelEnd).replace(/^[ \t\u00A0]+/u, "");
+  return !/^\p{Nd}/u.test(afterLabel);
+}
+
+function isGluedCurrencyAmount(token: string): boolean {
+  const labelFirst = /^(\p{L}+)(\p{Nd}+)$/u.exec(token);
+  if (labelFirst !== null) return isCurrencyLabelWord(labelFirst[1]!);
+  const digitsFirst = /^(\p{Nd}+)(\p{L}+)$/u.exec(token);
+  return digitsFirst !== null && isCurrencyLabelWord(digitsFirst[2]!);
 }
 
 function excludedCodeValue(segment: string, start: number, end: number): boolean {
@@ -199,8 +269,8 @@ function recordVerificationCode(counts: Map<SemanticRedactionKind, number>): str
   return placeholder("verification-code");
 }
 
-/** Shape (c): 4-5 digits split by single spaces or hyphens, such as `4 8 2 1` or `48-21`. */
-const SPLIT_DIGIT_CODE = /\p{Nd}+(?:[ -]\p{Nd}+)+/gu;
+/** Shape (c): 4-5 digits split by single spaces or dashes, such as `4 8 2 1` or `48-21`. */
+const SPLIT_DIGIT_CODE = /\p{Nd}+(?:[ \u2010-\u2015-]\p{Nd}+)+/gu;
 
 function redactSplitDigitCodes(
   segment: string,
@@ -216,8 +286,8 @@ function redactSplitDigitCodes(
   });
 }
 
-/** Shape (b): 4-12 letters and digits, hyphens allowed inside the token, no spaces. */
-const CODE_TOKEN = /[\p{L}\p{Nd}]+(?:-[\p{L}\p{Nd}]+)*/gu;
+/** Shape (b): 4-12 letters and digits, dashes allowed inside the token, no spaces. */
+const CODE_TOKEN = /[\p{L}\p{Nd}]+(?:[\u2010-\u2015-][\p{L}\p{Nd}]+)*/gu;
 
 function redactCodeTokens(segment: string, counts: Map<SemanticRedactionKind, number>): string {
   return segment.replace(CODE_TOKEN, (match: string, offset: number) => {
@@ -229,6 +299,7 @@ function redactCodeTokens(segment: string, counts: Map<SemanticRedactionKind, nu
     if (letters > 0 && digits > 0) {
       // Shape (b): mixed letters and digits, 4-12 letters+digits in total.
       if (alphanumeric < 4 || alphanumeric > 12) return match;
+      if (isGluedCurrencyAmount(match)) return match;
       return recordVerificationCode(counts);
     }
     if (letters > 0 || digits === 0) return match;
@@ -241,7 +312,13 @@ function redactCodeTokens(segment: string, counts: Map<SemanticRedactionKind, nu
 
 /** Shape (d): 4-10 uppercase letters directly after code/OTP/PIN/passcode and optional is or :. */
 const LETTERS_ONLY_CODE =
-  /(?:code|otp|passcode|mpin|tpin|pin|کوڈ|رمز)(?=$|[^\p{L}\p{N}\p{M}])(?:\s+is(?![\p{L}\p{N}\p{M}])\s*:?\s*|\s*:\s*|\s+)([A-Za-z]{4,10})(?![\p{L}\p{N}\p{M}])/giu;
+  /(?:code|otp|passcode|mpin|tpin|pin|کوڈ|رمز)(?=$|[^\p{L}\p{N}\p{M}])(?:\s+is(?![\p{L}\p{N}\p{M}])\s*:?\s*|\s*:\s*|\s+)([A-Za-z]+(?:[\u2010-\u2015-][A-Za-z]+)*)(?![\p{L}\p{N}\p{M}])/giu;
+
+function isLettersOnlyCode(candidate: string): boolean {
+  if (!/^[A-Z]+(?:[\u2010-\u2015-][A-Z]+)*$/u.test(candidate)) return false;
+  const letters = [...candidate].filter((character) => /\p{L}/u.test(character)).length;
+  return letters >= 4 && letters <= 10;
+}
 
 function redactLettersOnlyCode(
   segment: string,
@@ -250,7 +327,7 @@ function redactLettersOnlyCode(
   return segment.replace(LETTERS_ONLY_CODE, (match: string, candidate: string, offset: number) => {
     if (hasWordBefore(segment, offset)) return match;
     // The wording match is case-insensitive; the code itself has to be uppercase.
-    if (!/^[A-Z]{4,10}$/u.test(candidate)) return match;
+    if (!isLettersOnlyCode(candidate)) return match;
     const prefix = match.slice(0, match.length - [...candidate].length);
     return prefix + recordVerificationCode(counts);
   });

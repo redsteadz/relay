@@ -226,6 +226,29 @@ describe("verification code redaction", () => {
     ],
     ["آپ کا کوڈ 4821 ہے", "آپ کا کوڈ [redacted:verification-code] ہے"],
     ["رمز 4821", "رمز [redacted:verification-code]"],
+    ["OTP 4821 Rs 500", "OTP [redacted:verification-code] Rs 500"],
+    [
+      "OTP 4821 PKR 4500 at Daraz",
+      "OTP [redacted:verification-code] PKR [redacted:verification-code] at Daraz",
+    ],
+    ["Code 4821 $50 off", "Code [redacted:verification-code] $50 off"],
+    [
+      "Your code is 4821\nRs 500 charged",
+      "Your code is [redacted:verification-code]\nRs 500 charged",
+    ],
+    ["Use code 4821 try again", "Use code [redacted:verification-code] try again"],
+    ["Enter code 4821 all day", "Enter code [redacted:verification-code] all day"],
+    ["Your code 4821 top right", "Your code [redacted:verification-code] top right"],
+    ["ALL 4821 is your code", "ALL [redacted:verification-code] is your code"],
+    ["OTP4821", "[redacted:verification-code]"],
+    ["PIN4821 is yours", "[redacted:verification-code] is yours"],
+    ["code4821", "[redacted:verification-code]"],
+    ["Your code is 48\u201321", "Your code is [redacted:verification-code]"],
+    ["OTP ABCD\u201312EF\u20133456", "OTP [redacted:verification-code]"],
+    ["Your code is XKCD-QPRS", "Your code is [redacted:verification-code]"],
+    ["Your code is XKCD\u2011QPRS", "Your code is [redacted:verification-code]"],
+    ["one\u2011time 4821", "one\u2011time [redacted:verification-code]"],
+    ["OTP 10min", "OTP [redacted:verification-code]"],
   ])("removes a code from %s", (body, expected) => {
     const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
     expect(valueOf(disclosure.fields, "body")).toBe(expected);
@@ -261,9 +284,13 @@ describe("verification code redaction", () => {
     ["flight and reference numbers", "flight 4821, reference 4822"],
     ["no code wording", "order 4500, room 4821"],
     ["wording inside another word", "barcode 4821 and pinpoint 4822"],
+    ["barcode", "barcode 4821"],
     ["lowercase letters only", "Your code is xkcdqp"],
     ["too many letters only", "Your code is ABCDEFGHIJK"],
     ["a bare code with no wording anywhere", "4821"],
+    ["code before the wording", "XKCDQP is your code"],
+    ["quoted letters-only code", 'Your code is "XKCDQP"'],
+    ["comma decimal limit", "Your code is 4821,5 min"],
   ])("keeps %s", (_name, body) => {
     const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
     expect(valueOf(disclosure.fields, "body")).toBe(body);
@@ -278,6 +305,19 @@ describe("verification code redaction", () => {
       "Your code is [redacted:verification-code], PKR 4500, 4500 USD, Rs 4500, $4500, 4500€, 4500.0, 4500,000 and 4,500",
     );
     expect(disclosure.redactions).toEqual([{ field: "body", kind: "verification-code", count: 1 }]);
+  });
+
+  it.each([
+    "Your code is PKR4500",
+    "Your code is Rs4500",
+    "Your code is PKR4,500",
+    "Your code is 4500PKR",
+    "Your code is pkr4500",
+    "Your code is pkr 4500",
+  ])("keeps glued or lowercase currency amount in %s", (body) => {
+    const disclosure = minimizeSemanticDisclosure(clause({ allowedFields: ["body"] }), { body });
+    expect(valueOf(disclosure.fields, "body")).toBe(body);
+    expect(disclosure.redactions).toEqual([]);
   });
 
   it("keeps times and slash dates even with wording present", () => {
@@ -347,12 +387,12 @@ describe("verification code redaction", () => {
     expect(disclosure.redactions).toEqual([{ field: "body", kind: "payment-card", count: 1 }]);
   });
 
-  it("never sends the code to either protocol's request body", () => {
+  it.each([
+    ["title wording with a bare body code", { subject: "Your login code", body: "4821" }],
+    ["code with a right-side currency amount", { body: "OTP 4821 Rs 500" }],
+  ])("never sends the code to either protocol's request body (%s)", (_name, item) => {
     const semantic = clause({ allowedFields: ["body"] });
-    const disclosure = minimizeSemanticDisclosure(semantic, {
-      subject: "Your login code",
-      body: "4821",
-    });
+    const disclosure = minimizeSemanticDisclosure(semantic, item);
     const openAi = semanticEvaluationRequestBody(semantic, disclosure, {
       model: "synthetic-model",
       responseFormat: "none",

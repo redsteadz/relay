@@ -121,19 +121,30 @@ Login-code redaction is a second pass after the six rules above, outside their p
 only over subject and body. Its gate is the whole message (sender, subject and body, including
 fields the clause does not disclose) after control characters are stripped and before any
 placeholder is inserted: `code`, `codes`, `OTP`, `PIN`, `MPIN`, `TPIN`, `passcode`, `verification`,
-`verify`, `one-time`, `2FA`, `کوڈ` and `رمز`, matched with Unicode-aware boundaries. When the gate
-matches, it removes 4-5 digit codes (optionally split by single spaces or hyphens, such as
-`4 8 2 1`), 4-12 letters-and-digits codes with optional hyphens (`G-4821`, `ABCD-12EF-3456`,
-lower case included), and 4-10 uppercase letters-only codes directly after `code`, `OTP`, `PIN` or
-`passcode` with optional `is` or `:` (`Your code is XKCDQP`). Currency amounts (symbol, ISO code or
-`Rs`, either side), decimals and thousands, times, and dates with `/` or `.` stay even when wording
-is present, while a sentence-ending period (`4821.`) and `#4821` do not stop redaction. A bare
-`2027` with wording present is removed because it can be a code.
+`verify`, `one-time`, `2FA`, `کوڈ` and `رمز`, matched with Unicode-aware boundaries. A letter or
+combining mark directly after a wording word blocks it (`barcode`, `pinpoint`), but a digit does
+not (`OTP4821`, `code4821`). Hyphens in `one-time` and everywhere a shape accepts `-` also accept
+U+2010 to U+2015. When the gate matches, the pass removes 4-5 digit codes (optionally split by
+single spaces or hyphens, such as `4 8 2 1`), 4-12 letters-and-digits codes with optional hyphens
+(`G-4821`, `ABCD-12EF-3456`, lower case included), and 4-10 uppercase letters-only codes directly
+after `code`, `OTP`, `PIN` or `passcode` with optional `is` or `:` (`Your code is XKCDQP`, with
+inner hyphens accepted as in `XKCD-QPRS`). Currency amounts stay when a currency symbol, ISO code
+or `Rs` labels the number on the same line (space, tab or NBSP, never a newline), either side; a
+currency label standing between two numbers protects neither (`OTP 4821 PKR 4500` redacts both
+numbers). Ambiguous ISO codes that are ordinary words (`ALL`, `TRY`, `TOP`, `COP`, `PEN`, `CUP`,
+`MOP`, `GEL`, `MAD`, `BAM`, `BOB`, `RON`, `SOS`, `XXX`, `XTS`) are not currency labels. A token
+that is exactly a currency label glued to digits (`PKR4500`, `Rs4500`, `PKR4,500`) stays. Decimals
+and thousands, times, and dates with `/` or `.` stay even when wording is present, while a
+sentence-ending period (`4821.`) and `#4821` do not stop redaction. A bare `2027` with wording
+present is removed because it can be a code.
 
 Known limits: code wording in a language other than the list above is not detected, and a code with
-no code wording anywhere in the message (`4821` alone) still goes to the model. Extra removal in a
-message that mentions a code is accepted in exchange for not leaking the code. Deterministic text
-rules and stored text are unaffected: this runs only on the payload built for a model request.
+no code wording anywhere in the message (`4821` alone) still goes to the model. A capitals-only
+code before the wording (`XKCDQP is your code`) or in quotes, and comma-decimal forms such as
+`4821,5 min`, are not redacted. Times written like `10min` are redacted as letter-and-digit codes,
+which is accepted. Extra removal in a message that mentions a code is accepted in exchange for not
+leaking the code. Deterministic text rules and stored text are unaffected: this runs only on the
+payload built for a model request.
 
 `attributes.amount` is the one exception to the digit rule: redacting it would strip the value an
 amount clause exists to judge. It is disclosed verbatim only while it is provably an exact decimal
