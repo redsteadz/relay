@@ -7673,6 +7673,79 @@ VALUES
         self.relaunch_inbox()
         self.snapshot("allapps-rollback-inbox")
 
+    def group_allapps_login_code(self) -> None:
+        """Post a login-code notification and report exactly what Relay saves on Android 15."""
+        self.launch_fresh_no_seed("allapps-login-code", local_pkt(2027, 1, 2, 14, 0))
+        appop = self.adb_quiet(
+            "shell", "cmd appops get com.redsteadz.relay RECEIVE_SENSITIVE_NOTIFICATIONS"
+        ).strip()
+        self.pass_check("relay sensitive-notification appop", f"appop at default condition: {appop!r}")
+        created = self.expect_fixture_captured(
+            2601,
+            "Your login code",
+            "482913 is your login code. Do not share it.",
+            "login code notification archived",
+        )
+        archive_id = created[0]["id"]
+        time.sleep(2.0)
+        fields = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COALESCE(subject, '') || ' | ' || COALESCE(application_id, '') || ' | ' || "
+            "COALESCE(sender, '') || ' | ' || COALESCE(attributes, '') FROM source_items "
+            f"WHERE archive_id = '{archive_id}' ORDER BY created_at LIMIT 1;\n",
+        )
+        self.pass_check(
+            "login code saved source fields",
+            f"archive {archive_id}: {fields.strip()[:800]!r}",
+        )
+        self.relaunch_inbox()
+        inbox = self.wait_until(
+            lambda candidate: candidate
+            if "Relay Notification Fixture" in candidate
+            or "Your login code" in candidate
+            or "Sensitive notification" in candidate
+            else None,
+            15,
+            overlay=False,
+        )
+        if inbox is None:
+            inbox = self.dump_xml()
+        self.snapshot("allapps-login-code-inbox")
+        inbox_texts = sorted(
+            {n.attrib.get("text", "") for n in self.nodes(inbox) if n.attrib.get("text", "")}
+        )
+        self.pass_check("login code inbox visible text", " | ".join(inbox_texts)[:1200])
+        needle = None
+        for candidate in ("Sensitive notification", "Your login code", "Relay Notification Fixture"):
+            if candidate in inbox:
+                needle = candidate
+                break
+        if needle is not None:
+            detail = self.open_message_detail(needle)
+            self.snapshot("allapps-login-code-detail")
+            detail_texts = sorted(
+                {n.attrib.get("text", "") for n in self.nodes(detail) if n.attrib.get("text", "")}
+            )
+            self.pass_check("login code detail visible text", " | ".join(detail_texts)[:1200])
+            (self.out / "login-code-result.json").write_text(
+                json.dumps(
+                    {
+                        "appop": appop,
+                        "archive_id": archive_id,
+                        "source_fields": fields.strip(),
+                        "inbox_texts": inbox_texts,
+                        "detail_texts": detail_texts,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            self.pass_check(
+                "login code detail",
+                "no matching row text found in inbox; inspect snapshot allapps-login-code-inbox",
+            )
+
     def run(self, groups: list[str]) -> int:
         mapping = {
             "titles": self.group_titles,
@@ -7702,6 +7775,7 @@ VALUES
             "allapps-paused-seed": self.group_allapps_paused_seed,
             "allapps-paused-upgrade": self.group_allapps_paused_upgrade,
             "allapps-rollback": self.group_allapps_rollback,
+            "allapps-login-code": self.group_allapps_login_code,
         }
         for name in groups:
             self.run_group(name, mapping[name])

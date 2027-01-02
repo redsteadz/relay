@@ -110,9 +110,18 @@ case "$command" in
     action="${1:-status}"
     case "$action" in
       grant)
+        # Real condition on the phone is an untrusted listener (appop default/ignore).
+        # Use grant-trusted only for marker tests that explicitly need unredacted content.
+        adbd shell appops set "$RELAY_APP_PACKAGE" RECEIVE_SENSITIVE_NOTIFICATIONS default \
+          >/dev/null 2>&1 || true
+        adbd shell cmd notification disallow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null 2>&1 || true
         adbd shell cmd notification allow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null
+        ;;
+      grant-trusted)
         adbd shell appops set "$RELAY_APP_PACKAGE" RECEIVE_SENSITIVE_NOTIFICATIONS allow \
           >/dev/null 2>&1 || true
+        adbd shell cmd notification disallow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null 2>&1 || true
+        adbd shell cmd notification allow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null
         ;;
       revoke)
         adbd shell cmd notification disallow_listener "$RELAY_LISTENER_COMPONENT" >/dev/null
@@ -123,9 +132,11 @@ case "$command" in
     esac
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       listeners="$(adbd shell settings get secure enabled_notification_listeners | tr -d '\r\n')"
-      if [[ "$action" == "grant" && "$listeners" == *"$RELAY_APP_PACKAGE"* ]]; then
-        echo "listener granted"
-        exit 0
+      if [[ "$action" == "grant" || "$action" == "grant-trusted" ]]; then
+        if [[ "$listeners" == *"$RELAY_APP_PACKAGE"* ]]; then
+          echo "listener granted"
+          exit 0
+        fi
       fi
       if [[ "$action" == "revoke" && "$listeners" != *"$RELAY_APP_PACKAGE"* ]]; then
         echo "listener revoked"
