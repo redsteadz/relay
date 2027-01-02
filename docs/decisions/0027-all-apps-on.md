@@ -49,9 +49,11 @@ the archive: live updates such as downloads, music controls and navigation repos
 - **Delete all data keeps deleted notifications deleted.** Deleting everything records a SHA-256
   marker of each active notification's key and post time, so the next connect sweep and unchanged
   live re-sends skip them, pruning markers once they leave the shade; only hashed ids and time are
-  stored, never text, and an override group key does not change a marker while a new or edited
-  notification has a new post time and is captured. Pending failed-capture retries are cleared, and
-  an unreadable shade or one unreadable notification is logged without failing the delete or losing
+  stored, never text, and an override group key does not change a marker for an ordinary
+  notification, while a new or edited notification has a new post time and is captured. A regrouped
+  group summary can come back once after Delete all data, because the posting marker uses the key
+  and a summary's key includes the override. Pending failed-capture retries are cleared, and an
+  unreadable shade or one unreadable notification is logged without failing the delete or losing
   the other markers.
 - **Live and transient notifications are skipped.** `NotificationCapturePolicy.decide` skips
   ongoing notifications (`FLAG_ONGOING_EVENT`), foreground-service notifications
