@@ -147,6 +147,62 @@ class Timing:
         self.d.sh(f"dumpsys deviceidle whitelist {sign}com.redsteadz.relay >/dev/null 2>&1")
         time.sleep(0.4)
 
+    def battery_state(self) -> dict[str, str]:
+        out = self.d.sh("dumpsys battery 2>/dev/null")
+        fields: dict[str, str] = {}
+        for raw in out.splitlines():
+            line = raw.strip()
+            if not line or line.endswith(":") or ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            key = key.strip().lower().replace(" ", "_")
+            if key in {
+                "ac_powered",
+                "usb_powered",
+                "wireless_powered",
+                "dock_powered",
+                "status",
+                "health",
+                "present",
+                "level",
+                "scale",
+                "voltage",
+                "temperature",
+                "charge_counter",
+                "technology",
+            }:
+                fields[key] = value.strip()
+        return fields
+
+    @staticmethod
+    def battery_power_summary(state: dict[str, str]) -> str:
+        return (
+            f"ac={state.get('ac_powered')} usb={state.get('usb_powered')} "
+            f"wireless={state.get('wireless_powered')} status={state.get('status')} "
+            f"level={state.get('level')} temp={state.get('temperature')}"
+        )
+
+    @staticmethod
+    def battery_unplugged(state: dict[str, str]) -> bool:
+        return all(
+            state.get(key, "false").lower() == "false"
+            for key in ("ac_powered", "usb_powered", "wireless_powered")
+        )
+
+    def battery_unplug(self) -> dict[str, str]:
+        self.d.sh("dumpsys battery unplug >/dev/null 2>&1")
+        time.sleep(0.4)
+        state = self.battery_state()
+        self.log(f"battery unplugged: {self.battery_power_summary(state)}")
+        return state
+
+    def battery_reset(self) -> dict[str, str]:
+        self.d.sh("dumpsys battery reset >/dev/null 2>&1")
+        time.sleep(0.4)
+        state = self.battery_state()
+        self.log(f"battery reset: {self.battery_power_summary(state)}")
+        return state
+
     def standby_bucket(self) -> str:
         out = self.d.sh_q(
             "am get-standby-bucket com.redsteadz.relay 2>/dev/null "
@@ -179,7 +235,13 @@ class Timing:
 
     def unforce_idle(self):
         self.d.sh("dumpsys deviceidle unforce >/dev/null 2>&1")
-        time.sleep(0.5)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if "IDLE" not in self.doze_state():
+                return
+            time.sleep(0.4)
+        self.d.sh("dumpsys deviceidle unforce >/dev/null 2>&1")
+        time.sleep(0.6)
 
     def stop_relay(self):
         self.d.sh(f"am force-stop {PACKAGE} >/dev/null 2>&1")
@@ -268,6 +330,12 @@ class Timing:
         self.original_exempt = self.battery_exempt()
         self.d.sh("settings put global stay_on_while_plugged_in 0 >/dev/null 2>&1")
         self.screen_on()
+        self.battery_unplug()
+        battery = self.battery_state()
+        if not self.battery_unplugged(battery):
+            raise RuntimeError(
+                f"battery did not unplug before timing: {self.battery_power_summary(battery)}"
+            )
         self.log(f"preconditions: stay_on_was={self.original_stay_on}; seed group verified waiting task")
 
     def restore(self):
@@ -284,6 +352,10 @@ class Timing:
                 )
         except Exception as e:
             self.log(f"restore error: {type(e).__name__}: {e}")
+        try:
+            self.battery_reset()
+        except Exception as e:
+            self.log(f"battery reset error: {type(e).__name__}: {e}")
 
     def run_case(self, state: str, permission: str):
         case = f"{state}-{permission}"
@@ -304,18 +376,27 @@ class Timing:
             self.set_bucket("active")
         if state == "doze":
             self.force_idle()
+        battery = self.battery_state()
         state_info = {
             "permission": permission,
             "battery_exempt": self.battery_exempt(),
             "bucket": self.standby_bucket(),
             "doze": self.doze_state(),
             "screen": self.screen_state(),
+            "battery_power_state": self.battery_power_summary(battery),
+            "battery": battery,
         }
         self.log(f"case {case} state: {state_info}")
         if state_info["screen"] != "Asleep":
             raise RuntimeError(f"screen turned back on before case {case}: {state_info}")
         if (permission == "on") != state_info["battery_exempt"]:
             raise RuntimeError(f"battery exemption mismatch for {case}: {state_info}")
+        if not self.battery_unplugged(battery):
+            raise RuntimeError(f"battery is powered for {case}: {state_info['battery_power_state']}")
+        if state == "doze" and "IDLE" not in state_info["doze"]:
+            raise RuntimeError(f"Doze did not reach IDLE for {case}: {state_info}")
+        if state != "doze" and "IDLE" in state_info["doze"]:
+            raise RuntimeError(f"non-Doze case {case} stayed in Doze IDLE: {state_info}")
         self.records.append({"group": "case-start", "case": case, **state_info})
         rows = []
         for i in range(1, self.args.messages + 1):
@@ -337,6 +418,12 @@ class Timing:
             bucket_before = self.standby_bucket()
             doze_before = self.doze_state()
             screen_before = self.screen_state()
+            battery_before = self.battery_state()
+            if not self.battery_unplugged(battery_before):
+                raise RuntimeError(
+                    f"battery became powered before {case} rep {i}: "
+                    f"{self.battery_power_summary(battery_before)}"
+                )
             self.sender_clear()
             nid = self.next_id()
             word = self.letters(self.seq)
@@ -364,6 +451,8 @@ class Timing:
                 "bucket_now": self.standby_bucket(),
                 "doze_now": self.doze_state(),
                 "screen_now": self.screen_state(),
+                "battery_power_state": self.battery_power_summary(battery_before),
+                "battery": battery_before,
             }
             if meta and meta.get("classification_created_at"):
                 sorted_ms = parse_iso_ms(meta["classification_created_at"])
@@ -385,6 +474,7 @@ class Timing:
                 f"arrival_to_sorted_ms={elapsed} "
                 f"arrival_to_captured_ms={rec.get('arrival_to_captured_ms')} "
                 f"category={meta.get('category_slug') if meta else None} "
+                f"power={self.battery_power_summary(battery_before)} "
                 f"relay_pid_before={pid!r} top_ok={'redsteadz.relay' not in top}"
             )
             if not sorted_ok:
@@ -408,7 +498,9 @@ class Timing:
             f"Device: {self.args.serial}. Messages per case: {self.args.messages}. "
             f"Per-message wait timeout: {self.args.timeout} s. "
             "SORTWAKE deterministic text rule -> Deliveries. Arrival is quiet-sender's pre-notify "
-            "wallMs; sorted is classifications.created_at for that unique title.",
+            "wallMs; sorted is classifications.created_at for that unique title. "
+            "Battery unplugged for the whole run (`dumpsys battery unplug`) and reset afterwards; "
+            "power state is logged for every message in results.json.",
             "",
         ]
         cases = []
@@ -424,7 +516,8 @@ class Timing:
             lines.append("")
             lines.append(
                 f"- Setup: permission={start.get('permission')} exempt={start.get('battery_exempt')} "
-                f"bucket={start.get('bucket')!r} doze={start.get('doze')!r} screen={start.get('screen')}"
+                f"bucket={start.get('bucket')!r} doze={start.get('doze')!r} screen={start.get('screen')} "
+                f"power={start.get('battery_power_state')}"
             )
             if vals:
                 lines.append(

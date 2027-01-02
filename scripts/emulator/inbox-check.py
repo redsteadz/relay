@@ -3380,68 +3380,108 @@ VALUES
             raise CheckFailure("Save apps button not found")
 
     def group_saving_notice(self) -> None:
-        """Saving apps while paused shows the notice; resuming capture clears it."""
-        self.resume_session("saving-notice", local_pkt(2027, 1, 1, 12, 0))
-        screen = self.open_notification_source()
-        self.snapshot("saving-notice-active")
-        switch = self.find_switch(screen, "Capturing")
-        self.require(switch is not None, "saving notice pause switch", "capture switch reads Capturing")
+        """Paused capture on the new Settings screens: Settings shows Paused, changing app choices
+        while paused saves them without resuming, and confirming consent resumes and clears Paused."""
+        self.start_group("saving-notice", local_pkt(2027, 1, 1, 12, 0))
+        self.device("seed-capture", "--paused", FIXTURE_PACKAGE)
+        time.sleep(0.5)
+        self.adb_quiet("shell", f"am force-stop {PACKAGE}")
+        self.launch_direct() if self.bundled else self.launch_dev_url()
+        self._finish_launch_to_inbox()
+        self.open_new_settings()
+        paused = self.wait_until(
+            lambda candidate: candidate if "Notification access, Paused" in candidate else None,
+            12,
+            overlay=False,
+        )
+        if paused is None:
+            self.snapshot("saving-notice-paused-miss", include_full_logcat=True)
+            raise CheckFailure("new Settings did not show Notification access, Paused")
+        self.snapshot("saving-notice-paused-settings")
+        self.require(
+            "Notification access, Paused" in paused,
+            "saving notice paused tag",
+            "Settings shows the Paused tag for paused notification capture",
+        )
+        self.require(
+            'name="paused" value="true"' in self.sanitized_prefs(),
+            "saving notice capture paused",
+            "capture preferences show paused=true",
+        )
+        # Changing an app choice in the new Apps screen saves immediately and must not resume capture.
+        apps = self.open_apps_screen()
+        searched = self.search_apps_screen("chrome")
+        switch = self.find_switch(searched, "Chrome notifications")
+        if switch is None:
+            switch = self.find_switch(searched, "Chrome")
+        self.require(
+            switch is not None,
+            "saving notice app switch",
+            "Apps screen shows the Chrome switch while capture is paused",
+        )
         if switch is not None:
             self.tap_node(switch)
-        deadline = time.time() + 15
-        paused = False
-        while time.time() < deadline:
-            if 'name="paused" value="true"' in self.sanitized_prefs():
-                paused = True
-                break
-            time.sleep(0.7)
-        self.require(paused, "saving notice capture paused", "capture preferences show paused=true")
-        screen = self.wait_until(
-            lambda candidate: candidate
-            if "Paused" in candidate and "Manage apps" in candidate
-            else None,
-            10,
-            overlay=False,
-        )
-        if screen is None:
-            self.snapshot("saving-notice-paused-miss", include_full_logcat=True)
-            raise CheckFailure("notification screen did not show Paused after pausing")
-        if not self.tap_text("Manage apps", screen):
-            raise CheckFailure("Manage apps button not found")
-        # Add a second app so Save apps is enabled while paused.
-        self.select_app_in_manage_apps("com.android.settings", "Settings")
-        notice = "Apps saved. Saving is still paused. Turn on the switch below and confirm consent to start saving."
-        with_notice = self.wait_until(
-            lambda candidate: candidate
-            if "Android notifications" in candidate
-            and "Save apps" not in candidate
-            and "Search apps" not in candidate
-            and notice in candidate
-            else None,
-            15,
-            overlay=False,
-        )
-        if with_notice is None:
-            self.snapshot("saving-notice-missing", include_full_logcat=True)
-            raise CheckFailure("saving-paused notice did not appear after Save apps")
         self.require(
-            notice in with_notice,
-            "saving notice shown",
-            f"screen says {notice!r} after saving apps while paused",
+            self.wait_disabled_prefs("com.android.chrome", True),
+            "saving notice app choice saved while paused",
+            "turning Chrome off saves disabled_packages while capture stays paused",
         )
+        time.sleep(0.8)
         prefs = self.sanitized_prefs()
         self.require(
-            FIXTURE_PACKAGE in prefs
-            and "com.android.settings" in prefs
+            "com.android.chrome" in self.disabled_packages_from_prefs()
             and 'name="paused" value="true"' in prefs,
-            "saving notice apps saved while paused",
-            "saved apps include fixture and Settings; capture stays paused",
+            "saving notice pause kept after app off",
+            "capture prefs keep disabled_packages with paused=true",
         )
-        self.snapshot("saving-notice-visible")
-        switch = self.find_switch(with_notice, "Paused")
-        self.require(switch is not None, "saving notice resume switch", "Paused switch is shown below the notice")
+        self.snapshot("saving-notice-paused-app-off")
+        if not self.tap_desc("Back"):
+            self.shell("input keyevent 4")
+        back = self.wait_relay_settings(12)
+        self.require(
+            "Notification access, Paused" in back and "Notification access, On" not in back,
+            "saving notice still paused after app change",
+            "Settings still reads Notification access, Paused after turning an app off",
+        )
+        self.snapshot("saving-notice-still-paused")
+        # Turning the app back on also saves immediately and still keeps capture paused.
+        self.open_apps_screen()
+        searched = self.search_apps_screen("chrome")
+        switch = self.find_switch(searched, "Chrome notifications")
+        if switch is None:
+            switch = self.find_switch(searched, "Chrome")
+        self.require(
+            switch is not None,
+            "saving notice app switch back",
+            "Apps screen shows the Chrome switch after returning",
+        )
         if switch is not None:
             self.tap_node(switch)
+        self.require(
+            self.wait_disabled_prefs("com.android.chrome", False),
+            "saving notice app choice on saved",
+            "turning Chrome back on clears it from disabled_packages",
+        )
+        time.sleep(0.8)
+        prefs = self.sanitized_prefs()
+        self.require(
+            "com.android.chrome" not in self.disabled_packages_from_prefs()
+            and 'name="paused" value="true"' in prefs,
+            "saving notice pause kept after app on",
+            "capture prefs keep paused=true after turning the app back on",
+        )
+        self.snapshot("saving-notice-paused-app-on")
+        if not self.tap_desc("Back"):
+            self.shell("input keyevent 4")
+        back = self.wait_relay_settings(12)
+        paused_row = self.find_node(back, desc="Notification access, Paused")
+        self.require(
+            paused_row is not None,
+            "saving notice paused row tappable",
+            "Settings still shows Notification access, Paused after app changes",
+        )
+        if paused_row is not None:
+            self.tap_node(paused_row)
         consent = self.wait_until(
             lambda candidate: candidate
             if "Authorize Android notifications" in candidate and "Resume capture" in candidate
@@ -3451,7 +3491,12 @@ VALUES
         )
         if consent is None:
             self.snapshot("saving-notice-consent-miss", include_full_logcat=True)
-            raise CheckFailure("consent dialog did not open from the Paused switch")
+            raise CheckFailure("consent dialog did not open from the Paused row")
+        self.require(
+            "Authorize Android notifications" in consent,
+            "saving notice consent opens from Paused",
+            "tapping Notification access, Paused opens the resume consent dialog",
+        )
         checkbox = None
         for node in self.nodes(consent):
             desc = node.attrib.get("content-desc", "")
@@ -3471,7 +3516,8 @@ VALUES
             raise CheckFailure("Resume capture button not found after consent")
         resumed = self.wait_until(
             lambda candidate: candidate
-            if "Notification capture resumed." in candidate or "Status: Active" in candidate
+            if "Notification access, On" in candidate
+            and ("Notification capture resumed." in candidate or "Paused" not in candidate)
             else None,
             12,
             overlay=False,
@@ -3480,17 +3526,37 @@ VALUES
             self.snapshot("saving-notice-resume-failed", include_full_logcat=True)
             raise CheckFailure("capture did not resume after confirming consent")
         self.require(
-            notice not in resumed,
+            "Notification access, On" in resumed and "Notification access, Paused" not in resumed,
             "saving notice cleared after resume",
-            "the saving-paused notice disappears once capture resumes",
+            "the Paused tag clears to On once capture resumes",
         )
         prefs = self.sanitized_prefs()
         self.require(
-            'name="paused" value="false"' in prefs and FIXTURE_PACKAGE in prefs,
+            'name="paused" value="false"' in prefs,
             "saving notice capture active",
-            "capture preferences show paused=false with fixture app saved",
+            "capture preferences show paused=false after resuming",
         )
         self.snapshot("saving-notice-cleared")
+        resumed_body = "Capture works after resuming from the Paused settings screen."
+        self.post(
+            ident=1320,
+            conversation="Resume Check",
+            sender="Resume Check",
+            title="Resumed",
+            text=resumed_body,
+        )
+        self.relaunch_inbox()
+        inbox = self.wait_until(
+            lambda candidate: candidate if "Resume Check" in candidate and resumed_body in candidate else None,
+            12,
+            overlay=False,
+        )
+        self.require(
+            inbox is not None,
+            "saving notice capture resumed",
+            "a new notification is saved and appears after resuming from the Paused row",
+        )
+        self.snapshot("saving-notice-resumed-capture")
 
     def group_filing_rules(self) -> None:
         """Save a local rule, post a matching message, and check deterministic filing."""
@@ -6690,7 +6756,7 @@ VALUES
             time.sleep(0.6)
 
     def group_delete_all(self) -> None:
-        """Delete all data clears every profile and keeps saving off until an app is chosen."""
+        """Delete all data clears every profile, keeps app choices and active saving on the new Settings screens."""
         self.shell("cmd uimode night no")
         time.sleep(0.6)
         self.start_group("delete-all", local_pkt(2027, 1, 1, 11, 0))
@@ -6743,7 +6809,7 @@ VALUES
         self.snapshot("delete-settings-light-inbox")
         self.light_palette_checks("delete-settings-light-inbox", "inbox")
 
-        settings = self.open_settings()
+        settings = self.open_new_settings()
         self.require(
             "Sign in" not in settings and "Sign out" not in settings and "Account" not in settings,
             "delete settings no sign in",
@@ -6751,6 +6817,42 @@ VALUES
         )
         self.snapshot("delete-settings-top")
         self.light_palette_checks("delete-settings-top", "settings")
+
+        # Make a real app choice first through the new Settings > Apps screen.
+        self.open_apps_screen()
+        searched = self.search_apps_screen("chrome")
+        switch = self.find_switch(searched, "Chrome notifications")
+        if switch is None:
+            switch = self.find_switch(searched, "Chrome")
+        self.require(
+            switch is not None,
+            "delete app choice switch",
+            "Apps screen shows the Chrome switch before deleting",
+        )
+        if switch is not None:
+            self.tap_node(switch)
+        self.require(
+            self.wait_disabled_prefs("com.android.chrome", True),
+            "delete app choice saved",
+            "turning Chrome off saves disabled_packages before deleting",
+        )
+        time.sleep(0.8)
+        disabled_before = self.disabled_packages_from_prefs()
+        self.require(
+            "com.android.chrome" in disabled_before and FIXTURE_PACKAGE not in disabled_before,
+            "delete app choice stored",
+            f"disabled_packages before delete: {disabled_before}",
+        )
+        self.snapshot("delete-app-choice-off")
+        if not self.tap_desc("Back"):
+            self.shell("input keyevent 4")
+        settings = self.wait_relay_settings(12)
+        self.require(
+            self.apps_count_desc(settings).endswith("1 off"),
+            "delete settings shows app choice",
+            f"Settings Apps row reads {self.apps_count_desc(settings)!r} before deleting",
+        )
+
         xml, delete_node = self.scroll_detail_to(
             label="Delete all data on this phone", max_swipes=15
         )
@@ -6815,10 +6917,14 @@ VALUES
         )
         self.snapshot("delete-success")
         prefs = self.sanitized_prefs()
+        disabled_after = self.disabled_packages_from_prefs()
         self.require(
-            "allowed_packages" not in prefs and FIXTURE_PACKAGE not in prefs,
-            "delete capture prefs cleared",
-            f"capture preferences after delete: {prefs[:200]!r}",
+            "com.android.chrome" in disabled_after
+            and FIXTURE_PACKAGE not in disabled_after
+            and 'name="paused" value="false"' in prefs,
+            "delete keeps app choices",
+            f"capture preferences after delete: disabled={disabled_after}, paused=false is "
+            f"{'name=\"paused\" value=\"false\"' in prefs}",
         )
         native_counts = self.table_counts("databases/relay-capture.db", NATIVE_CAPTURE_TABLES)
         local_counts = self.table_counts("files/SQLite/relay-local.db", LOCAL_STORE_TABLES)
@@ -6828,11 +6934,23 @@ VALUES
             "delete native tables empty",
             f"native capture table rows after delete: {native_counts}",
         )
+        custom_categories = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COUNT(*) FROM categories WHERE is_system = 0;\n",
+        ).strip()
+        system_categories = self.app_sql(
+            "files/SQLite/relay-local.db",
+            "SELECT COUNT(*) FROM categories WHERE is_system = 1;\n",
+        ).strip()
         self.require(
-            all(count == 0 for count in local_counts.values())
-            and len(local_counts) == len(LOCAL_STORE_TABLES),
+            all(count == 0 for name, count in local_counts.items() if name != "categories")
+            and len(local_counts) == len(LOCAL_STORE_TABLES)
+            and custom_categories == "0"
+            and local_counts.get("categories") == int(system_categories or "0")
+            and int(system_categories or "0") >= 10,
             "delete local tables empty",
-            f"local store table rows after delete: {local_counts}",
+            f"local store table rows after delete: {local_counts}; custom categories="
+            f"{custom_categories}; system categories={system_categories}",
         )
         self.relaunch_inbox()
         empty = self.wait_until(
@@ -6852,206 +6970,49 @@ VALUES
             "no profile messages remain in the Inbox after relaunch",
         )
         self.snapshot("delete-after-relaunch")
-        before = {row["id"] for row in self.db_rows()}
-        after_body = "This message must not be saved while capture is off."
-        self.device("notify", "--id", "1310", "--title", "After delete", "--text", after_body)
-        time.sleep(5.0)
-        created = self.new_ids_for_app(before, FIXTURE_PACKAGE)
-        self.device("clear-notifications", timeout=30)
-        self.require(
-            len(created) == 0,
-            "delete saving stays off",
-            f"notification after delete created {len(created)} archive rows while capture stays off",
-        )
-        time.sleep(3)
 
-        if not self.tap_tab("Sources"):
-            raise CheckFailure("Sources tab not found")
-        sources = self.wait_until(
-            lambda candidate: candidate if "Android notifications" in candidate else None,
-            10,
-            overlay=False,
+        # Saving stays on: a new fixture message is captured and shown after delete.
+        after_body = "This message is saved after delete because saving stays on."
+        created = self.post(
+            ident=1310,
+            conversation="After Delete",
+            sender="After Delete",
+            title="After delete",
+            text=after_body,
         )
-        self.require(sources is not None, "delete sources screen", "Sources shows Android notifications")
-        source_row = None
-        for node in self.nodes(sources):
-            if node.attrib.get("content-desc", "").startswith("Android notifications."):
-                source_row = node
-                break
-        if source_row is None:
-            self.snapshot("delete-source-row-miss", include_full_logcat=True)
-            raise CheckFailure("Android notifications source row not found")
-        self.tap_node(source_row)
-        source = self.wait_until(
-            lambda candidate: candidate if "Manage apps" in candidate else None,
-            10,
-            overlay=False,
+        self.require(
+            len(created) >= 1 and any(row["kind"] == "notification" for row in created),
+            "delete saving stays on",
+            f"notification after delete archived while capture stays active ({len(created)} row(s))",
         )
-        self.require(source is not None, "delete source config", "Android notifications screen opens")
-        if not self.tap_text("Manage apps", source):
-            self.snapshot("delete-manage-apps-miss", include_full_logcat=True)
-            raise CheckFailure("Manage apps button not found")
-        selector = self.wait_until(
-            lambda candidate: candidate if "Search apps" in candidate and "Save apps" in candidate else None,
-            12,
-            overlay=False,
-        )
-        if selector is None:
-            self.snapshot("delete-selector-miss", include_full_logcat=True)
-            raise CheckFailure("Manage apps screen did not open")
-        self.require("0 SELECTED" in selector, "delete selector empty", "Manage apps starts with 0 selected after delete")
-        search_field = None
-        for node in self.nodes(selector):
-            if node.attrib.get("class", "").endswith("EditText"):
-                search_field = node
-                break
-        if search_field is None:
-            search_field = self.find_node(selector, desc="Search apps")
-        if search_field is None:
-            search_field = self.find_node(selector, contains="Search apps")
-        if search_field is None:
-            self.snapshot("delete-search-field-miss", include_full_logcat=True)
-            raise CheckFailure("Search apps field not found in Manage apps")
-        self.tap_node(search_field)
-        time.sleep(0.4)
-        self.shell("input text fixture")
-        time.sleep(1.2)
-        selector = self.dump_xml()
-        row = None
-        for node in self.nodes(selector):
-            desc = node.attrib.get("content-desc", "")
-            if FIXTURE_PACKAGE in desc or "Relay Notification Fixture" in desc:
-                row = node
-                if node.attrib.get("class", "").endswith("Button"):
-                    break
-        if row is None:
-            self.snapshot("delete-fixture-row-miss", include_full_logcat=True)
-            raise CheckFailure(f"fixture app row not found after search: {selector[:400]!r}")
-        self.tap_node(row)
-        time.sleep(0.8)
-        self.dismiss_keyboard()
-        selector = self.dump_xml()
-        if "Save apps" not in selector:
-            self.snapshot("delete-selector-after-select-miss", include_full_logcat=True)
-            raise CheckFailure("Manage apps screen closed while dismissing the keyboard")
-        if not self.tap_text("Save apps", selector):
-            self.snapshot("delete-save-apps-miss", include_full_logcat=True)
-            raise CheckFailure("Save apps button not found")
-        saved = self.wait_until(
+        self.relaunch_inbox()
+        after = self.wait_until(
             lambda candidate: candidate
-            if "Android notifications" in candidate
-            and "Save apps" not in candidate
-            and "Search apps" not in candidate
+            if "After Delete" in candidate and after_body in candidate
             else None,
             12,
             overlay=False,
         )
-        if saved is None:
-            self.snapshot("delete-save-apps-miss", include_full_logcat=True)
-            raise CheckFailure("Manage apps did not return to Android notifications after saving")
-        time.sleep(1.0)
-        saved = self.dump_xml()
-        prefs = self.sanitized_prefs()
         self.require(
-            FIXTURE_PACKAGE in prefs
-            and 'name="paused" value="true"' in prefs
-            and "1 app" in saved,
-            "delete rechoose app saved",
-            "chosen fixture app is stored; capture remains paused until the consent switch is turned on",
-        )
-        before_paused = {row["id"] for row in self.db_rows()}
-        paused_body = "Paused capture must not save after choosing an app."
-        self.device("notify", "--id", "1312", "--title", "Still paused", "--text", paused_body)
-        time.sleep(3.5)
-        paused_created = self.new_ids_for_app(before_paused, FIXTURE_PACKAGE)
-        self.device("clear-notifications", timeout=30)
-        self.require(
-            len(paused_created) == 0,
-            "delete still off while paused",
-            f"chosen app with capture paused created {len(paused_created)} archive rows",
-        )
-        switch = None
-        for node in self.nodes(saved):
-            label = node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-            if node.attrib.get("class", "").endswith("Switch") and "Paused" in label:
-                switch = node
-                break
-        self.require(switch is not None, "delete capture switch", "Paused capture switch is shown")
-        if switch is not None:
-            self.tap_node(switch)
-        consent = self.wait_until(
-            lambda candidate: candidate
-            if "Authorize Android notifications" in candidate and "Resume capture" in candidate
-            else None,
-            10,
-            overlay=False,
-        )
-        if consent is None:
-            self.snapshot("delete-consent-miss", include_full_logcat=True)
-            raise CheckFailure("capture resume consent dialog did not open")
-        consent_label = (
-            "I understand what Android notifications reads, uploads, retains, and excludes."
+            after is not None,
+            "delete new message visible",
+            "the new notification after delete appears in the Inbox",
         )
         self.require(
-            consent_label in consent,
-            "delete consent copy",
-            "consent dialog names what Android notifications reads, uploads, retains and excludes",
-        )
-        checkbox = None
-        for node in self.nodes(consent):
-            desc = node.attrib.get("content-desc", "")
-            if "I understand what Android notifications" in desc:
-                checkbox = node
-                if node.attrib.get("class", "").endswith(("Button", "CheckBox")):
-                    break
-        if checkbox is None:
-            checkbox = self.find_node(consent, contains=consent_label)
-        self.require(checkbox is not None, "delete consent checkbox", "consent checkbox is shown")
-        if checkbox is not None:
-            self.tap_node(checkbox)
-        time.sleep(0.8)
-        resume_screen = self.dump_xml()
-        if not self.tap_text("Resume capture", resume_screen):
-            self.snapshot("delete-resume-button-miss", include_full_logcat=True)
-            raise CheckFailure("Resume capture button not found after checking consent")
-        resumed_screen = self.wait_text_with_scroll("Notification capture resumed.", timeout=12)
-        self.require(
-            "Notification capture resumed." in resumed_screen or 'content-desc="Status: Active"' in resumed_screen,
-            "delete capture resumed consent",
-            "confirming consent resumes notification capture",
-        )
-        prefs = self.sanitized_prefs()
-        self.require(
-            FIXTURE_PACKAGE in prefs and 'name="paused" value="false"' in prefs,
-            "delete capture prefs resumed",
-            "capture preferences show the fixture app and capture no longer paused",
-        )
-        self.relaunch_inbox()
-        after_choose_body = "Capture works again after choosing the fixture app."
-        self.post(
-            ident=1311,
-            conversation="After Choose",
-            sender="After Choose",
-            title="Capture works again",
-            text=after_choose_body,
-        )
-        self.relaunch_inbox()
-        resumed = self.wait_until(
-            lambda candidate: candidate if "After Choose" in candidate and after_choose_body in candidate else None,
-            12,
-            overlay=False,
-        )
-        self.require(
-            resumed is not None,
-            "delete capture resumed",
-            "after choosing an app and confirming consent, a new notification is saved and appears in the Inbox",
-        )
-        self.require(
-            body_one not in resumed and "Second Profile" not in resumed,
+            body_one not in after and "Second Profile" not in after,
             "delete old messages still gone",
-            "old messages from both profiles remain absent after capture resumes",
+            "old messages from both profiles remain absent after the new capture",
         )
-        self.snapshot("delete-capture-resumed")
+        self.snapshot("delete-capture-still-on")
+
+        settings = self.open_new_settings()
+        apps_desc = self.apps_count_desc(settings)
+        self.require(
+            apps_desc.endswith("1 off"),
+            "delete Settings keeps app choice",
+            f"Settings Apps row still shows one off after delete (reads {apps_desc!r})",
+        )
+        self.snapshot("delete-settings-kept-choice")
 
     def group_message_screen(self) -> None:
         """Message screen sweep in one fresh local-only session.

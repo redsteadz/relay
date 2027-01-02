@@ -3214,6 +3214,95 @@ class ModelRunner(InboxRunner):
         self.snapshot("rule-screens-after-delete")
         self.pass_check("rule screens checks complete", "call-them-back sentence and Delete verified")
 
+    def group_model_timing_setup(self) -> None:
+        """Configure real Jev via OpenRouter and one model rule bound to the fixture app for the
+        forced-Doze timing run. The API key is typed straight into the model sheet and never logged."""
+        if not self.live_key:
+            raise CheckFailure(
+                "OPENROUTER_API_KEY is not set; the model timing run needs the user's key in the environment"
+            )
+        self.resume_session("model-timing-setup", local_pkt(2027, 1, 2, 15, 30))
+        self.require(
+            self.wait_external_ready("openrouter.ai", timeout=90),
+            "model timing network reaches openrouter.ai",
+            "resolved openrouter.ai and opened TCP 443 before saving the model",
+        )
+        panel = self.open_model_panel()
+        providers = self.sheet_remove_model() if "Remove model" in panel else panel
+        if not self.tap_desc_prefix("Add OpenRouter", providers) and not self.tap_desc_prefix(
+            "OpenRouter", providers
+        ):
+            self.snapshot("model-timing-provider-miss", include_full_logcat=True)
+            raise CheckFailure("OpenRouter provider was not shown in the model sheet")
+        form = self.wait_until(
+            lambda x: x if "Connect" in x and "API key" in x and "Address" not in x else None,
+            12,
+            overlay=False,
+        )
+        if form is None:
+            self.snapshot("model-timing-form-miss", include_full_logcat=True)
+            raise CheckFailure("OpenRouter key form did not open")
+        # No snapshot while the key field is on screen.
+        self.type_field("API key", self.live_key, 0, clear=True)
+        self.dismiss_keyboard()
+        model_form = None
+        last_error = ""
+        for attempt in range(1, 4):
+            if not self.tap_label("Connect"):
+                raise CheckFailure("Connect button not found on OpenRouter form")
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                current = self.dump_xml()
+                if "Model:" in current and "Checking" not in current:
+                    model_form = current
+                    break
+                if "Checking" not in current and (
+                    "Could not reach" in current or "Wrong key" in current or "Try again" in current
+                ):
+                    last_error = "model list load failed"
+                    break
+                time.sleep(0.8)
+            if model_form is not None:
+                break
+            self.log(f"RETRY OpenRouter model list load attempt {attempt}: {last_error or 'still loading'}")
+            time.sleep(2)
+            self.wait_external_ready("openrouter.ai", timeout=30)
+        if model_form is None:
+            # Do not snapshot: the API key field may still be on screen.
+            raise CheckFailure("OpenRouter model list did not load")
+        self.require(
+            "jev" in model_form.lower() and "Model:" in model_form,
+            "model timing OpenRouter picks Jev",
+            "the Jev decision model is selected in the model sheet",
+        )
+        connected = self.sheet_press_connect(timeout=30, snapshot_failure=False)
+        self.require(
+            "Jev via OpenRouter" in connected and "openrouter.ai" in connected,
+            "model timing real model saved",
+            "connected sheet reads Jev via OpenRouter at openrouter.ai",
+        )
+        self.snapshot("model-timing-configured")
+        settings = self.close_model_panel()
+        self.require(
+            "Model on this phone, Jev via OpenRouter" in settings,
+            "model timing Settings shows real model",
+            "Settings card reads Model on this phone, Jev via OpenRouter",
+        )
+        rule_id = self.rule_id(BETA_RULE)
+        if not rule_id:
+            rule_id = self.create_rule(BETA_RULE, BETA_INTENT, "Deliveries")
+        row = self.db(
+            "SELECT enabled || '|' || COALESCE(category_id, '') || '|' || plan FROM filter_rules "
+            f"WHERE tenant_id = '{TENANT}' AND id = '{rule_id}';"
+        )
+        self.require(
+            bool(rule_id) and row.startswith("1|") and "semantic" in row,
+            "model timing model rule saved",
+            f"rule {BETA_RULE!r} id={rule_id!r} has a semantic plan: {row[:160]!r}",
+        )
+        self.snapshot("model-timing-rule-saved")
+        self.pass_check("model timing setup complete", "real Jev configured and fixture model rule saved")
+
     def run_groups(self, groups: list[str]) -> int:
         mapping = {
             "android-fixes": self.group_android_fixes,
@@ -3223,6 +3312,7 @@ class ModelRunner(InboxRunner):
             "model-fake": self.group_model_fake,
             "model-real": self.group_model_real,
             "model-rollback": self.group_model_rollback,
+            "model-timing-setup": self.group_model_timing_setup,
             "release-upgrade": self.group_release_upgrade,
             "rule-screens": self.group_rule_screens,
         }
