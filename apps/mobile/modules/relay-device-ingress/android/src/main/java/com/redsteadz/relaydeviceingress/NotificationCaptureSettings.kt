@@ -91,29 +91,30 @@ internal class NotificationCaptureSettings(context: Context) {
 
   /**
    * Forgets the active profile regardless of which profile wrote it last, while keeping the apps a
-   * person turned off, any pause, and the ids of notifications still on screen when they deleted
-   * everything. Delete all data clears saved messages, not those choices.
+   * person turned off, any pause, and the markers of notifications still on screen when they
+   * deleted everything. Delete all data clears saved messages, not those choices.
    */
   fun clearAll() {
     forgetTenant()
   }
 
   /**
-   * Envelope ids on screen when Delete all data ran.
+   * SHA-256 markers of postings on screen when Delete all data ran.
    *
-   * A later connect sweep skips them so notifications the person deleted do not come back. The ids
-   * are only identifiers, never notification text, and each sweep drops the ones no longer posted.
+   * A later connect sweep and unchanged live re-send skip them so notifications the person deleted
+   * do not come back. A marker hashes the notification key and post time and holds no text; each
+   * sweep drops markers whose posting is no longer in the shade.
    */
-  fun readDeletedEnvelopeIds(): Set<String> =
-    preferences.getStringSet(KEY_DELETED_ENVELOPE_IDS, emptySet()).orEmpty().toSet()
+  fun readDeletedPostMarkers(): Set<String> =
+    preferences.getStringSet(KEY_DELETED_POST_MARKERS, emptySet()).orEmpty().toSet()
 
-  fun writeDeletedEnvelopeIds(envelopeIds: Set<String>) {
-    if (readDeletedEnvelopeIds() == envelopeIds) return
+  fun writeDeletedPostMarkers(markers: Set<String>) {
+    if (readDeletedPostMarkers() == markers) return
     val editor = preferences.edit()
-    if (envelopeIds.isEmpty()) {
-      editor.remove(KEY_DELETED_ENVELOPE_IDS)
+    if (markers.isEmpty()) {
+      editor.remove(KEY_DELETED_POST_MARKERS)
     } else {
-      editor.putStringSet(KEY_DELETED_ENVELOPE_IDS, envelopeIds)
+      editor.putStringSet(KEY_DELETED_POST_MARKERS, markers)
     }
     check(editor.commit()) { "capture_settings_write_failed" }
   }
@@ -130,6 +131,6 @@ internal class NotificationCaptureSettings(context: Context) {
     const val KEY_TENANT_ID = "tenant_id"
     const val KEY_DISABLED_PACKAGES = "disabled_packages"
     const val KEY_PAUSED = "paused"
-    const val KEY_DELETED_ENVELOPE_IDS = "deleted_envelope_ids"
+    const val KEY_DELETED_POST_MARKERS = "deleted_post_markers"
   }
 }

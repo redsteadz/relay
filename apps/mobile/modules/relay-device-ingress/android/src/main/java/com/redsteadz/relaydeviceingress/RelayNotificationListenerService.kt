@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import java.security.MessageDigest
 
 /**
  * How long a snoozed notification stays away before Android brings it back.
@@ -19,6 +20,19 @@ private const val SNOOZE_DURATION_MS = 2L * 60 * 60 * 1000
 /** How soon a failed save is tried again, and the longest wait between tries. */
 private const val CAPTURE_RETRY_INITIAL_DELAY_MS = 1_000L
 private const val CAPTURE_RETRY_MAX_DELAY_MS = 60_000L
+
+/**
+ * Identifies one posting across deletes without keeping its key, which can contain a chat id or
+ * phone number. The key, a NUL separator, and the post time are hashed; Android gives a real new or
+ * edited post a new post time, while an unchanged re-send and an override group key keep both.
+ */
+internal fun postingMarker(notification: StatusBarNotification): String {
+  val digest = MessageDigest.getInstance("SHA-256")
+  digest.update(notification.key.toByteArray(Charsets.UTF_8))
+  digest.update(0.toByte())
+  digest.update(notification.postTime.toString().toByteArray(Charsets.UTF_8))
+  return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+}
 
 open class RelayNotificationListenerService : NotificationListenerService() {
   /**
@@ -76,10 +90,11 @@ open class RelayNotificationListenerService : NotificationListenerService() {
     /**
      * Remembers what is still on screen when Delete all data clears the archive.
      *
-     * Without this, the next listener connect would sweep the shade and save every notification
-     * the person just deleted. Only the ids are stored, never the text. If the shade cannot be
-     * read the delete still succeeds and the missed ids are logged; a pending failed-capture retry
-     * is cleared either way so it cannot bring a deleted notification back.
+     * Without this, the next listener connect or unchanged live re-send would save every
+     * notification the person just deleted. Only hashed posting markers are stored, never text. If
+     * the shade cannot be read the delete still succeeds and the missed markers are logged; a
+     * pending failed-capture retry is cleared either way so it cannot bring a deleted notification
+     * back.
      */
     fun onCaptureDataDeleted() {
       synchronized(NotificationCaptureStateLock) {
@@ -130,6 +145,10 @@ open class RelayNotificationListenerService : NotificationListenerService() {
     lastListener = this
     synchronized(NotificationCaptureStateLock) {
       NotificationDebugDiagnostics.event("notification posted package=${notification.packageName}")
+      if (postingWasDeleted(notification)) {
+        NotificationDebugDiagnostics.event("skipped posting deleted by delete all")
+        return
+      }
       val configuration = enabledConfiguration() ?: return
       if (!capturable(notification, configuration)) return
       var saved = false
@@ -169,8 +188,9 @@ open class RelayNotificationListenerService : NotificationListenerService() {
   }
 
   /**
-   * Stores the envelope ids currently on screen for the connect sweep to skip after Delete all
-   * data. A failed shade read is logged; the delete itself must still finish.
+   * Stores a marker for each notification currently on screen for the connect sweep and live
+   * re-send to skip after Delete all data. One unreadable notification is logged and does not lose
+   * the others; a failed shade read is logged too, and the delete itself must still finish.
    */
   private fun rememberShadeForDelete() {
     val active = try {
@@ -185,14 +205,39 @@ open class RelayNotificationListenerService : NotificationListenerService() {
       NotificationDebugDiagnostics.failure("delete all could not read active notifications")
       return
     }
+    val markers = active.mapNotNull { notification ->
+      try {
+        postingMarker(notification)
+      } catch (error: RuntimeException) {
+        NotificationDebugDiagnostics.failure(
+          "delete all could not identify an active notification", error
+        )
+        null
+      }
+    }.toSet()
     try {
-      val envelopeIds = active.map { notification -> identify(notification) }.toSet()
-      NotificationCaptureSettings(applicationContext).writeDeletedEnvelopeIds(envelopeIds)
+      NotificationCaptureSettings(applicationContext).writeDeletedPostMarkers(markers)
     } catch (error: RuntimeException) {
       NotificationDebugDiagnostics.failure(
         "delete all could not remember active notifications", error
       )
     }
+  }
+
+  private fun postingWasDeleted(notification: StatusBarNotification): Boolean {
+    val marker = try {
+      postingMarker(notification)
+    } catch (error: RuntimeException) {
+      NotificationDebugDiagnostics.failure("posted notification marker could not be built", error)
+      return false
+    }
+    val markers = try {
+      NotificationCaptureSettings(applicationContext).readDeletedPostMarkers()
+    } catch (error: RuntimeException) {
+      NotificationDebugDiagnostics.failure("deleted posting markers could not be read", error)
+      return false
+    }
+    return marker in markers
   }
 
   /**
@@ -357,25 +402,27 @@ open class RelayNotificationListenerService : NotificationListenerService() {
 
       val identified = active.mapNotNull { notification ->
         try {
-          notification to identify(notification)
+          Triple(notification, postingMarker(notification), identify(notification))
         } catch (error: RuntimeException) {
           NotificationDebugDiagnostics.failure("posted notification could not be identified", error)
           null
         }
       }
       val captureSettings = NotificationCaptureSettings(applicationContext)
-      val rememberedDeletedIds = try {
-        captureSettings.readDeletedEnvelopeIds()
+      val rememberedDeletedMarkers = try {
+        captureSettings.readDeletedPostMarkers()
       } catch (error: RuntimeException) {
-        NotificationDebugDiagnostics.failure("deleted notification ids could not be read", error)
+        NotificationDebugDiagnostics.failure("deleted posting markers could not be read", error)
         emptySet()
       }
-      // Drop ids of notifications that are no longer in the shade; keep the rest for this sweep.
-      val deletedIds = rememberedDeletedIds.intersect(identified.map { entry -> entry.second }.toSet())
+      // Drop markers whose posting is no longer in the shade; keep the rest for this sweep.
+      val deletedMarkers = rememberedDeletedMarkers.intersect(
+        identified.map { entry -> entry.second }.toSet()
+      )
       try {
-        captureSettings.writeDeletedEnvelopeIds(deletedIds)
+        captureSettings.writeDeletedPostMarkers(deletedMarkers)
       } catch (error: RuntimeException) {
-        NotificationDebugDiagnostics.failure("deleted notification ids could not be pruned", error)
+        NotificationDebugDiagnostics.failure("deleted posting markers could not be pruned", error)
       }
 
       var captured = 0
@@ -384,14 +431,16 @@ open class RelayNotificationListenerService : NotificationListenerService() {
         CaptureQueueStore(applicationContext).use { queue ->
           // Oldest first, so a sweep enqueues in the order the notifications arrived rather than in
           // whatever order Android happens to return them.
-          for ((notification, id) in identified.sortedBy { entry -> entry.first.postTime }) {
-            if (id in deletedIds) continue
+          for ((notification, marker, envelopeId) in identified.sortedBy { entry ->
+            entry.first.postTime
+          }) {
+            if (marker in deletedMarkers) continue
             if (!capturable(notification, configuration)) continue
             try {
               if (capture(queue, configuration.tenantId, notification, skipRecorded = true)) {
                 captured += 1
               }
-              failedCaptures.remove(id)
+              failedCaptures.remove(envelopeId)
             } catch (error: RuntimeException) {
               failed = true
               NotificationDebugDiagnostics.failure("capture of posted notification failed", error)

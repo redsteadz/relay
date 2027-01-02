@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 import java.time.Duration
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -102,8 +103,37 @@ class DeleteKeepsDeletedTest {
     NotificationCaptureSettings(context).rememberTenant(tenant)
   }
 
-  private fun deletedIds(): Set<String> =
-    NotificationCaptureSettings(context).readDeletedEnvelopeIds()
+  private fun deletedMarkers(): Set<String> =
+    NotificationCaptureSettings(context).readDeletedPostMarkers()
+
+  private fun setOverrideGroupKey(notification: StatusBarNotification, groupKey: String) {
+    StatusBarNotification::class.java
+      .getMethod("setOverrideGroupKey", String::class.java)
+      .invoke(notification, groupKey)
+  }
+
+  private fun unreadablePostTimeNotification(keyId: Int): StatusBarNotification {
+    val notification = NotificationCompat.Builder(context, "synthetic")
+      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setContentTitle("Synthetic title")
+      .setContentText("Synthetic body")
+      .build()
+    return object : StatusBarNotification(
+      appPackage,
+      appPackage,
+      keyId,
+      null,
+      10001,
+      1,
+      0,
+      notification,
+      Process.myUserHandle(),
+      postedAt
+    ) {
+      override fun getPostTime(): Long =
+        throw IllegalStateException("synthetic unreadable post time")
+    }
+  }
 
   @Test
   fun `delete then reconnect saves nothing old`() {
@@ -114,8 +144,8 @@ class DeleteKeepsDeletedTest {
     assertEquals(1, store.archiveCount(tenant))
 
     deleteAll()
-    val oldId = NotificationEnvelopeFactory.envelopeId(old)
-    assertEquals(setOf(oldId), deletedIds())
+    val oldMarker = postingMarker(old)
+    assertEquals(setOf(oldMarker), deletedMarkers())
 
     service.onListenerConnected()
     assertEquals(
@@ -136,9 +166,9 @@ class DeleteKeepsDeletedTest {
 
     val fresh = posted(keyId = 2, time = postedAt + 10_000, title = "Fresh title")
     service.onNotificationPosted(fresh)
-    val edited = posted(keyId = 1, time = postedAt, title = "Edited title", body = "Old body")
+    val edited = posted(keyId = 1, time = postedAt + 11_000, title = "Edited title", body = "Old body")
     val editedId = NotificationEnvelopeFactory.envelopeId(edited)
-    assertTrue("An edited notification should have a new identity", editedId != oldId)
+    assertNotEquals("An edited notification should have a new identity", oldId, editedId)
     service.onNotificationPosted(edited)
 
     assertEquals(2, store.archiveCount(tenant))
@@ -158,7 +188,7 @@ class DeleteKeepsDeletedTest {
 
     service.onListenerDisconnected()
     service.cancelNotification(old.key)
-    val edited = posted(keyId = 1, time = postedAt, title = "Edited title", body = "Old body")
+    val edited = posted(keyId = 1, time = postedAt + 21_000, title = "Edited title", body = "Old body")
     val fresh = posted(keyId = 3, time = postedAt + 20_000, title = "Fresh title")
     shadow.addActiveNotification(edited)
     shadow.addActiveNotification(fresh)
@@ -166,19 +196,19 @@ class DeleteKeepsDeletedTest {
     service.onListenerConnected()
 
     val editedId = NotificationEnvelopeFactory.envelopeId(edited)
-    assertTrue("The edited notification keeps a new identity", editedId != oldId)
+    assertNotEquals("The edited notification keeps a new identity", oldId, editedId)
     assertEquals(2, store.archiveCount(tenant))
     assertTrue(store.archivedCopyReadable(tenant, editedId))
     assertTrue(store.archivedCopyReadable(tenant, NotificationEnvelopeFactory.envelopeId(fresh)))
-    assertEquals(emptySet<String>(), deletedIds())
+    assertEquals(emptySet<String>(), deletedMarkers())
   }
 
   @Test
-  fun `deleted ids are pruned once their notifications are dismissed`() {
+  fun `deleted markers are pruned once their notifications are dismissed`() {
     val first = posted(keyId = 1)
     val second = posted(keyId = 2)
-    val firstId = NotificationEnvelopeFactory.envelopeId(first)
-    val secondId = NotificationEnvelopeFactory.envelopeId(second)
+    val firstMarker = postingMarker(first)
+    val secondMarker = postingMarker(second)
     val service = listener()
     val shadow = Shadows.shadowOf(service)
     shadow.addActiveNotification(first)
@@ -187,16 +217,73 @@ class DeleteKeepsDeletedTest {
     assertEquals(2, store.archiveCount(tenant))
 
     deleteAll()
-    assertEquals(setOf(firstId, secondId), deletedIds())
+    assertEquals(setOf(firstMarker, secondMarker), deletedMarkers())
 
     service.cancelNotification(first.key)
     service.onListenerConnected()
-    assertEquals(setOf(secondId), deletedIds())
+    assertEquals(setOf(secondMarker), deletedMarkers())
     assertEquals(0, store.archiveCount(tenant))
 
     service.cancelNotification(second.key)
     service.onListenerConnected()
-    assertEquals(emptySet<String>(), deletedIds())
+    assertEquals(emptySet<String>(), deletedMarkers())
+    assertEquals(0, store.archiveCount(tenant))
+  }
+
+  @Test
+  fun `unchanged re-send through live path after delete saves nothing`() {
+    val old = posted()
+    val service = listener()
+    Shadows.shadowOf(service).addActiveNotification(old)
+    service.onListenerConnected()
+    assertEquals(1, store.archiveCount(tenant))
+
+    deleteAll()
+    service.onNotificationPosted(old)
+
+    assertEquals(
+      "An unchanged re-send after delete was saved through the live path",
+      0,
+      store.archiveCount(tenant)
+    )
+  }
+
+  @Test
+  fun `same posting with an override group key stays deleted in live and sweep`() {
+    val old = posted()
+    val oldMarker = postingMarker(old)
+    val oldEnvelopeId = NotificationEnvelopeFactory.envelopeId(old)
+    val service = listener()
+    Shadows.shadowOf(service).addActiveNotification(old)
+    service.onListenerConnected()
+    deleteAll()
+
+    setOverrideGroupKey(old, "synthetic-override-group")
+    assertNotEquals(oldEnvelopeId, NotificationEnvelopeFactory.envelopeId(old))
+    assertEquals(oldMarker, postingMarker(old))
+
+    service.onNotificationPosted(old)
+    assertEquals(0, store.archiveCount(tenant))
+    service.onListenerConnected()
+    assertEquals(0, store.archiveCount(tenant))
+    assertEquals(setOf(oldMarker), deletedMarkers())
+  }
+
+  @Test
+  fun `one unreadable notification does not lose other markers on delete`() {
+    val good = posted(keyId = 1)
+    val bad = unreadablePostTimeNotification(keyId = 2)
+    val service = listener()
+    val shadow = Shadows.shadowOf(service)
+    shadow.addActiveNotification(good)
+    shadow.addActiveNotification(bad)
+    service.onListenerConnected()
+    assertEquals(1, store.archiveCount(tenant))
+
+    deleteAll()
+
+    assertEquals(setOf(postingMarker(good)), deletedMarkers())
+    service.onListenerConnected()
     assertEquals(0, store.archiveCount(tenant))
   }
 
@@ -225,8 +312,8 @@ class DeleteKeepsDeletedTest {
   }
 
   @Test
-  fun `unreadable shade still deletes and logs the missed ids`() {
-    NotificationCaptureSettings(context).writeDeletedEnvelopeIds(setOf("previous-deleted"))
+  fun `unreadable shade still deletes and logs the missed markers`() {
+    NotificationCaptureSettings(context).writeDeletedPostMarkers(setOf("previous-deleted"))
     val service = Robolectric
       .buildService(UnreadableShadeService::class.java)
       .create()
@@ -237,7 +324,7 @@ class DeleteKeepsDeletedTest {
     deleteAll()
 
     assertEquals(0, store.archiveCount(tenant))
-    assertEquals(setOf("previous-deleted"), deletedIds())
+    assertEquals(setOf("previous-deleted"), deletedMarkers())
     val logged = ShadowLog.getLogsForTag("RelayNotificationCapture")
     assertTrue(
       "Unreadable shade during delete was not logged: $logged",

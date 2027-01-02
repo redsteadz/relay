@@ -155,10 +155,11 @@ issue numbers to be attached.
      and progress notifications are skipped while an ordinary message is archived.
    - `ClearAllCaptureDataTest.kt`: delete all clears every profile's captures while keeping the
      turned-off apps and the capture pause.
-   - `DeleteKeepsDeletedTest.kt`: a deleted notification still in the shade is skipped on reconnect;
-     a new or edited notification posted after the delete or while unbound is saved; remembered ids
-     are pruned once dismissed; failed-capture retries are cleared; an unreadable shade still
-     deletes and logs.
+   - `DeleteKeepsDeletedTest.kt`: a deleted notification still in the shade is skipped on reconnect
+     and on an unchanged live re-send, including after an override group key; a new or edited
+     notification with a later post time posted after the delete or while unbound is saved;
+     remembered markers are pruned once dismissed; failed-capture retries are cleared; one
+     unreadable notification does not lose other markers; an unreadable shade still deletes and logs.
    - `ArchiveReadTest.kt`: archive pages walk every profile without a prepared tenant; an oversized
      row is reported as `too-large`, separate from `unreadable`, without stopping its page or being
      deleted; derived-only placeholders list without overwriting a real capture; quiet comes only
