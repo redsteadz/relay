@@ -1,5 +1,5 @@
 diff --git a/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt b/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt
-index 74c5719139a2dd00300e36af02c9b2b685bf9519..10e31436584f16b654c3abecdc88a2027b0e01f0 100644
+index 74c5719..9542267 100644
 --- a/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt
 +++ b/android/src/main/java/expo/modules/backgroundtask/BackgroundTaskScheduler.kt
 @@ -20,6 +20,8 @@ import kotlinx.coroutines.CompletableDeferred
@@ -21,7 +21,7 @@ index 74c5719139a2dd00300e36af02c9b2b685bf9519..10e31436584f16b654c3abecdc88a202
    /**
     * Call when a task is registered
     */
-@@ -73,7 +78,12 @@ object BackgroundTaskScheduler {
+@@ -73,26 +78,37 @@ object BackgroundTaskScheduler {
    /**
     * Schedules the worker task to run. The worker should run periodically.
     */
@@ -35,7 +35,23 @@ index 74c5719139a2dd00300e36af02c9b2b685bf9519..10e31436584f16b654c3abecdc88a202
      if (numberOfRegisteredTasksOfThisType == 0) {
        Log.d(TAG, "Will not enqueue worker. No registered tasks to run.")
        return false
-@@ -93,6 +103,14 @@ object BackgroundTaskScheduler {
+     }
+ 
+-    val existingWorkInfo = getWorkerInfo(context)
++    val existingWorkInfos = getWorkerInfos(context)
+ 
+     // During startup/headless restore, task consumers register again while the
+     // unique worker is already scheduled or executing. Replacing it here resets
+     // the pending run or cancels the active run, which can create a
+-    // cancel/reschedule loop.
+-    if (
+-      cancelExisting &&
+-      (existingWorkInfo?.state == WorkInfo.State.ENQUEUED || existingWorkInfo?.state == WorkInfo.State.RUNNING)
+-    ) {
++    // cancel/reschedule loop. Inspect the whole chain: after one cycle it can be
++    // [SUCCEEDED, RUNNING], and the first entry is finished.
++    if (cancelExisting && existingWorkInfos.any { !it.state.isFinished }) {
+       Log.d(TAG, "Worker is already scheduled, skipping cancel-and-replace scheduling.")
        return true
      }
  
@@ -50,11 +66,23 @@ index 74c5719139a2dd00300e36af02c9b2b685bf9519..10e31436584f16b654c3abecdc88a202
      // Stop the current worker (if any)
      if (cancelExisting) {
        stopWorker(context)
-@@ -252,6 +270,21 @@ object BackgroundTaskScheduler {
-     }
+@@ -194,9 +210,7 @@ object BackgroundTaskScheduler {
+    * Returns true if the worker task is pending
+    */
+   private suspend fun isWorkerRunning(context: Context): Boolean {
+-    val workInfo = getWorkerInfo(context)
+-    return workInfo?.state == WorkInfo.State.RUNNING ||
+-      workInfo?.state == WorkInfo.State.ENQUEUED
++    return getWorkerInfos(context).any { !it.state.isFinished }
    }
  
-+  /**
+   /**
+@@ -253,19 +267,32 @@ object BackgroundTaskScheduler {
+   }
+ 
+   /**
+-   * Returns the worker info object from the WorkManager if the worker has been
+-   * registered, otherwise returns null
 +   * True when the unique chain already has a delayed worker waiting to run.
 +   */
 +  private suspend fun hasWaitingWorker(context: Context): Boolean {
@@ -69,6 +97,22 @@ index 74c5719139a2dd00300e36af02c9b2b685bf9519..10e31436584f16b654c3abecdc88a202
 +    }
 +  }
 +
-   /**
-    * Returns the worker info object from the WorkManager if the worker has been
-    * registered, otherwise returns null
++  /**
++   * Returns every work info in the unique worker chain, including finished predecessor runs.
+    */
+-  private suspend fun getWorkerInfo(context: Context): WorkInfo? {
++  private suspend fun getWorkerInfos(context: Context): List<WorkInfo> {
+     // Get work manager
+     val workManager = WorkManager.getInstance(context)
+ 
+     return try {
+-      val workInfos = workManager.getWorkInfosForUniqueWork(WORKER_IDENTIFIER).await()
+-      return workInfos.firstOrNull()
++      workManager.getWorkInfosForUniqueWork(WORKER_IDENTIFIER).await()
+     } catch (e: Exception) {
+       Log.d(TAG, "Calling getWorkInfosForUniqueWork failed with error " + e.message)
+-      null
++      emptyList()
+     }
+   }
+ 

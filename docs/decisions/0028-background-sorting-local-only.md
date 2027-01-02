@@ -38,8 +38,11 @@ build flag existed only in JavaScript.
   registration alone rather than unregistering on a transient failure.
 - **The build flag is native.** `EXPO_PUBLIC_RELAY_LOCAL_ONLY` is not visible to the listener, so
   `app.config.ts` writes manifest meta-data `com.redsteadz.relay.localOnly=true` for local-only
-  builds only. `ImmediateDelivery` reads it; missing means hosted. `build-config:check` asserts the
-  meta-data is present only in the local-only manifest.
+  builds only. `ImmediateDelivery` reads it through
+  `packageManager.getApplicationInfo(packageName, GET_META_DATA)`; Android 15 leaves
+  `context.applicationInfo.metaData` null in a process started for a service. A lookup failure is
+  treated as hosted and the request still enqueues. `build-config:check` asserts the meta-data is
+  present only in the local-only manifest.
 - **Local requests sort offline and allow one running plus one waiting pass.** A local-only
   immediate request drops `NetworkType.CONNECTED`: deterministic rules must sort in airplane mode,
   and a missing network for a model call is a model failure handled in JavaScript. If work is
@@ -56,7 +59,10 @@ build flag existed only in JavaScript.
   delayed worker every time `runTasks` finishes, including runs started by our immediate request, so
   every message would grow a chain that drains one run per interval. A pnpm patch
   (`patches/expo-background-task@57.0.21.patch`) makes that append skip when the unique chain already
-  has a waiting worker (`ENQUEUED` or `BLOCKED`), with the check and enqueue serialized. Expo SDK 57
+  has a waiting worker (`ENQUEUED` or `BLOCKED`), with the check and enqueue serialized. The same
+  patch makes Expo's startup and running checks inspect every work entry in the chain rather than
+  only the first, because after one cycle the chain can be `[SUCCEEDED, RUNNING]` and a cold start
+  by the periodic worker would otherwise enqueue `REPLACE` and cancel itself. Expo SDK 57
   ships a prebuilt Android AAR for this module, so `apps/mobile/package.json` sets
   `expo.autolinking.android.buildFromSource` for `expo-background-task` (and `build-config:check`
   checks it); otherwise the patch would not reach the APK. Its worker has `NetworkType.CONNECTED`

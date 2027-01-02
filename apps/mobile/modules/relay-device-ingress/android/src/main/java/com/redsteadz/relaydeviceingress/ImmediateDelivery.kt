@@ -1,6 +1,7 @@
 package com.redsteadz.relaydeviceingress
 
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -73,9 +74,27 @@ internal object ImmediateDelivery {
     }
   }
 
-  /** True only when the manifest carries the local-only build mark. Missing means hosted. */
+  /**
+   * True only when the manifest carries the local-only build mark. Missing means hosted.
+   *
+   * Android 15 clears `context.applicationInfo.metaData` for processes started without
+   * `GET_META_DATA` (services start with `STOCK_PM_FLAGS`), so the flag has to be read through an
+   * explicit package-manager lookup. If that lookup fails, behave as hosted and let the request
+   * proceed.
+   */
   internal fun isLocalOnlyBuild(context: Context): Boolean {
-    val value = context.applicationInfo?.metaData?.get(LOCAL_ONLY_META_DATA) ?: return false
+    val applicationInfo =
+      try {
+        context.packageManager.getApplicationInfo(
+          context.packageName,
+          PackageManager.GET_META_DATA,
+        )
+      } catch (_: PackageManager.NameNotFoundException) {
+        return false
+      } catch (_: RuntimeException) {
+        return false
+      }
+    val value = applicationInfo.metaData?.get(LOCAL_ONLY_META_DATA) ?: return false
     return value == true || (value is String && value.equals("true", ignoreCase = true))
   }
 
